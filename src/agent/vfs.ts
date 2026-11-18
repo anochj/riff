@@ -34,3 +34,12 @@ export async function draftHash(files: { manifest: string; code: string; tests: 
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+/** The three files that make a draft; their hash is what install checks against run_tests. */
+export function draftFiles(job: { vfs: Vfs; tweakDir: string }): { manifest: string; code: string; tests: string } {
+  return {
+    manifest: job.vfs.read(`${job.tweakDir}/manifest.json`) ?? "",
+    code: job.vfs.read(`${job.tweakDir}/tweak.js`) ?? "",
+    tests: job.vfs.read(`${job.tweakDir}/tests.js`) ?? "",
+  };
+}

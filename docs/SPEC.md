@@ -726,7 +726,35 @@ riff/
   - allow-once is bound to the request body
   - every guard decision was enforced
 
-**M1 — Build loop:** VFS, tools, gate, snapshot, checker, runtime core, test harness, `install`, a minimal side panel.
+**M1 — Build loop:** VFS, tools, gate, snapshot, checker, runtime core, test harness, `install`, a minimal side panel. *Implemented on `m1-build-loop`. End-to-end check passed 2026-11-18: "Make the paragraph text red and bold." on example.com was built, tested, and installed in about 84 s, and on/off worked (run in real Chrome via Codex computer use).*
+  - **Editing:** `apply_patch` (Codex format, all-or-nothing). Each edit gets checker and manifest-validation feedback right away.
+  - **Storage:** IndexedDB stores for tweaks, versions, fingerprints, VFS checkpoints, health, activity, and jobs.
+  - **Page snapshot:** CDP AX tree plus DOMSnapshot attributes become an ARIA-style outline with refs. Form values, emails, and phone numbers are masked.
+  - **Page tools** (`inspect`, `query`, `eval_in_page`, `input`, `screenshot`, `console`, `reload`) run on the job's `TestTab` through scoped RPC. `query` uses Riff's own selector engine in a CDP isolated world.
+  - **Test harness:** `tests.js` runs in a sandboxed extension page. It has a null origin, no `chrome.*`, and `connect-src 'none'`, it is checked by the code checker in `tests` mode, and the globals that reach the host are shadowed.
+    - Each test runs on a reloaded page with the draft injected.
+    - Assertions poll for 5 s and read element state from an isolated world.
+    - Harness clicks get the same destructive-target refusal as the agent's own clicks.
+  - **`install`:** the service worker re-checks the hash, the manifest, and the checker. It then captures golden fingerprints, saves a version, and registers the tweak.
+  - **Registry:** list, on/off, undo (as a new version), re-registration after an extension update, and runtime fingerprint and `store` requests.
+  - **Job queue:** in the service worker, one job at a time, run by the agent host. Progress is streamed to the side panel, and messages sent mid-job reach the agent through `steer()`.
+  - **Runtime:** `onKey` (captures on `window` and stops page handlers when `preventDefault` is set, never while typing), `media`, `show`, and `store`. `ui` is planned for M4.
+  - **Codex review fixes (2 passes, about 25 findings):**
+    - **Checker:** lexical scopes, computed destructuring keys, and no assignment to globals.
+    - **Harness:** a per-run sealed secret, frozen and pinned built-ins, and realm destruction on timeout.
+    - **Runtime keys:** a dispatcher registered at `document_start` that pairs each keydown with its keyup and releases held keys on blur.
+    - **Handles:** handle methods enforce capabilities, and probes run with only `dom.read`.
+    - **Gate:** reads the click target's text right before every click and fails closed if it can't.
+    - **Refs and queries:** refs stay stable for the life of the document, and queries are serialized.
+    - **Navigation:** off-site top-level navigations and redirects are blocked.
+    - **Install and history:** `install` is bound to the job's tweak id and the repair capability lock is checked again in the service worker. Versions are allocated atomically, mutations are serialized per tweak, and a failed registration is rolled back. Undo walks back through history.
+    - **Credentials:** per-tweak tokens authenticate `store` and fingerprint requests.
+    - **Test tabs:** the installed copy of a tweak stands down in test tabs. Test-tab ownership is persisted, so a service-worker restart closes orphaned windows and fails the job.
+    - **Jobs:** the queue pump is serialized, and the agent host refuses a second job. Notes sent during start-up are buffered, and the panel filters events by job.
+  - **Known gaps (M2):**
+    - Harness anchor resolution takes the first selector that matches, while the runtime also scores matches against stored fingerprints. Refine and repair tests may look at a different element than the tweak uses.
+    - Drafts are injected into the test tab after the page loads, so a page's own *early* `window` key listener can run before a draft's key dispatcher (installed tweaks don't have this problem).
+    - A job interrupted by a service-worker restart is failed, not resumed.
 **M2 — Healing:** fingerprints, scoring, verdicts, health events, fallback promotion.
 **M3 — Repair:** triggers, queue, capability lock, budget, notifications.
 **M4 — Polish:** element picker, version history UI, export/import, onboarding, usage UI.

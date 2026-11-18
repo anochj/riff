@@ -11,7 +11,7 @@ export const DESTRUCTIVE_WORDS = [
   "unsubscribe", "cancel subscription", "transfer", "confirm", "submit", "place order", "sign out", "log out",
 ];
 
-const DESTRUCTIVE_RE = new RegExp(`\\b(${DESTRUCTIVE_WORDS.map((w) => w.replace(/\s+/g, "\\s+")).join("|")})\\b`, "i");
+export const DESTRUCTIVE_RE = new RegExp(`\\b(${DESTRUCTIVE_WORDS.map((w) => w.replace(/\s+/g, "\\s+")).join("|")})\\b`, "i");
 
 export interface GateState {
   kind: "build" | "refine" | "repair";

@@ -83,6 +83,30 @@ export function isValidMatchPattern(pattern: string): boolean {
   return rest.length > 0 && !rest.includes("*") && /^[a-z0-9.-]+(:\d+)?$/i.test(rest);
 }
 
+/** Does a URL fall under a Chrome match pattern? (Scheme, host with *. prefix, and path glob.) */
+export function matchesUrl(pattern: string, url: string): boolean {
+  if (!isValidMatchPattern(pattern)) return false;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  const [, scheme = "", host = "", path = ""] = /^(\*|https?|file):\/\/([^/]*)(\/.*)$/.exec(pattern) ?? [];
+  const proto = u.protocol.slice(0, -1);
+  if (scheme === "*" ? proto !== "http" && proto !== "https" : scheme !== proto) return false;
+  if (host !== "*") {
+    const h = u.hostname.toLowerCase();
+    const want = host.toLowerCase().replace(/:\d+$/, "");
+    if (want.startsWith("*.")) {
+      const base = want.slice(2);
+      if (h !== base && !h.endsWith(`.${base}`)) return false;
+    } else if (h !== want) return false;
+  }
+  const re = new RegExp(`^${path.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+  return re.test(u.pathname + u.search);
+}
+
 export function validateManifest(input: unknown): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
   const add = (path: string, message: string) => issues.push({ path, message });

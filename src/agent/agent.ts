@@ -6,10 +6,11 @@ import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { createModels, type Api, type Model } from "@earendil-works/pi-ai";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { call } from "../shared/rpc.ts";
-import { gate, type GateState } from "./gate.ts";
+import { matchesUrl, type TweakManifest } from "../shared/manifest.ts";
+import { gate } from "./gate.ts";
 import { systemPrompt, type JobKind } from "./prompt/index.ts";
-import { createTools, type PlanItem } from "./tools.ts";
-import type { Vfs } from "./vfs.ts";
+import { createTools, type PlanItem, type ToolContext } from "./tools.ts";
+import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
 
 export const BUDGET = { maxTurns: 40, maxToolCalls: 120, maxWallMs: 20 * 60 * 1000 } as const;
 
@@ -26,8 +27,15 @@ export interface RiffJob {
   id: string;
   kind: JobKind;
   model: Model<Api>;
+  startUrl: string;
+  tweakDir: string;
   vfs: Vfs;
-  gateState: Omit<GateState, "budgetExhausted">;
+  /** The installed manifest a repair started from (capability lock, SPEC §11.3). */
+  originalManifest?: TweakManifest;
+  /** Hash of the draft that last passed run_tests in this job (set by the run_tests tool). */
+  passedDraftHash(): string | undefined;
+  setPassedDraftHash(hash: string | undefined): void;
+  runTests: ToolContext["runTests"];
   onEvent(event: AgentEvent): void;
   onPlan(plan: PlanItem[]): void;
 }
@@ -43,7 +51,15 @@ export function createRiffAgent(job: RiffJob): Agent {
       systemPrompt: systemPrompt(job.kind),
       model: job.model,
       thinkingLevel: job.kind === "repair" ? "low" : "medium",
-      tools: createTools({ jobId: job.id, vfs: job.vfs, onPlan: job.onPlan }),
+      tools: createTools({
+        jobId: job.id,
+        vfs: job.vfs,
+        startUrl: job.startUrl,
+        tweakDir: job.tweakDir,
+        onPlan: job.onPlan,
+        runTests: job.runTests,
+        setPassedDraftHash: job.setPassedDraftHash,
+      }),
     },
     streamFn: riffStream,
     getApiKey: riffApiKey,
@@ -52,7 +68,31 @@ export function createRiffAgent(job: RiffJob): Agent {
     sessionId: job.id,
     beforeToolCall: async ({ toolCall, args }) => {
       toolCalls++;
-      return gate(toolCall.name, (args ?? {}) as Record<string, unknown>, { ...job.gateState, budgetExhausted: exhausted() });
+      const a = (args ?? {}) as Record<string, unknown>;
+      // The gate is synchronous; fetch what it needs about an input target first (SPEC §5.7).
+      let described: { name?: string; nearbyText?: string } | undefined;
+      if (toolCall.name === "input" && typeof a.ref === "string") {
+        const { description } = await call("page.describeRef", { jobId: job.id, ref: a.ref }).catch(() => ({ description: null }));
+        // Fail closed: if we can't read the target right now, don't touch it.
+        if (!description) return { block: true, reason: `couldn't read ${a.ref} on the page right now; run inspect again and use a current ref` };
+        described = description;
+      }
+      // Live draft state: the manifest and hash change as the agent edits files.
+      let manifest = {} as TweakManifest;
+      try {
+        manifest = JSON.parse(job.vfs.read(`${job.tweakDir}/manifest.json`) ?? "{}") as TweakManifest;
+      } catch {}
+      const currentDraftHash = toolCall.name === "install" ? await draftHash(draftFiles(job)) : "";
+      return gate(toolCall.name, a, {
+        kind: job.kind,
+        manifest,
+        originalManifest: job.originalManifest,
+        passedDraftHash: job.passedDraftHash(),
+        currentDraftHash,
+        describeRef: (ref) => (ref === a.ref ? described : undefined),
+        isAllowedUrl: (url) => (manifest.matches ?? []).some((pattern) => matchesUrl(pattern, url)) || sameOrigin(url, job.startUrl),
+        budgetExhausted: exhausted(),
+      });
     },
     finishTurn: () => {
       turns++;
@@ -62,4 +102,12 @@ export function createRiffAgent(job: RiffJob): Agent {
 
   agent.subscribe(async (event) => job.onEvent(event));
   return agent;
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
 }

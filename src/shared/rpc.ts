@@ -3,6 +3,9 @@
  * Offscreen documents only get chrome.runtime, so every privileged call goes through here.
  */
 import type { ListedModel } from "../auth/openai.ts";
+import type { HarnessOp } from "../background/harness-ops.ts";
+import type { QueryResult } from "../background/test-tab.ts";
+import type { TweakRecord } from "./db.ts";
 import type { TweakManifest } from "./manifest.ts";
 import { withTimeout } from "./timeout.ts";
 
@@ -29,17 +32,33 @@ export interface RpcMethods {
   /** Spike S2 diagnostics: a real pi-agent-core run in the offscreen agent host. */
   "agent.selfTest": { params: {}; result: { steps: SelfTestStep[] } };
 
-  "testTab.open": { params: { jobId: string; url: string }; result: { tabId: number } };
-  "testTab.close": { params: { jobId: string }; result: {} };
-  "cdp.send": { params: { jobId: string; method: string; commandParams?: Record<string, unknown> }; result: unknown };
+  /** Job test tabs (src/background/pages.ts). Every call is scoped to the job's own tab. */
+  "page.open": { params: { jobId: string }; result: { tabId: number } };
+  "page.close": { params: { jobId: string }; result: {} };
+  "page.inspect": { params: { jobId: string; ref?: string }; result: { text: string } };
+  "page.query": { params: { jobId: string; selectors: string[] }; result: { results: QueryResult[] } };
+  "page.describeRef": { params: { jobId: string; ref: string }; result: { description: { name: string; nearbyText: string } | null } };
+  "page.input": { params: { jobId: string; action: "click" | "type" | "press" | "hover"; ref?: string; text?: string }; result: {} };
+  "page.screenshot": { params: { jobId: string }; result: { data: string } };
+  "page.console": { params: { jobId: string; clear?: boolean }; result: { lines: string[] } };
+  "page.navigate": { params: { jobId: string; url?: string }; result: {} };
+  "page.probe": { params: { jobId: string; manifest: TweakManifest; code: string }; result: { result: unknown } };
 
   "userScripts.executeDraft": { params: { jobId: string; files: TweakFiles }; result: { results: unknown[] } };
-  "tweaks.install": { params: { jobId: string; files: TweakFiles; draftHash: string }; result: { version: number } };
-  "tweaks.list": { params: { site?: string }; result: { tweaks: TweakManifest[] } };
+  /** One test-harness operation (src/background/harness-ops.ts) for the job's test tab. */
+  "harness.op": { params: { jobId: string; files: TweakFiles; op: HarnessOp }; result: { result: unknown } };
+  "tweaks.install": {
+    params: { jobId: string; raw: { manifest: string; code: string; tests: string }; draftHash: string; reason: string };
+    result: { version: number; fingerprinted: string[]; notFound: string[] };
+  };
+  "tweaks.list": { params: { url?: string }; result: { tweaks: TweakRecord[] } };
   "tweaks.setEnabled": { params: { id: string; enabled: boolean }; result: {} };
   "tweaks.undo": { params: { id: string }; result: { version: number } };
 
-  "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string }; result: { jobId: string } };
+  "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string }; result: { jobId: string; tweakId: string } };
+  /** Deliver a mid-job message from the person to the running agent (pi steer()). */
+  "jobs.steer": { params: { jobId: string; text: string }; result: {} };
+  "jobs.current": { params: {}; result: { job: { id: string; kind: string; request: string; tweakId: string } | null } };
 }
 
 export interface SelfTestStep {
@@ -104,6 +123,7 @@ function isRpcRequest(m: unknown): m is RpcRequest {
 /** Health events posted by the runtime from user-script worlds (SPEC §9.3). */
 export interface HealthEvent {
   type: "riff.health";
+  token: string;
   tweakId: string;
   version: number;
   kind: "anchor" | "postcondition" | "error";

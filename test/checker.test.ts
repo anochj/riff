@@ -74,3 +74,32 @@ test("rejects redeclaring runtime names (the wrapper binds them with const)", ()
   expect(messages(`const find = 1;`)).toContain("`find` is a runtime function; pick another name");
   expect(messages(`function log() {}`)).toContain("`log` is a runtime function; pick another name");
 });
+
+test("tests mode allows test/expect and blocks host access", () => {
+  const ok = checkTweakCode(`test("x", async ({ page, anchor, tweak }) => { await page.click(anchor("a")); await expect(anchor("a")).toHaveText(/ok/); await expect(tweak).toHaveNoErrors(); });`, { capabilities: [], mode: "tests" });
+  expect(ok).toEqual([]);
+  const bad = checkTweakCode(`parent.postMessage({ type: "riff.testResults" }, "*"); find("a");`, { capabilities: [], mode: "tests" }).map((i) => i.message);
+  expect(bad).toContain("`parent` is not available in tweaks");
+  expect(bad.some((m) => m.startsWith("`find` is a runtime function"))).toBe(true);
+});
+
+test("a declaration only covers its own scope (no unlocking globals elsewhere)", () => {
+  expect(messages(`function f(chrome) { return chrome; } chrome.runtime;`)).toContain("`chrome` is not available in tweaks");
+  expect(messages(`{ const document = 1; } document.title;`)).toContain("`document` is not available in tweaks");
+  expect(messages(`try {} catch (fetch) {} fetch("/x");`)).toContain("`fetch` is not available in tweaks");
+  // Legit scoping still works.
+  expect(messages(`const a = 1; function g(b) { const c = a + b; return [1].map((d) => c + d); } log(g(2));`)).toEqual([]);
+  expect(messages(`for (const x of [1]) log(x); var y = 2; log(y);`)).toEqual([]);
+  expect(messages(`function h() { return k(); function k() { return 1; } } log(h());`)).toEqual([]);
+});
+
+test("computed destructuring keys are blocked", () => {
+  expect(messages(`const k = "x"; const { [k]: v } = {};`)).toContain("computed keys in destructuring (`{ [k]: v } = …`) are not allowed");
+  expect(messages(`const { ["constructor"]: F } = () => {};`)).toContain("property `constructor` is not allowed");
+  expect(messages(`const k = "x"; const o = { [k]: 1 }; log(o);`)).toEqual([]);
+});
+
+test("assignments to globals are blocked", () => {
+  expect(messages(`Promise = function () {};`)).toContain("cannot assign to `Promise`; declare your own variable");
+  expect(messages(`let n = 0; n += 1; n++; log(n);`)).toEqual([]);
+});

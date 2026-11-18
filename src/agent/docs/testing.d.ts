@@ -1,6 +1,10 @@
 /**
  * Riff test API for tests.js. Playwright-style; runs through the harness in the test tab.
  * Keep tests few and simple: prove the request works the way the person would check it.
+ * Each test starts on a freshly reloaded page with the draft injected. Only `test`, `expect` and
+ * standard built-ins are available (the code checker enforces this); assertions poll for 5 s.
+ * Tests run with the person's cookies: destructive clicks (buy, send, delete, …) are refused and
+ * non-GET requests are blocked.
  *
  *   test("speeds up while space is held", async ({ page, anchor }) => {
  *     await page.press("Space", { hold: 1000 });
@@ -24,8 +28,13 @@ interface Page {
 
 interface Matchers {
   toExist(): Promise<void>;
+  toBeVisible(): Promise<void>;
+  /** Not in the page, or not visible. */
   toBeHidden(): Promise<void>;
+  /** Whole text, whitespace-normalized; or a RegExp. */
   toHaveText(expected: string | RegExp): Promise<void>;
+  /** Substring of the text, whitespace-normalized; or a RegExp. */
+  toContainText(expected: string | RegExp): Promise<void>;
   toHaveAttr(name: string, expected?: string | RegExp): Promise<void>;
   toHaveStyle(prop: string, expected: string | RegExp): Promise<void>;
   toHaveMedia(expected: { playbackRate?: number; paused?: boolean; muted?: boolean }): Promise<void>;

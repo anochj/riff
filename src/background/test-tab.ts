@@ -10,7 +10,28 @@
  *  - trusted input (Input.dispatch*), screenshots, evaluation
  * Lives in the service worker; the agent host reaches it through RPC.
  */
+import { attributesFromDomSnapshot, compactSnapshot, type AXNode } from "../agent/snapshot.ts";
 import { withTimeout } from "../shared/timeout.ts";
+
+const MAX_CONSOLE = 200;
+let queryScript: Promise<string> | undefined;
+/** query.js (built from src/runtime/query-entry.ts), loaded once per service-worker lifetime. */
+const loadQueryScript = () => (queryScript ??= fetch(chrome.runtime.getURL("query.js")).then((r) => r.text()));
+
+export interface ElementState {
+  connected: boolean;
+  visible: boolean;
+  text: string;
+  attrs: Record<string, string>;
+  style: Record<string, string>;
+  media: { playbackRate: number; paused: boolean; muted: boolean; currentTime: number } | null;
+}
+
+export interface QueryResult {
+  selector: string;
+  count: number;
+  refs: string[];
+}
 
 export const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -57,6 +78,8 @@ export interface TestTabOptions {
   /** Default timeout for each CDP command. */
   commandTimeoutMs?: number;
   log?: (message: string) => void;
+  /** Top-level navigations (incl. redirects) outside this policy are blocked (M1 review). */
+  allowNavigation?: (url: string) => boolean;
 }
 
 export interface ChildTarget {
@@ -74,6 +97,17 @@ export class TestTab {
   readonly guardLog: GuardEntry[] = [];
   readonly children = new Map<string, ChildTarget>();
   readonly popupsClosed: string[] = [];
+  /** Recent console messages and uncaught errors from the page (root target). */
+  readonly consoleLog: string[] = [];
+  /** ref → backendDOMNodeId, valid until the next navigation. */
+  private readonly refs = new Map<string, number>();
+  private readonly refDescriptions = new Map<string, { role: string; name: string }>();
+  /** Stable refs for the current document: a ref never silently moves to another element. */
+  private readonly refByNode = new Map<number, string>();
+  private nextRef = 1;
+  private mainFrameId: string | undefined;
+  private allowNavigation: (url: string) => boolean = () => true;
+  private queryLock: Promise<unknown> = Promise.resolve();
   /** Set when Chrome detaches us, e.g. "canceled_by_user" when the debugging bar is dismissed. */
   detachedReason: string | undefined;
   /** Set when the fail-safe closed the window. */
@@ -85,6 +119,20 @@ export class TestTab {
     if (source.tabId !== this.tabId) return;
     const p = (params ?? {}) as Params;
     if (method === "Fetch.requestPaused") void this.handlePaused(p, source.sessionId);
+    else if (!source.sessionId && method === "Runtime.consoleAPICalled") {
+      const args = ((p.args ?? []) as { value?: unknown; description?: string }[]).map((a) => (a.value !== undefined ? String(a.value) : (a.description ?? ""))).join(" ");
+      this.pushConsole(`[${String(p.type)}] ${args}`);
+    } else if (!source.sessionId && method === "Runtime.exceptionThrown") {
+      const d = (p.exceptionDetails ?? {}) as { text?: string; exception?: { description?: string } };
+      this.pushConsole(`[uncaught] ${d.exception?.description ?? d.text ?? "error"}`);
+    } else if (!source.sessionId && method === "Runtime.executionContextsCleared") {
+      this.queryContext = undefined; // isolated worlds die with their document
+    } else if (!source.sessionId && method === "Page.frameNavigated" && !(p.frame as { parentId?: string })?.parentId) {
+      this.refs.clear(); // refs belong to the previous document
+      this.refDescriptions.clear();
+      this.refByNode.clear();
+      this.queryContext = undefined;
+    }
     else if (method === "Target.attachedToTarget") void this.setupChild(p);
     else if (method === "Target.detachedFromTarget") this.children.delete(String(p.sessionId));
   };
@@ -128,6 +176,7 @@ export class TestTab {
       throw new Error("could not open the test window");
     }
     const tab = new TestTab(win.id, tabId, options.commandTimeoutMs ?? 10_000, log);
+    if (options.allowNavigation) tab.allowNavigation = options.allowNavigation;
     try {
       tab.guardFocus(previous?.id);
       // Silence the whole tab. Unlike `video.muted`, tab mute leaves page state untouched, so the
@@ -138,6 +187,7 @@ export class TestTab {
       chrome.debugger.onEvent.addListener(tab.onEvent);
       chrome.debugger.onDetach.addListener(tab.onDetach);
       await tab.send("Page.enable");
+      tab.mainFrameId = (await tab.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree")).frameTree.frame.id;
       await tab.send("Page.setLifecycleEventsEnabled", { enabled: true });
       await tab.send("Runtime.enable");
       // Guard before any page script runs, then pick up OOPIFs and workers paused at start.
@@ -238,7 +288,10 @@ export class TestTab {
     const url = request.url ?? "";
     const body = pausedBody(request);
     const bodyHash = body === undefined ? undefined : await sha256(body);
-    const decision = guardDecision(method, url, bodyHash, this.allow);
+    const isTopLevelDocument = !sessionId && p.resourceType === "Document" && (!this.mainFrameId || p.frameId === this.mainFrameId);
+    const offPolicy = isTopLevelDocument && !url.startsWith("about:") && !this.allowNavigation(url);
+    const decision = offPolicy ? "blocked" : guardDecision(method, url, bodyHash, this.allow);
+    if (offPolicy) this.log(`blocked navigation outside the job's site: ${url}`);
     if (decision === "allowed") this.allow.delete(allowKey(method, url, bodyHash));
     const entry: GuardEntry = { method, url, resourceType: String(p.resourceType ?? ""), session: sessionId ?? "root", decision, enforced: false };
     this.guardLog.push(entry);
@@ -285,6 +338,247 @@ export class TestTab {
 
   async type(text: string): Promise<void> {
     await this.send("Input.insertText", { text });
+  }
+
+  private pushConsole(line: string): void {
+    this.consoleLog.push(line.slice(0, 500));
+    if (this.consoleLog.length > MAX_CONSOLE) this.consoleLog.splice(0, this.consoleLog.length - MAX_CONSOLE);
+  }
+
+  /** Compact accessibility snapshot (SPEC §5.5). Refs from it stay valid until the next navigation. */
+  async snapshot(scopeRef?: string, maxLines = 600): Promise<string> {
+    const root = scopeRef ? this.backendIdFor(scopeRef) : undefined;
+    const { nodes } = await this.send<{ nodes: AXNode[] }>("Accessibility.getFullAXTree", {}, 15_000);
+    const dom = await this.send<Parameters<typeof attributesFromDomSnapshot>[0]>("DOMSnapshot.captureSnapshot", { computedStyles: [] }, 15_000);
+    const snap = compactSnapshot(nodes, attributesFromDomSnapshot(dom), { rootBackendNodeId: root, maxLines });
+    // Map the snapshot's local numbering onto refs that stay put for this document.
+    const local = new Map<string, string>();
+    for (const [ref, id] of snap.refs) {
+      const stable = this.refFor(id);
+      local.set(ref, stable);
+      const d = snap.describe.get(id);
+      if (d) this.refDescriptions.set(stable, d);
+    }
+    return snap.text.replace(/\[ref=(e\d+)\]/g, (_m, r: string) => `[ref=${local.get(r) ?? r}]`);
+  }
+
+  private refFor(backendNodeId: number): string {
+    let ref = this.refByNode.get(backendNodeId);
+    if (!ref) {
+      ref = `e${this.nextRef++}`;
+      this.refByNode.set(backendNodeId, ref);
+      this.refs.set(ref, backendNodeId);
+    }
+    return ref;
+  }
+
+  /** Role and name of a ref from the last snapshot (may be stale; the gate uses describeLive). */
+  describeRef(ref: string): { role: string; name: string } | undefined {
+    return this.refDescriptions.get(ref);
+  }
+
+  /** What the element says right now, plus nearby text: for the destructive-input gate. */
+  async describeLive(ref: string): Promise<{ name: string; nearbyText: string }> {
+    const contextId = await this.isolatedContext();
+    const { object } = await this.send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId: this.backendIdFor(ref), executionContextId: contextId });
+    if (!object.objectId) throw new Error(`${ref} is gone`);
+    const r = await this.send<{ result?: { value?: { name: string; nearbyText: string } } }>("Runtime.callFunctionOn", {
+      objectId: object.objectId,
+      returnByValue: true,
+      functionDeclaration: `function () {
+        const el = this.nodeType === 1 ? this : this.parentElement;
+        if (!el) return { name: "", nearbyText: "" };
+        const name = [el.getAttribute("aria-label"), el.getAttribute("title"), el.value, el.innerText || el.textContent].filter(Boolean).join(" ").slice(0, 300);
+        const box = el.closest("form, [role=dialog], dialog, li, article, section, tr") || el.parentElement;
+        return { name, nearbyText: ((box && (box.innerText || box.textContent)) || "").slice(0, 300) };
+      }`,
+    });
+    if (!r.result?.value) throw new Error(`could not read ${ref}`);
+    return r.result.value;
+  }
+
+  backendIdForRef(ref: string): number {
+    return this.backendIdFor(ref);
+  }
+
+  private backendIdFor(ref: string): number {
+    const id = this.refs.get(ref);
+    if (id === undefined) throw new Error(`unknown ref ${ref}; take a new snapshot with inspect (refs reset on navigation)`);
+    return id;
+  }
+
+  /** Test selectors with Riff's own engine, in an isolated world the page can't touch. */
+  async query(selectors: string[]): Promise<QueryResult[]> {
+    return (await this.queryNodes(selectors)).map(({ selector, count, refs }) => ({ selector, count, refs }));
+  }
+
+  /** First selector (in order) that matches, like the runtime without stored fingerprints. */
+  async resolveFirst(selectors: string[]): Promise<{ backendNodeId: number; selector: string; index: number } | undefined> {
+    const results = await this.queryNodes(selectors);
+    for (const [index, r] of results.entries()) {
+      const id = r.backendNodeIds[0];
+      if (id !== undefined) return { backendNodeId: id, selector: r.selector, index };
+    }
+    return undefined;
+  }
+
+  private queryContext: Promise<number> | undefined;
+  /** One isolated world per document with query.js loaded; reset on navigation. */
+  private isolatedContext(): Promise<number> {
+    return (this.queryContext ??= (async () => {
+      const { frameTree } = await this.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree");
+      const { executionContextId } = await this.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "riff-query" });
+      const r = await this.send<{ exceptionDetails?: { text?: string } }>("Runtime.evaluate", { expression: `${await loadQueryScript()}\n;0`, contextId: executionContextId });
+      if (r.exceptionDetails) throw new Error(`could not load the query engine: ${r.exceptionDetails.text}`);
+      return executionContextId;
+    })().catch((err) => {
+      this.queryContext = undefined;
+      throw err;
+    }));
+  }
+
+  /** Fingerprint (SPEC §10.2) of a node, computed in the isolated world. */
+  async fingerprintNode(backendNodeId: number): Promise<unknown> {
+    const contextId = await this.isolatedContext();
+    const { object } = await this.send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, executionContextId: contextId });
+    if (!object.objectId) throw new Error("element is gone");
+    const r = await this.send<{ result?: { value?: unknown } }>("Runtime.callFunctionOn", {
+      objectId: object.objectId,
+      returnByValue: true,
+      functionDeclaration: "function () { return __riffQuery.fingerprint(this); }",
+    });
+    return r.result?.value;
+  }
+
+  /** Read an element's state from an isolated world (page scripts can't fake it). */
+  async elementState(backendNodeId: number, styleProps: string[] = []): Promise<ElementState> {
+    const contextId = await this.isolatedContext();
+    const { object } = await this.send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId, executionContextId: contextId });
+    if (!object.objectId) throw new Error("element is gone");
+    const r = await this.send<{ result?: { value?: ElementState } }>("Runtime.callFunctionOn", {
+      objectId: object.objectId,
+      returnByValue: true,
+      arguments: [{ value: styleProps }],
+      functionDeclaration: `function (styleProps) {
+        const el = this;
+        const cs = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const attrs = {};
+        for (const a of el.attributes) attrs[a.name] = a.value;
+        const style = {};
+        for (const p of styleProps) style[p] = cs.getPropertyValue(p);
+        const m = el instanceof HTMLMediaElement ? { playbackRate: el.playbackRate, paused: el.paused, muted: el.muted, currentTime: el.currentTime } : null;
+        return {
+          connected: el.isConnected,
+          // checkVisibility also accounts for hidden/transparent ancestors (M1 review).
+          visible: el.isConnected && r.width > 0 && r.height > 0 && (el.checkVisibility ? el.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true }) : cs.display !== "none" && cs.visibility !== "hidden" && Number(cs.opacity) > 0),
+          text: (el.innerText ?? el.textContent ?? "").trim().slice(0, 2000),
+          attrs, style, media: m,
+        };
+      }`,
+    });
+    if (!r.result?.value) throw new Error("could not read element state");
+    return r.result.value;
+  }
+
+  /** Queries share DOM markers, so run them one at a time per tab (M1 review). */
+  private queryNodes(selectors: string[]): Promise<(QueryResult & { backendNodeIds: number[] })[]> {
+    const run = this.queryLock.then(() => this.queryNodesUnlocked(selectors));
+    this.queryLock = run.catch(() => {});
+    return run;
+  }
+
+  private async queryNodesUnlocked(selectors: string[]): Promise<(QueryResult & { backendNodeIds: number[] })[]> {
+    const executionContextId = await this.isolatedContext();
+    const evalIn = (expression: string) =>
+      this.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string } }>("Runtime.evaluate", { expression, contextId: executionContextId, returnByValue: true });
+    const marked = await evalIn(`__riffQuery.mark(${JSON.stringify(selectors)})`);
+    if (marked.exceptionDetails) throw new Error(`query failed: ${marked.exceptionDetails.text}`);
+    const counts = (marked.result?.value ?? []) as number[];
+    const refsBySelector = selectors.map(() => [] as string[]);
+    const idsBySelector = selectors.map(() => [] as number[]);
+    try {
+      const { root } = await this.send<{ root: { nodeId: number } }>("DOM.getDocument", { depth: 0 });
+      const { nodeIds } = await this.send<{ nodeIds: number[] }>("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "[data-riff-query]" });
+      for (const nodeId of nodeIds) {
+        const { node } = await this.send<{ node: { backendNodeId: number; attributes?: string[] } }>("DOM.describeNode", { nodeId });
+        const attrs = node.attributes ?? [];
+        const mark = attrs[attrs.indexOf("data-riff-query") + 1] ?? "";
+        const ref = this.refFor(node.backendNodeId);
+        for (const i of mark.split(" ").map(Number)) {
+          refsBySelector[i]?.push(ref);
+          idsBySelector[i]?.push(node.backendNodeId);
+        }
+      }
+    } finally {
+      await evalIn("__riffQuery.clear()").catch(() => {});
+    }
+    // DOM.querySelectorAll returns document order, which matches the engine's order.
+    return selectors.map((selector, i) => ({ selector, count: counts[i] ?? 0, refs: refsBySelector[i] ?? [], backendNodeIds: idsBySelector[i] ?? [] }));
+  }
+
+  /** Centre of a ref's first content quad, after scrolling it into view. Refuses window-opening targets. */
+  private async pointFor(ref: string): Promise<{ x: number; y: number }> {
+    return this.pointForNode(this.backendIdFor(ref), ref);
+  }
+
+  private async pointForNode(backendNodeId: number, label: string): Promise<{ x: number; y: number }> {
+    await this.send("DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
+    const { object } = await this.send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId });
+    if (object.objectId) {
+      const r = await this.send<{ result?: { value?: boolean } }>("Runtime.callFunctionOn", {
+        objectId: object.objectId,
+        returnByValue: true,
+        functionDeclaration: `function () {
+          const el = this.closest ? this : this.parentElement;
+          if (!el) return false;
+          const link = el.closest("a[href]");
+          const form = el.form || el.closest("form");
+          const target = (el.getAttribute("formtarget") || (link && link.target) || (form && form.target) || "").toLowerCase();
+          return target !== "" && target !== "_self" && target !== "_top" && target !== "_parent" && !document.querySelector("iframe[name=" + JSON.stringify(target) + "]");
+        }`,
+      });
+      if (r.result?.value) throw new Error(`refused: ${label} would open a new window outside the network guard`);
+    }
+    const { quads } = await this.send<{ quads: number[][] }>("DOM.getContentQuads", { backendNodeId });
+    const q = quads[0];
+    if (!q || q.length < 8) throw new Error(`${label} is not visible on screen`);
+    return { x: (q[0]! + q[2]! + q[4]! + q[6]!) / 4, y: (q[1]! + q[3]! + q[5]! + q[7]!) / 4 };
+  }
+
+  async clickRef(ref: string): Promise<void> {
+    const { x, y } = await this.pointFor(ref);
+    await this.mouseClick(x, y);
+  }
+
+  async clickNode(backendNodeId: number, label: string): Promise<void> {
+    const { x, y } = await this.pointForNode(backendNodeId, label);
+    await this.mouseClick(x, y);
+  }
+
+  async hoverNode(backendNodeId: number, label: string): Promise<void> {
+    const { x, y } = await this.pointForNode(backendNodeId, label);
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  }
+
+  async focusNode(backendNodeId: number): Promise<void> {
+    await this.send("DOM.focus", { backendNodeId });
+  }
+
+  private async mouseClick(x: number, y: number): Promise<void> {
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+  }
+
+  async hoverRef(ref: string): Promise<void> {
+    const { x, y } = await this.pointFor(ref);
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  }
+
+  async typeIntoRef(ref: string, text: string): Promise<void> {
+    await this.send("DOM.focus", { backendNodeId: this.backendIdFor(ref) });
+    await this.type(text);
   }
 
   /** Chrome's view of the tab's audio: muted state and whether it is producing sound. */

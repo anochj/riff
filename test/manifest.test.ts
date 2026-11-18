@@ -45,3 +45,14 @@ test("capability lock blocks widening during repair", () => {
   expect(capabilityLockViolations(manifest, { ...manifest, capabilities: [...manifest.capabilities, "storage"] })).toEqual(["adds capabilities: storage"]);
   expect(capabilityLockViolations(manifest, { ...manifest, matches: ["*://*/*"] })).toEqual(["adds match patterns: *://*/*"]);
 });
+
+test("matchesUrl follows Chrome match-pattern rules", async () => {
+  const { matchesUrl } = await import("../src/shared/manifest.ts");
+  expect(matchesUrl("*://hianime.to/watch/*", "https://hianime.to/watch/one-piece?ep=3")).toBe(true);
+  expect(matchesUrl("*://hianime.to/watch/*", "https://hianime.to/home")).toBe(false);
+  expect(matchesUrl("https://*.example.com/*", "https://a.b.example.com/x")).toBe(true);
+  expect(matchesUrl("https://*.example.com/*", "https://example.com/")).toBe(true);
+  expect(matchesUrl("https://*.example.com/*", "https://evilexample.com/")).toBe(false);
+  expect(matchesUrl("https://example.com/*", "http://example.com/")).toBe(false);
+  expect(matchesUrl("*://*/*", "ftp://x/")).toBe(false);
+});

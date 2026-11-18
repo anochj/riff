@@ -22,8 +22,8 @@ export interface CheckIssue {
 
 export interface CheckOptions {
   capabilities: readonly Capability[];
-  /** "tweak" for tweak.js; "probe" for read-only eval_in_page snippets. */
-  mode?: "tweak" | "probe";
+  /** "tweak" for tweak.js; "probe" for read-only eval_in_page snippets; "tests" for tests.js. */
+  mode?: "tweak" | "probe" | "tests";
 }
 
 const PREFIX = '(async function __riffBody() {"use strict";\n';
@@ -50,49 +50,81 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
     return [{ line: Math.max(1, (e.loc?.line ?? 2) - 1), column: (e.loc?.column ?? 0) + 1, message: `syntax error: ${e.message.replace(/\s*\(\d+:\d+\)$/, "")}` }];
   }
 
-  // 1. Every name declared anywhere in the body (flat, conservative).
-  const declared = new Set<string>();
-  const declareName = (id: AnyNode) => {
-    // The wrapper binds runtime names with const; redeclaring one is a SyntaxError at injection time.
-    if (Object.hasOwn(RUNTIME_FUNCTIONS, id.name)) at(id, `\`${id.name}\` is a runtime function; pick another name`);
-    declared.add(id.name);
+  // 1. Lexical scopes (strict mode): a declaration only covers its own scope. A flat "declared
+  //    anywhere" set let `function f(chrome) {}` unlock the global `chrome` elsewhere (M1 review).
+  const scopes = new Map<AnyNode, Set<string>>();
+  const scopeOf = (node: AnyNode) => {
+    let set = scopes.get(node);
+    if (!set) scopes.set(node, (set = new Set()));
+    return set;
   };
-  const declarePattern = (p: AnyNode | null | undefined): void => {
+  const isFunction = (n: AnyNode) => n.type === "FunctionDeclaration" || n.type === "FunctionExpression" || n.type === "ArrowFunctionExpression";
+  const isBlock = (n: AnyNode) =>
+    isFunction(n) || ["Program", "BlockStatement", "ForStatement", "ForInStatement", "ForOfStatement", "SwitchStatement", "CatchClause", "StaticBlock"].includes(n.type);
+  /** Nearest enclosing scope node, excluding `self` (ancestors end with the node itself). */
+  const nearest = (ancestors: AnyNode[], pred: (n: AnyNode) => boolean, skipSelf = true) => {
+    for (let i = ancestors.length - (skipSelf ? 2 : 1); i >= 0; i--) if (pred(ancestors[i]!)) return ancestors[i]!;
+    return ancestors[0]!;
+  };
+  const declareName = (id: AnyNode, scope: AnyNode) => {
+    // The wrapper binds runtime names with const; redeclaring one is a SyntaxError at injection time.
+    if (mode !== "tests" && Object.hasOwn(RUNTIME_FUNCTIONS, id.name)) at(id, `\`${id.name}\` is a runtime function; pick another name`);
+    scopeOf(scope).add(id.name);
+  };
+  const declarePattern = (p: AnyNode | null | undefined, scope: AnyNode): void => {
     if (!p) return;
     switch (p.type) {
-      case "Identifier": declareName(p); break;
-      case "ObjectPattern": for (const prop of p.properties) declarePattern(prop.type === "RestElement" ? prop.argument : prop.value); break;
-      case "ArrayPattern": for (const el of p.elements) declarePattern(el); break;
-      case "RestElement": declarePattern(p.argument); break;
-      case "AssignmentPattern": declarePattern(p.left); break;
+      case "Identifier": declareName(p, scope); break;
+      case "ObjectPattern": for (const prop of p.properties) declarePattern(prop.type === "RestElement" ? prop.argument : prop.value, scope); break;
+      case "ArrayPattern": for (const el of p.elements) declarePattern(el, scope); break;
+      case "RestElement": declarePattern(p.argument, scope); break;
+      case "AssignmentPattern": declarePattern(p.left, scope); break;
     }
   };
-  fullAncestor(ast, (node: AnyNode) => {
+  fullAncestor(ast, (node: AnyNode, _state: unknown, ancestors: AnyNode[]) => {
     switch (node.type) {
-      case "VariableDeclarator": declarePattern(node.id); break;
+      case "VariableDeclaration": {
+        const scope = node.kind === "var" ? nearest(ancestors, (n) => isFunction(n) || n.type === "Program") : nearest(ancestors, isBlock);
+        for (const d of node.declarations) declarePattern(d.id, scope);
+        break;
+      }
       case "FunctionDeclaration":
+        // Strict mode: function declarations are block-scoped.
+        if (node.id) declareName(node.id, nearest(ancestors, isBlock));
+        for (const p of node.params) declarePattern(p, node);
+        break;
       case "FunctionExpression":
+        if (node.id && node.id.name !== "__riffBody") declareName(node.id, node);
+        for (const p of node.params) declarePattern(p, node);
+        break;
       case "ArrowFunctionExpression":
-        if (node.id && node.id.name !== "__riffBody") declareName(node.id);
-        for (const p of node.params) declarePattern(p);
+        for (const p of node.params) declarePattern(p, node);
         break;
       case "ClassDeclaration":
-      case "ClassExpression": if (node.id) declareName(node.id); break;
-      case "CatchClause": declarePattern(node.param); break;
+        if (node.id) declareName(node.id, nearest(ancestors, isBlock));
+        break;
+      case "ClassExpression":
+        if (node.id) declareName(node.id, node);
+        break;
+      case "CatchClause":
+        declarePattern(node.param, node);
+        break;
     }
   });
-  declared.delete("__riffBody");
+  const declaredAt = (name: string, ancestors: AnyNode[]) => ancestors.some((a) => scopes.get(a)?.has(name));
+  const allDeclared = new Set([...scopes.values()].flatMap((s) => [...s]));
 
   // 2. Names the body may use.
   const runtimeAllowed = new Set<string>();
   const runtimeDenied = new Map<string, string>();
   for (const [name, info] of Object.entries(RUNTIME_FUNCTIONS) as [RuntimeFunctionName, (typeof RUNTIME_FUNCTIONS)[RuntimeFunctionName]][]) {
-    if (mode === "probe" && !info.probe) runtimeDenied.set(name, "not available in read-only probes");
+    if (mode === "tests") runtimeDenied.set(name, "is a runtime function; tests use the page/anchor/tweak helpers from the test context");
+    else if (mode === "probe" && !info.probe) runtimeDenied.set(name, "not available in read-only probes");
     else if (info.capability && !options.capabilities.includes(info.capability)) runtimeDenied.set(name, `requires the "${info.capability}" capability`);
     else runtimeAllowed.add(name);
   }
-  const builtins = new Set<string>(ALLOWED_BUILTINS);
-  const known = [...declared, ...runtimeAllowed, ...builtins];
+  const builtins = new Set<string>(mode === "tests" ? [...ALLOWED_BUILTINS, "test", "expect"] : ALLOWED_BUILTINS);
+  const known = [...allDeclared, ...runtimeAllowed, ...builtins];
 
   fullAncestor(ast, (node: AnyNode, _state: unknown, ancestors: AnyNode[]) => {
     switch (node.type) {
@@ -100,8 +132,9 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         const parent = ancestors[ancestors.length - 2];
         if (parent?.type === "FunctionExpression" && parent.id === node && node.name === "__riffBody") return;
         const name = node.name as string;
-        if (declared.has(name) && !runtimeDenied.has(name)) return;
-        if (runtimeAllowed.has(name) || builtins.has(name) || declared.has(name)) return;
+        const local = declaredAt(name, ancestors);
+        if (local && (mode === "tests" || !runtimeDenied.has(name))) return;
+        if (runtimeAllowed.has(name) || builtins.has(name) || local) return;
         const denied = runtimeDenied.get(name);
         if (denied) return at(node, `\`${name}\` ${denied}`);
         return at(node, `\`${name}\` is not available in tweaks`, closest(name, known));
@@ -120,6 +153,13 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         }
         return;
       }
+      case "AssignmentExpression":
+      case "UpdateExpression": {
+        // Built-ins are frozen, but their global bindings could be replaced (`Promise = …`).
+        const target = (node.type === "AssignmentExpression" ? node.left : node.argument) as AnyNode;
+        if (target.type === "Identifier" && !declaredAt(target.name, ancestors)) at(target, `cannot assign to \`${target.name}\`; declare your own variable`);
+        return;
+      }
       case "Literal":
         if (typeof node.value === "string" && BANNED.has(node.value)) at(node, `string \`${node.value}\` is not allowed`);
         return;
@@ -135,8 +175,22 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         return at(node, "debugger statements are not allowed");
       case "Property":
       case "MethodDefinition":
-      case "PropertyDefinition":
-        if (!node.computed && BANNED.has(node.key?.name ?? node.key?.value)) at(node.key, `property \`${node.key.name ?? node.key.value}\` is not allowed`);
+      case "PropertyDefinition": {
+        const key = node.key as AnyNode;
+        const keyName = node.computed ? (key?.type === "Literal" ? key.value : undefined) : (key?.name ?? key?.value);
+        if (typeof keyName === "string" && BANNED.has(keyName)) at(key, `property \`${keyName}\` is not allowed`);
+        return;
+      }
+      case "ObjectPattern":
+        // acorn-walk doesn't visit a pattern's Property nodes, so check them here. Destructuring with
+        // a computed key reads a property, like `a[k]` (M1 review: it recovered Function).
+        for (const prop of node.properties as AnyNode[]) {
+          if (prop.type !== "Property") continue;
+          const key = prop.key as AnyNode;
+          const keyName = prop.computed ? (key.type === "Literal" ? key.value : undefined) : (key.name ?? key.value);
+          if (typeof keyName === "string" && BANNED.has(keyName)) at(key, `property \`${keyName}\` is not allowed`);
+          if (prop.computed && key.type !== "Literal") at(key, "computed keys in destructuring (`{ [k]: v } = …`) are not allowed");
+        }
         return;
     }
   });

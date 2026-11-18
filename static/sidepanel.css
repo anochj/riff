@@ -33,3 +33,14 @@ button:disabled { opacity: 0.6; cursor: default; }
 .check { overflow-wrap: anywhere; }
 .check.fail strong { color: var(--error); }
 .check .fine { white-space: pre-wrap; }
+h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; text-transform: none; }
+.tweaks { display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+.tweak { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tweak label { display: flex; align-items: center; gap: 8px; }
+button.link { background: none; color: var(--muted); padding: 2px 4px; text-decoration: underline; }
+.feed { flex: 1; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; }
+.msg { margin: 0; white-space: pre-wrap; }
+.msg.you { align-self: flex-end; background: var(--line); border-radius: 10px; padding: 6px 10px; max-width: 85%; }
+.msg.error { color: var(--error); }
+.msg.done { font-weight: 600; }
+.activity { margin: 0; }

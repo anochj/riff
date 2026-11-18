@@ -3,8 +3,43 @@
  * offscreen documents only have chrome.runtime.
  */
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
-import { call } from "../shared/rpc.ts";
-import type { Vfs } from "./vfs.ts";
+import { checkTweakCode } from "../checker/index.ts";
+import { checkSelector } from "../heal/selector-rules.ts";
+import { validateManifest, type Capability, type TweakManifest } from "../shared/manifest.ts";
+import { call, type TweakFiles } from "../shared/rpc.ts";
+import { applyPatch } from "./apply-patch.ts";
+import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
+
+/**
+ * Fast feedback after an edit (SPEC §8): lint tweak.js with the checker and validate manifest.json.
+ * Returned as text for the model; the hard gate is still run_tests / install.
+ */
+export function lintAfterEdit(vfs: Vfs, paths: string[]): string {
+  const notes: string[] = [];
+  for (const path of new Set(paths)) {
+    const dir = path.slice(0, path.lastIndexOf("/"));
+    if (path.endsWith("/manifest.json")) {
+      const text = vfs.read(path);
+      if (text === undefined) continue;
+      try {
+        const issues = validateManifest(JSON.parse(text));
+        if (issues.length) notes.push(`${path}:\n${issues.map((i) => `  ${i.path}: ${i.message}`).join("\n")}`);
+      } catch (err) {
+        notes.push(`${path}: invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else if (path.endsWith("/tweak.js")) {
+      const code = vfs.read(path);
+      if (code === undefined) continue;
+      let capabilities: Capability[] = [];
+      try {
+        capabilities = (JSON.parse(vfs.read(`${dir}/manifest.json`) ?? "{}") as { capabilities?: Capability[] }).capabilities ?? [];
+      } catch {}
+      const issues = checkTweakCode(code, { capabilities });
+      if (issues.length) notes.push(`${path}:\n${issues.map((i) => `  ${i.line}:${i.column} ${i.message}${i.suggestion ? ` (${i.suggestion})` : ""}`).join("\n")}`);
+    }
+  }
+  return notes.length ? `\n\nChecks found problems to fix:\n${notes.join("\n")}` : "";
+}
 
 export interface PlanItem {
   step: string;
@@ -14,7 +49,25 @@ export interface PlanItem {
 export interface ToolContext {
   jobId: string;
   vfs: Vfs;
+  /** The page the job started from; the test tab opens here on the first page tool call. */
+  startUrl: string;
+  /** Directory of the tweak being built, e.g. /tweaks/twk_123. */
+  tweakDir: string;
   onPlan(plan: PlanItem[]): void;
+  /** Runs tests.js in the sandboxed harness against the job's test tab (offscreen harness-host). */
+  runTests(files: TweakFiles): Promise<{ results: { name: string; ok: boolean; ms: number; error?: string }[]; loadError?: string }>;
+  setPassedDraftHash(hash: string | undefined): void;
+}
+
+/** Parse the draft manifest from the VFS (page probes need its anchors and capabilities). */
+export function draftManifest(ctx: Pick<ToolContext, "vfs" | "tweakDir">): TweakManifest {
+  const text = ctx.vfs.read(`${ctx.tweakDir}/manifest.json`);
+  if (!text) throw new Error(`write ${ctx.tweakDir}/manifest.json first`);
+  try {
+    return JSON.parse(text) as TweakManifest;
+  } catch (err) {
+    throw new Error(`${ctx.tweakDir}/manifest.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 const MAX_OUTPUT_CHARS = 40_000; // ≈10k tokens
@@ -42,6 +95,12 @@ const obj = (properties: Record<string, Schema>, required: string[] = []): Schem
 const str = (description: string): Schema => ({ type: "string", description });
 
 export function createTools(ctx: ToolContext): AgentTool<any>[] {
+  let opened: Promise<unknown> | undefined;
+  /** Open the job's test tab once, at the page the job started from. */
+  const page = () => (opened ??= call("page.open", { jobId: ctx.jobId }).catch((err) => {
+    opened = undefined;
+    throw err;
+  }));
   return [
     {
       name: "read",
@@ -62,7 +121,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       async execute(_id, { path, content }: { path: string; content: string }) {
         if (ctx.vfs.read(path) !== undefined) throw new Error(`${path} exists; use apply_patch`);
         ctx.vfs.write(path, content);
-        return text(`created ${path}`);
+        return text(`created ${path}${lintAfterEdit(ctx.vfs, [path])}`);
       },
     },
     {
@@ -70,7 +129,16 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       label: "Edit files",
       description: "Edit files using the *** Begin Patch / *** End Patch format (Add File, Update File, Delete File hunks).",
       parameters: obj({ input: str("The full patch text") }, ["input"]),
-      execute: notYet("apply_patch", "M1: port OpenAI's apply_patch parser"),
+      async execute(_id, { input }: { input: string }) {
+        const r = applyPatch(ctx.vfs, input);
+        const summary = [
+          ...r.added.map((p) => `A ${p}`),
+          ...r.updated.map((p) => `M ${p}`),
+          ...r.deleted.map((p) => `D ${p}`),
+          ...r.moved.map((m) => `R ${m.from} → ${m.to}`),
+        ].join("\n");
+        return text(`Done.\n${summary}${lintAfterEdit(ctx.vfs, [...r.added, ...r.updated, ...r.moved.map((m) => m.to)])}`);
+      },
     },
     {
       name: "update_plan",
@@ -95,38 +163,58 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
     {
       name: "inspect",
       label: "Inspect page",
-      description: "Compact accessibility snapshot of the test tab (refs, roles, names, stable attributes). Optionally scoped to a ref.",
+      description: "Compact accessibility snapshot of the test tab: roles, names, stable attributes, and refs for query/input. Pass a ref to expand one subtree. Refs reset when the page navigates.",
       parameters: obj({ ref: str("Optional ref to scope the snapshot to") }),
-      execute: notYet("inspect", "M1: CDP Accessibility.getFullAXTree compactor"),
+      async execute(_id, { ref }: { ref?: string }) {
+        await page();
+        return text((await call("page.inspect", { jobId: ctx.jobId, ref })).text || "(empty page)");
+      },
     },
     {
       name: "query",
       label: "Test selectors",
-      description: "Test selectors on the test tab. Returns match counts, refs, and selector-rule verdicts.",
-      parameters: obj({ selectors: { type: "array", items: { type: "string" } } }, ["selectors"]),
-      execute: notYet("query", "M1"),
+      description: "Test selectors with Riff's selector engine (CSS, role=<role>[name=/re/i], text=<exact text>). Returns match counts, refs, and whether each selector follows the selector rules.",
+      parameters: obj({ selectors: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 20 } }, ["selectors"]),
+      async execute(_id, { selectors }: { selectors: string[] }) {
+        await page();
+        const { results } = await call("page.query", { jobId: ctx.jobId, selectors });
+        const lines = results.map((r) => {
+          const v = checkSelector(r.selector);
+          const rule = v.ok ? `ok (${v.tier})` : `RULES: ${v.problems.join("; ")}`;
+          return `${r.selector}\n  matches: ${r.count}${r.refs.length ? ` → ${r.refs.join(", ")}${r.count > r.refs.length ? " …" : ""}` : ""}\n  ${rule}`;
+        });
+        return text(lines.join("\n"));
+      },
     },
     {
       name: "eval_in_page",
       label: "Probe page",
-      description: "Run a read-only probe in the test tab using runtime read functions (find, findAll, log, url).",
-      parameters: obj({ code: str("Probe body") }, ["code"]),
-      execute: notYet("eval_in_page", "M1"),
+      description: "Run a read-only probe in the test tab, in a locked user-script world with the draft manifest's anchors. Only find, findAll, url, wait and log are available; return a JSON-serializable value.",
+      parameters: obj({ code: str("Probe body, e.g. const h = find('player'); return h && h.text();") }, ["code"]),
+      async execute(_id, { code }: { code: string }) {
+        await page();
+        const { result } = await call("page.probe", { jobId: ctx.jobId, manifest: draftManifest(ctx), code });
+        return text(JSON.stringify(result, null, 2) ?? "undefined");
+      },
     },
     {
       name: "input",
       label: "Interact",
-      description: "Trusted click, type, key press or hover in the test tab.",
+      description: "Trusted click, type, key press or hover in the test tab. click/type/hover need a ref from inspect or query; press takes a key name in text (Enter, Escape, Space, ArrowRight, …). Destructive targets and clicks that open new windows are refused.",
       parameters: obj(
         {
           action: { type: "string", enum: ["click", "type", "press", "hover"] },
           ref: str("Target ref from inspect/query"),
-          text: str("Text to type or key to press"),
+          text: str("Text to type, or the key to press"),
         },
         ["action"],
       ),
       executionMode: "sequential",
-      execute: notYet("input", "M1: CDP Input.dispatch*"),
+      async execute(_id, args: { action: "click" | "type" | "press" | "hover"; ref?: string; text?: string }) {
+        await page();
+        await call("page.input", { jobId: ctx.jobId, ...args });
+        return text(`${args.action} done`);
+      },
     },
     {
       name: "screenshot",
@@ -134,16 +222,21 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       description: "Screenshot of the test tab.",
       parameters: obj({}),
       async execute() {
-        const result = (await call("cdp.send", { jobId: ctx.jobId, method: "Page.captureScreenshot", commandParams: { format: "png" } })) as { data: string };
-        return { content: [{ type: "image", data: result.data, mimeType: "image/png" }], details: undefined };
+        await page();
+        const { data } = await call("page.screenshot", { jobId: ctx.jobId });
+        return { content: [{ type: "image", data, mimeType: "image/png" }], details: undefined };
       },
     },
     {
       name: "console",
       label: "Console",
-      description: "Recent console messages and errors from the test tab, including errors thrown by the draft.",
-      parameters: obj({}),
-      execute: notYet("console", "M1"),
+      description: "Recent console messages and uncaught errors from the test tab, including errors thrown by the draft.",
+      parameters: obj({ clear: { type: "boolean", description: "Clear after reading" } }),
+      async execute(_id, { clear }: { clear?: boolean }) {
+        await page();
+        const { lines } = await call("page.console", { jobId: ctx.jobId, clear });
+        return text(lines.length ? lines.join("\n") : "(no console output)");
+      },
     },
     {
       name: "reload",
@@ -152,8 +245,8 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       parameters: obj({ url: str("Optional URL (same sites only)") }),
       executionMode: "sequential",
       async execute(_id, { url }: { url?: string }) {
-        if (url) await call("cdp.send", { jobId: ctx.jobId, method: "Page.navigate", commandParams: { url } });
-        else await call("cdp.send", { jobId: ctx.jobId, method: "Page.reload", commandParams: {} });
+        await page();
+        await call("page.navigate", { jobId: ctx.jobId, url });
         return text(url ? `navigated to ${url}` : "reloaded");
       },
     },
@@ -163,15 +256,48 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       description: "Inject the current draft into the test tab and run tests.js. Returns results and the draft hash.",
       parameters: obj({}),
       executionMode: "sequential",
-      execute: notYet("run_tests", "M1: harness"),
+      async execute() {
+        await page();
+        const raw = draftFiles(ctx);
+        let manifest: TweakManifest;
+        try {
+          manifest = JSON.parse(raw.manifest) as TweakManifest;
+        } catch {
+          throw new Error(`${ctx.tweakDir}/manifest.json is missing or not valid JSON`);
+        }
+        const problems = [
+          ...validateManifest(manifest).map((i) => `manifest.json ${i.path}: ${i.message}`),
+          ...checkTweakCode(raw.code, { capabilities: manifest.capabilities ?? [] }).map((i) => `tweak.js ${i.line}:${i.column} ${i.message}`),
+          ...(raw.tests.trim() ? checkTweakCode(raw.tests, { capabilities: [], mode: "tests" }).map((i) => `tests.js ${i.line}:${i.column} ${i.message}`) : ["tests.js is empty: write at least one test"]),
+        ];
+        // Any edit invalidates an earlier pass.
+        ctx.setPassedDraftHash(undefined);
+        if (problems.length) return text(`Not run: fix these first.\n${problems.join("\n")}`);
+        const hash = await draftHash(raw);
+        const run = await ctx.runTests({ manifest, code: raw.code, tests: raw.tests });
+        const passed = !run.loadError && run.results.length > 0 && run.results.every((r) => r.ok);
+        if (passed) ctx.setPassedDraftHash(hash);
+        const lines = run.results.map((r) => `${r.ok ? "✓" : "✗"} ${r.name} (${r.ms} ms)${r.error ? `\n    ${r.error.replace(/\n/g, "\n    ")}` : ""}`);
+        const head = run.loadError ? `✗ ${run.loadError}` : `${run.results.filter((r) => r.ok).length}/${run.results.length} passed`;
+        return text(`${head}\n${lines.join("\n")}${passed ? `\n\nAll tests passed for draft ${hash.slice(0, 12)}. You can install it now; any edit means running the tests again.` : ""}`);
+      },
     },
     {
       name: "install",
       label: "Install",
       description: "Turn the tested draft into a live tweak. Refused unless the current draft passed run_tests.",
-      parameters: obj({}),
+      parameters: obj({ reason: { type: "string", enum: ["build", "refine", "repair"], description: "Why this version exists" } }),
       executionMode: "sequential",
-      execute: notYet("install", "M1: wire tweaks.install RPC with draft files + hash"),
+      async execute(_id, { reason }: { reason?: string }) {
+        // The gate already refused this call unless the current draft hash passed run_tests.
+        const raw = draftFiles(ctx);
+        const hash = await draftHash(raw);
+        const r = await call("tweaks.install", { jobId: ctx.jobId, raw, draftHash: hash, reason: reason ?? "build" });
+        return text(
+          `Installed v${r.version}. It now runs automatically on matching pages.` +
+            (r.notFound.length ? `\nNo golden fingerprint yet for: ${r.notFound.join(", ")} (they weren't on the page); they'll be captured on first confident match.` : ""),
+        );
+      },
     },
   ];
 }

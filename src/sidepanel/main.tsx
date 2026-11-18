@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { call, type SelfTestProgress, type SelfTestStep } from "../shared/rpc.ts";
-import type { PlanItem } from "../agent/tools.ts";
+import { Workspace } from "./workspace.tsx";
 
 type Status = "loading" | "needs-user-scripts" | "signed-out" | "ready";
 
@@ -17,8 +17,6 @@ async function userScriptsEnabled(): Promise<boolean> {
 
 function App() {
   const [status, setStatus] = useState<Status>("loading");
-  const [request, setRequest] = useState("");
-  const [plan, setPlan] = useState<PlanItem[]>([]);
   const [error, setError] = useState<string>();
   const [signingIn, setSigningIn] = useState(false);
   const [steps, setSteps] = useState<SelfTestStep[]>();
@@ -34,8 +32,7 @@ function App() {
 
   useEffect(() => {
     void refresh();
-    const onMessage = (m: { type?: string; plan?: PlanItem[] } & Omit<Partial<SelfTestProgress>, "type">, sender: chrome.runtime.MessageSender) => {
-      if (m?.type === "riff.plan" && m.plan) setPlan(m.plan);
+    const onMessage = (m: { type?: string } & Omit<Partial<SelfTestProgress>, "type">, sender: chrome.runtime.MessageSender) => {
       if (m?.type === "riff.authChanged") {
         setSigningIn(false);
         void refresh();
@@ -90,32 +87,8 @@ function App() {
 
   return (
     <main className="chat">
-      <section className="plan">
-        {plan.map((item, i) => (
-          <div key={i} className={`step ${item.status}`}>{item.step}</div>
-        ))}
-      </section>
-      <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!request.trim()) return;
-          void run(async () => {
-            const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-            await call("jobs.enqueue", { kind: "build", tabId: tab?.id, request });
-            setRequest("");
-          });
-        }}
-      >
-        <textarea value={request} onChange={(e) => setRequest(e.target.value)} placeholder="Describe a change to this site…" rows={3} />
-        <div className="row">
-          <span className="fine">
-            Using ChatGPT plan · <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage</a>
-          </span>
-          <button type="submit">Make it</button>
-        </div>
-        {error && <p className="error">{error}</p>}
-      </form>
+      <Workspace onError={setError} />
+      {error && <p className="error">{error}</p>}
       <details className="diagnostics">
         <summary>Diagnostics</summary>
         <button

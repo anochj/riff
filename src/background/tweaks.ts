@@ -1,0 +1,213 @@
+/**
+ * Tweak registry in the service worker (SPEC §6.4, §12): install, list, enable/disable, undo,
+ * re-registration after updates, per-tweak credentials, and fingerprints for the runtime.
+ * The SW is the only writer. Mutations of one tweak are serialized.
+ */
+import { draftHash } from "../agent/vfs.ts";
+import { checkTweakCode } from "../checker/index.ts";
+import type { Fingerprint } from "../heal/fingerprint.ts";
+import { Store, type ActivityRecord, type FingerprintRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
+import { capabilityLockViolations, matchesUrl, validateManifest, type TweakManifest } from "../shared/manifest.ts";
+import { jobRecord } from "./jobs.ts";
+import { pageFor } from "./pages.ts";
+import { register, unregister } from "./registry.ts";
+
+let store: Promise<Store> | undefined;
+export const db = () => (store ??= Store.open());
+
+export interface RawDraft {
+  manifest: string;
+  code: string;
+  tests: string;
+}
+
+export async function logActivity(entry: Omit<ActivityRecord, "id" | "at">): Promise<void> {
+  await (await db()).put<ActivityRecord>("activity", { ...entry, at: Date.now() });
+}
+
+// ── Per-tweak serialization ──────────────────────────────────────────────────
+
+const locks = new Map<string, Promise<unknown>>();
+/** Run `fn` after any in-flight mutation of the same tweak (M1 review: stale snapshots overwrote installs). */
+function withTweakLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const run = (locks.get(id) ?? Promise.resolve()).then(fn, fn);
+  locks.set(id, run.catch(() => {}));
+  return run;
+}
+
+// ── Credentials (SPEC §7.3): runtime messages carry a token; the SW maps it to a tweak ──
+
+const TOKENS_KEY = "riff.tokens";
+type TokenMap = Record<string, string>; // token → tweakId
+const draftTokens = new Map<string, { tweakId: string; jobId: string }>();
+
+export async function tokenFor(tweakId: string): Promise<string> {
+  const map = ((await chrome.storage.local.get(TOKENS_KEY))[TOKENS_KEY] ?? {}) as TokenMap;
+  const existing = Object.entries(map).find(([, id]) => id === tweakId)?.[0];
+  if (existing) return existing;
+  const token = crypto.randomUUID();
+  await chrome.storage.local.set({ [TOKENS_KEY]: { ...map, [token]: tweakId } });
+  return token;
+}
+
+/** Drafts get their own short-lived token per job, so their storage stays separate from the installed tweak. */
+export function draftTokenFor(jobId: string, tweakId: string): string {
+  for (const [token, d] of draftTokens) if (d.jobId === jobId && d.tweakId === tweakId) return token;
+  const token = crypto.randomUUID();
+  draftTokens.set(token, { tweakId, jobId });
+  return token;
+}
+
+export async function resolveToken(token: unknown): Promise<{ tweakId: string; draft: boolean } | undefined> {
+  if (typeof token !== "string") return undefined;
+  const d = draftTokens.get(token);
+  if (d) return { tweakId: d.tweakId, draft: true };
+  const map = ((await chrome.storage.local.get(TOKENS_KEY))[TOKENS_KEY] ?? {}) as TokenMap;
+  const tweakId = map[token];
+  return tweakId ? { tweakId, draft: false } : undefined;
+}
+
+// ── Install ──────────────────────────────────────────────────────────────────
+
+/**
+ * Turn a tested draft into a live tweak (SPEC §6.4). The agent host's gate is the test-pass check;
+ * the SW re-checks what it can verify itself: the job owns this tweak id, the manifest and code
+ * are valid, repairs keep the capability lock, and the files match the hash that passed.
+ */
+export async function installDraft(jobId: string, raw: RawDraft, testedHash: string, reason: string): Promise<{ version: number; fingerprinted: string[]; notFound: string[] }> {
+  if ((await draftHash(raw)) !== testedHash) throw new Error("install refused: these files are not the draft that passed run_tests");
+  const parsed = JSON.parse(raw.manifest) as TweakManifest;
+  const job = await jobRecord(jobId);
+  if (!job || job.status !== "running") throw new Error("install refused: no running job");
+  if (parsed.id !== job.tweakId) throw new Error(`install refused: this job owns tweak ${job.tweakId}, but the manifest id is ${parsed.id}`);
+  const issues = validateManifest(parsed);
+  if (issues.length) throw new Error(`install refused: manifest invalid: ${issues.map((i) => `${i.path} ${i.message}`).join("; ")}`);
+  const codeIssues = checkTweakCode(raw.code, { capabilities: parsed.capabilities });
+  if (codeIssues.length) throw new Error(`install refused: tweak.js fails the checker: ${codeIssues.map((i) => i.message).join("; ")}`);
+
+  return withTweakLock(parsed.id, async () => {
+    const s = await db();
+    const before = await s.get<TweakRecord>("tweaks", parsed.id);
+    if (job.kind === "repair" && before) {
+      const violations = capabilityLockViolations(before.manifest, parsed);
+      if (violations.length) throw new Error(`install refused (capability lock): ${violations.join("; ")}`);
+    }
+
+    // Golden fingerprints from the real elements in the test tab (SPEC §10.5).
+    const tab = pageFor(jobId);
+    const fingerprinted: string[] = [];
+    const notFound: string[] = [];
+    const now = Date.now();
+    const records: FingerprintRecord[] = [];
+    for (const anchor of parsed.anchors) {
+      const hit = await tab.resolveFirst(anchor.selectors).catch(() => undefined);
+      const fp = hit ? ((await tab.fingerprintNode(hit.backendNodeId).catch(() => undefined)) as Fingerprint | undefined) : undefined;
+      if (fp) {
+        records.push({ tweakId: parsed.id, anchorId: anchor.id, golden: fp, latest: fp, updatedAt: now });
+        fingerprinted.push(anchor.id);
+      } else notFound.push(anchor.id);
+    }
+
+    const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, reason, draftHash: testedHash, createdAt: now });
+    try {
+      await register(saved.manifest, raw.code, await tokenFor(parsed.id));
+    } catch (err) {
+      // Keep storage and Chrome in agreement: roll the pointer back if registration fails.
+      if (before) await s.put("tweaks", before);
+      else await s.delete("tweaks", parsed.id);
+      await s.delete("versions", [parsed.id, saved.version]);
+      throw new Error(`install failed while registering the script: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    for (const r of records) await s.put("fingerprints", r);
+    await logActivity({ tweakId: parsed.id, kind: "install", message: `v${saved.version} installed (${reason})${notFound.length ? `; no golden fingerprint yet for ${notFound.join(", ")}` : ""}` });
+    await applyToOpenTab(job.startUrl, saved.manifest);
+    return { version: saved.version, fingerprinted, notFound };
+  });
+}
+
+/**
+ * Registration only affects future page loads. Reload the person's tab that started the job (or
+ * the active tab) when it matches, so the change shows up right away (SPEC §2.2 step 5).
+ */
+async function applyToOpenTab(url: string | undefined, manifest: TweakManifest): Promise<void> {
+  const candidates = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  for (const t of candidates) {
+    if (t.id === undefined || !t.url) continue;
+    const matches = manifest.matches.some((p) => matchesUrl(p, t.url!)) && !(manifest.excludeMatches ?? []).some((p) => matchesUrl(p, t.url!));
+    if (matches || (url && t.url === url)) await chrome.tabs.reload(t.id).catch(() => {});
+  }
+}
+
+// ── Manage ───────────────────────────────────────────────────────────────────
+
+/** Tweaks that apply to `url` (match-pattern semantics, honouring excludeMatches). */
+export async function listTweaks(url?: string): Promise<TweakRecord[]> {
+  const all = await (await db()).all<TweakRecord>("tweaks");
+  if (!url) return all;
+  return all.filter((t) => t.manifest.matches.some((p) => matchesUrl(p, url)) && !(t.manifest.excludeMatches ?? []).some((p) => matchesUrl(p, url)));
+}
+
+async function currentVersion(id: string): Promise<{ tweak: TweakRecord; version: VersionRecord }> {
+  const s = await db();
+  const tweak = await s.get<TweakRecord>("tweaks", id);
+  if (!tweak) throw new Error(`no tweak ${id}`);
+  const version = await s.get<VersionRecord>("versions", [id, tweak.version]);
+  if (!version) throw new Error(`tweak ${id} has no v${tweak.version}`);
+  return { tweak, version };
+}
+
+export function setEnabled(id: string, enabled: boolean): Promise<void> {
+  return withTweakLock(id, async () => {
+    const { tweak, version } = await currentVersion(id); // fresh read inside the lock
+    if (enabled) await register(version.manifest, version.code, await tokenFor(id));
+    else await unregister(id);
+    await (await db()).put("tweaks", { ...tweak, enabled, updatedAt: Date.now() });
+    await logActivity({ tweakId: id, kind: enabled ? "enable" : "disable", message: enabled ? "turned on" : "turned off" });
+    await applyToOpenTab(undefined, version.manifest);
+  });
+}
+
+/**
+ * One-click undo: restore the version before the one currently in effect. Repeated undos keep
+ * walking back (M1 review: they alternated). History is kept; undo itself is a new version.
+ */
+export function undo(id: string): Promise<number> {
+  return withTweakLock(id, async () => {
+    const s = await db();
+    const { tweak, version: current } = await currentVersion(id);
+    const effective = current.restores ?? current.version;
+    const versions = (await s.byTweak<VersionRecord>("versions", id)).filter((v) => v.restores === undefined).sort((a, b) => b.version - a.version);
+    const previous = versions.find((v) => v.version < effective);
+    if (!previous) throw new Error("there is no earlier version to go back to");
+    const { version: _old, ...rest } = previous;
+    const saved = await s.appendVersion({ ...rest, reason: `undo to v${previous.version}`, restores: previous.version, createdAt: Date.now() }, tweak.enabled);
+    if (tweak.enabled) await register(saved.manifest, previous.code, await tokenFor(id));
+    await logActivity({ tweakId: id, kind: "undo", message: `back to v${previous.version} (now v${saved.version})` });
+    await applyToOpenTab(undefined, saved.manifest);
+    return saved.version;
+  });
+}
+
+/** Registered user scripts are cleared on extension update (SPEC §6.4). */
+export async function reregisterAll(): Promise<number> {
+  let n = 0;
+  for (const t of await listTweaks()) {
+    if (!t.enabled) continue;
+    const { version } = await currentVersion(t.id);
+    await register(version.manifest, version.code, await tokenFor(t.id));
+    n++;
+  }
+  return n;
+}
+
+/** Runtime boot request: golden + latest per anchor. */
+export async function fingerprintsFor(tweakId: string): Promise<Record<string, { golden: Fingerprint; latest: Fingerprint }>> {
+  const recs = await (await db()).byTweak<FingerprintRecord>("fingerprints", tweakId);
+  return Object.fromEntries(recs.map((r) => [r.anchorId, { golden: r.golden, latest: r.latest }]));
+}
+
+/** Does the installed tweak have a capability? (Drafts are checked by the checker instead.) */
+export async function installedHasCapability(tweakId: string, cap: string): Promise<boolean> {
+  const t = await (await db()).get<TweakRecord>("tweaks", tweakId);
+  return Boolean(t?.manifest.capabilities.includes(cap as never));
+}

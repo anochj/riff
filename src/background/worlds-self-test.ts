@@ -304,7 +304,7 @@ export async function worldsSelfTest(runId: string): Promise<SelfTestStep[]> {
         return { found: String(Boolean(h)), text: h ? h.text() : "", matchedBy: h ? h.matchedBy : "", __riffRemoved: String(typeof globalThis.__riff === "undefined"), actIsUndefined: String(typeof act === "undefined"), fetch: net };`;
       const worldId = `${prefix}-boot`;
       await configure(worldId, WORLD_CSP);
-      const result = await execute(worldId, [{ file: "runtime.js" }, { code: wrapBody(manifest, body) }], "USER_SCRIPT", 12_000) as Record<string, string> | undefined;
+      const result = await execute(worldId, [{ file: "runtime.js" }, { code: wrapBody(manifest, body, "s3-diagnostic") }], "USER_SCRIPT", 12_000) as Record<string, string> | undefined;
       if (result?.found !== "true" || result.__riffRemoved !== "true" || result.actIsUndefined !== "true" || result.fetch?.includes("timed out")) {
         throw new Error(`runtime boot/capability check failed: ${format(result)}`);
       }

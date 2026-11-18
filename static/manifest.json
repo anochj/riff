@@ -45,5 +45,13 @@
         "<all_urls>"
       ]
     }
-  ]
+  ],
+  "sandbox": {
+    "pages": [
+      "harness.html"
+    ]
+  },
+  "content_security_policy": {
+    "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; img-src 'none'; style-src 'none'"
+  }
 }

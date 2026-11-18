@@ -11,8 +11,12 @@ export const worldIdFor = (tweakId: string) => `riff-${tweakId}`;
 export const scriptIdFor = (tweakId: string) => `riff-${tweakId}`;
 
 /** Wrap a body so the runtime can boot it with capability-scoped globals. */
-export function wrapBody(manifest: TweakManifest, body: string): string {
-  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest });
+/**
+ * Wrap a body so the runtime can boot it with capability-scoped globals. `token` is this tweak's
+ * credential for runtime → service-worker messages; it lives only in this world's code.
+ */
+export function wrapBody(manifest: TweakManifest, body: string, token: string): string {
+  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token });
   return `globalThis.__riff?.boot(${header}, async function (riff) {\n"use strict";\nconst { ${runtimeParamList()} } = riff;\n${body}\n});`;
 }
 
@@ -31,7 +35,7 @@ export async function userScriptsAvailable(): Promise<boolean> {
   }
 }
 
-export async function register(manifest: TweakManifest, body: string): Promise<void> {
+export async function register(manifest: TweakManifest, body: string, token: string): Promise<void> {
   const worldId = worldIdFor(manifest.id);
   await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
   const script: chrome.userScripts.RegisteredUserScript = {
@@ -39,10 +43,12 @@ export async function register(manifest: TweakManifest, body: string): Promise<v
     matches: manifest.matches,
     excludeMatches: manifest.excludeMatches,
     allFrames: manifest.allFrames,
-    runAt: manifest.runAt,
+    // Always document_start so the runtime's key dispatcher precedes page scripts; the runtime
+    // itself waits for manifest.runAt before running the body.
+    runAt: "document_start",
     world: "USER_SCRIPT",
     worldId,
-    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body) }],
+    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token) }],
   };
   const existing = await chrome.userScripts.getScripts({ ids: [script.id] });
   if (existing.length) await chrome.userScripts.update([script]);
@@ -51,17 +57,4 @@ export async function register(manifest: TweakManifest, body: string): Promise<v
 
 export async function unregister(tweakId: string): Promise<void> {
   await chrome.userScripts.unregister({ ids: [scriptIdFor(tweakId)] }).catch(() => {});
-}
-
-/** One-off injection of a draft into the test tab (`run_tests`). */
-export async function executeDraft(tabId: number, manifest: TweakManifest, body: string): Promise<unknown[]> {
-  const worldId = worldIdFor(`draft-${manifest.id}`);
-  await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
-  const results = await chrome.userScripts.execute({
-    target: { tabId, allFrames: manifest.allFrames },
-    world: "USER_SCRIPT",
-    worldId,
-    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body) }],
-  });
-  return results.map((r) => r.result);
 }

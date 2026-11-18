@@ -35,6 +35,10 @@ async function build(): Promise<boolean> {
     bundle("src/auth-callback/main.ts", "auth-callback", "esm"),
     // chrome.userScripts injects the runtime as a classic script, so it must be an IIFE.
     bundle("src/runtime/index.ts", "runtime", "iife"),
+    // Evaluated by the test tab in a CDP isolated world for the `query` tool.
+    bundle("src/runtime/query-entry.ts", "query", "iife"),
+    // Sandboxed test harness: classic script (null-origin pages can't load extension modules).
+    bundle("src/harness/sandbox.ts", "harness", "iife"),
   ]);
   for (const result of results) {
     for (const log of result.logs) console.error(log);
