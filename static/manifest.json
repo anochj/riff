@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Riff",
+  "version": "0.1.0",
+  "description": "Change how websites look and behave with plain-language requests.",
+  "minimum_chrome_version": "138",
+  "background": { "service_worker": "background.js", "type": "module" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "action": { "default_title": "Riff" },
+  "permissions": [
+    "userScripts", "debugger", "offscreen", "storage", "unlimitedStorage",
+    "sidePanel", "tabs", "webNavigation", "alarms", "notifications", "idle"
+  ],
+  "host_permissions": ["https://auth.openai.com/*", "https://api.openai.com/*"],
+  "optional_host_permissions": ["*://*/*"]
+}

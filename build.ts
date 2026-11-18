@@ -1,0 +1,59 @@
+/**
+ * Builds the extension into dist/. Load dist/ as an unpacked extension in chrome://extensions.
+ *
+ *   bun run build          one-off build
+ *   bun run dev            rebuild on change
+ */
+import { watch } from "node:fs";
+import { cp, mkdir, rm } from "node:fs/promises";
+
+const outdir = "dist";
+const watchMode = process.argv.includes("--watch");
+
+async function build(): Promise<boolean> {
+  const started = performance.now();
+  await rm(outdir, { recursive: true, force: true });
+  await mkdir(outdir, { recursive: true });
+
+  const bundle = (entry: string, name: string, format: "esm" | "iife") =>
+    Bun.build({
+      entrypoints: [entry],
+      outdir,
+      target: "browser",
+      format,
+      sourcemap: format === "esm" ? "linked" : "none",
+      minify: !watchMode,
+      naming: { entry: `${name}.[ext]`, asset: "[name].[ext]" },
+      define: { "process.env.NODE_ENV": JSON.stringify(watchMode ? "development" : "production") },
+    });
+
+  const results = await Promise.all([
+    // Extension pages and the service worker are ES modules.
+    bundle("src/background/service-worker.ts", "background", "esm"),
+    bundle("src/offscreen/agent-host.ts", "offscreen", "esm"),
+    bundle("src/sidepanel/main.tsx", "sidepanel", "esm"),
+    // chrome.userScripts injects the runtime as a classic script, so it must be an IIFE.
+    bundle("src/runtime/index.ts", "runtime", "iife"),
+  ]);
+  for (const result of results) {
+    for (const log of result.logs) console.error(log);
+  }
+  if (results.some((r) => !r.success)) return false;
+
+  await cp("static", outdir, { recursive: true });
+  await cp("src/agent/docs", `${outdir}/docs`, { recursive: true });
+  console.log(`built ${outdir}/ in ${Math.round(performance.now() - started)}ms`);
+  return true;
+}
+
+const ok = await build();
+if (!watchMode) process.exit(ok ? 0 : 1);
+
+let timer: ReturnType<typeof setTimeout> | undefined;
+for (const dir of ["src", "static"]) {
+  watch(dir, { recursive: true }, () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => void build(), 100);
+  });
+}
+console.log("watching src/ and static/ …");

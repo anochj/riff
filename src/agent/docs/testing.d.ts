@@ -1,0 +1,49 @@
+/**
+ * Riff test API for tests.js. Playwright-style; runs through the harness in the test tab.
+ * Keep tests few and simple: prove the request works the way the person would check it.
+ *
+ *   test("speeds up while space is held", async ({ page, anchor }) => {
+ *     await page.press("Space", { hold: 1000 });
+ *     await expect(anchor("player")).toHaveMedia({ playbackRate: 2 });
+ *   });
+ */
+
+interface Target { readonly kind: "anchor" | "ref" }
+
+interface Page {
+  /** Same sites as the tweak only. */
+  goto(url: string): Promise<void>;
+  reload(): Promise<void>;
+  /** Trusted click. Destructive targets (buy, send, delete…) are blocked. */
+  click(target: Target): Promise<void>;
+  type(target: Target, text: string): Promise<void>;
+  press(key: string, options?: { hold?: number }): Promise<void>;
+  hover(target: Target): Promise<void>;
+  waitFor(target: Target, options?: { state?: "present" | "absent" | "visible"; timeout?: number }): Promise<void>;
+}
+
+interface Matchers {
+  toExist(): Promise<void>;
+  toBeHidden(): Promise<void>;
+  toHaveText(expected: string | RegExp): Promise<void>;
+  toHaveAttr(name: string, expected?: string | RegExp): Promise<void>;
+  toHaveStyle(prop: string, expected: string | RegExp): Promise<void>;
+  toHaveMedia(expected: { playbackRate?: number; paused?: boolean; muted?: boolean }): Promise<void>;
+  toHaveNoErrors(): Promise<void>;
+  toSatisfyPostcondition(actionId: string): Promise<void>;
+  readonly not: Matchers;
+}
+
+interface TestContext {
+  page: Page;
+  /** The installed draft; `expect(tweak).toHaveNoErrors()`. */
+  tweak: Target;
+  /** A manifest anchor, resolved like the runtime does (healing included). */
+  anchor(anchorId: string): Target;
+  /** A ref from inspect/query (only valid during this job). */
+  ref(ref: string): Target;
+}
+
+/** Defaults: 5 s per assertion, 30 s per test. */
+declare function test(name: string, fn: (ctx: TestContext) => Promise<void>, options?: { timeout?: number }): void;
+declare function expect(target: Target): Matchers;

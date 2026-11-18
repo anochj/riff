@@ -1,0 +1,283 @@
+/**
+ * Riff runtime (SPEC §7) — the only interface tweaks have to the page. Injected by
+ * chrome.userScripts into the tweak's own USER_SCRIPT world, before the wrapped body.
+ *
+ * Tweaks get handles and wrapped events, never raw DOM nodes (SPEC §7.2).
+ */
+import { decide, type StoredFingerprints } from "../heal/fingerprint.ts";
+import { fingerprintOf, roleOf, accessibleName } from "../heal/extract.ts";
+import type { AnchorSpec, Capability, Postcondition, TweakManifest } from "../shared/manifest.ts";
+import type { HealthEvent } from "../shared/rpc.ts";
+import { RUNTIME_FUNCTIONS, type RuntimeFunctionName } from "../shared/runtime-api.ts";
+
+type Body = (riff: Record<string, unknown>) => Promise<void>;
+interface BootInfo {
+  id: string;
+  version: number;
+  manifest: TweakManifest;
+}
+
+// Capture what we need before any tweak code runs.
+const sendMessage: ((m: unknown) => Promise<unknown>) | undefined = (globalThis as any).chrome?.runtime?.sendMessage?.bind((globalThis as any).chrome.runtime);
+const doc = document;
+const loc = location;
+
+const MAX_EVENTS_PER_LOAD = 20;
+let eventsSent = 0;
+
+function health(info: BootInfo, e: Omit<HealthEvent, "type" | "tweakId" | "version" | "url">): void {
+  if (!sendMessage || eventsSent >= MAX_EVENTS_PER_LOAD) return;
+  eventsSent++;
+  void sendMessage({ type: "riff.health", tweakId: info.id, version: info.version, url: loc.href, ...e } satisfies HealthEvent).catch(() => {});
+}
+
+// ── Selectors ────────────────────────────────────────────────────────────────
+
+function queryAll(selector: string, root: ParentNode = doc): Element[] {
+  if (selector.startsWith("role=")) {
+    const m = /^role=([a-z]+)(?:\[name=\/(.+)\/([a-z]*)\])?$/.exec(selector);
+    if (!m) return [];
+    const [, role, pattern, flags] = m;
+    const re = pattern ? new RegExp(pattern, flags) : undefined;
+    return [...root.querySelectorAll("*")].filter((el) => roleOf(el) === role && (!re || re.test(accessibleName(el) ?? "")));
+  }
+  if (selector.startsWith("text=")) {
+    const text = selector.slice(5).trim().toLowerCase();
+    return [...root.querySelectorAll("*")].filter((el) => {
+      const own = [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent ?? "").join("").trim().toLowerCase();
+      return own === text;
+    });
+  }
+  try {
+    return [...root.querySelectorAll(selector)];
+  } catch {
+    return [];
+  }
+}
+
+// ── Handles ──────────────────────────────────────────────────────────────────
+
+export interface Handle {
+  readonly exists: boolean;
+  readonly matchedBy: string;
+  readonly score: number | undefined;
+  text(): string;
+  attr(name: string): string | null;
+  is(state: "visible" | "checked" | "disabled" | "pressed" | "selected"): boolean;
+  click(): void;
+  within(selector: string): Handle[];
+}
+
+const elements = new WeakMap<Handle, Element>();
+
+function handle(el: Element, matchedBy: string, score?: number): Handle {
+  const h: Handle = Object.freeze({
+    exists: true,
+    matchedBy,
+    score,
+    text: () => ((el as HTMLElement).innerText ?? el.textContent ?? "").trim(),
+    attr: (name: string) => el.getAttribute(name),
+    is(state: string) {
+      switch (state) {
+        case "visible": return (el as HTMLElement).checkVisibility?.() ?? true;
+        case "checked": return (el as HTMLInputElement).checked === true || el.getAttribute("aria-checked") === "true";
+        case "disabled": return (el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true";
+        case "pressed": return el.getAttribute("aria-pressed") === "true";
+        case "selected": return el.getAttribute("aria-selected") === "true" || (el as HTMLOptionElement).selected === true;
+        default: return false;
+      }
+    },
+    click: () => (el as HTMLElement).click(),
+    within: (selector: string) => queryAll(selector, el).map((c) => handle(c, "within")),
+  });
+  elements.set(h, el);
+  return h;
+}
+
+// ── Boot ─────────────────────────────────────────────────────────────────────
+
+const disposers: (() => void)[] = [];
+
+async function boot(info: BootInfo, body: Body): Promise<void> {
+  delete (globalThis as any).__riff;
+  const { manifest } = info;
+  const caps = new Set<Capability>(manifest.capabilities);
+  const anchors = new Map(manifest.anchors.map((a) => [a.id, a]));
+  const fingerprints = (await sendMessage?.({ type: "riff.getFingerprints", tweakId: info.id }).catch(() => undefined)) as
+    | Record<string, StoredFingerprints>
+    | undefined;
+
+  const resolve = (spec: AnchorSpec): Handle[] => {
+    const stored = fingerprints?.[spec.id];
+    for (const [i, selector] of spec.selectors.entries()) {
+      const matches = queryAll(selector);
+      if (!matches.length) continue;
+      const matchedBy = i === 0 ? "primary" : `fallback:${i}`;
+      if (!stored || spec.multiple) return matches.map((el) => handle(el, matchedBy));
+      // Score selector matches too: a selector can silently match the wrong element (SPEC §10.4).
+      const verdict = decide(stored, matches.map((el) => ({ item: el, fingerprint: fingerprintOf(el) })));
+      if (verdict.kind === "confident") {
+        health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", score: verdict.best.score });
+        return [handle(verdict.best.item, matchedBy, verdict.best.score)];
+      }
+    }
+    if (stored) {
+      // Nothing matched confidently: relocate by fingerprint among same-tag elements (Scrapling-style).
+      const pool = [...doc.getElementsByTagName(stored.latest.tag)];
+      const verdict = decide(stored, pool.map((el) => ({ item: el, fingerprint: fingerprintOf(el) })));
+      if (verdict.kind === "confident") {
+        health(info, { kind: "anchor", subject: spec.id, verdict: "healed", score: verdict.best.score });
+        return [handle(verdict.best.item, "healed", verdict.best.score)];
+      }
+      health(info, { kind: "anchor", subject: spec.id, verdict: verdict.kind, detail: verdict.kind === "uncertain" ? verdict.reason : undefined });
+    } else {
+      health(info, { kind: "anchor", subject: spec.id, verdict: "missing" });
+    }
+    return [];
+  };
+
+  const anchor = (id: string): AnchorSpec => {
+    const spec = anchors.get(id);
+    if (!spec) throw new Error(`unknown anchor "${id}"; declared anchors: ${[...anchors.keys()].join(", ")}`);
+    return spec;
+  };
+
+  const addStyleImpl = (css: string) => {
+    const style = doc.createElement("style");
+    style.dataset.riff = info.id;
+    style.textContent = css;
+    (doc.head ?? doc.documentElement).append(style);
+    const dispose = () => style.remove();
+    disposers.push(dispose);
+    return dispose;
+  };
+
+  const all: Record<RuntimeFunctionName, unknown> = {
+    find: (id: string) => resolve(anchor(id))[0] ?? null,
+    findAll: (id: string) => resolve(anchor(id)),
+    onNavigate(fn: () => void) {
+      let last = loc.href;
+      const fire = () => {
+        if (loc.href === last) return;
+        last = loc.href;
+        fn();
+      };
+      // The Navigation API's events reach every world; poll as a fallback for older paths.
+      (globalThis as any).navigation?.addEventListener?.("navigatesuccess", fire);
+      const timer = setInterval(fire, 500);
+      disposers.push(() => clearInterval(timer));
+      fn();
+    },
+    onAppear(id: string, fn: (h: Handle) => void) {
+      const spec = anchor(id);
+      let current: Element | undefined;
+      const check = () => {
+        const h = resolve(spec)[0];
+        const el = h ? elements.get(h) : undefined;
+        if (h && el && el !== current) {
+          current = el;
+          fn(h);
+        }
+      };
+      let pending = 0;
+      const observer = new MutationObserver(() => {
+        clearTimeout(pending);
+        pending = setTimeout(check, 100) as unknown as number;
+      });
+      observer.observe(doc.documentElement, { childList: true, subtree: true });
+      disposers.push(() => observer.disconnect());
+      check();
+    },
+    wait: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+    every(ms: number, fn: () => void) {
+      const t = setInterval(fn, Math.max(100, ms));
+      const dispose = () => clearInterval(t);
+      disposers.push(dispose);
+      return dispose;
+    },
+    debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number) {
+      let t: ReturnType<typeof setTimeout> | undefined;
+      return (...a: A) => {
+        clearTimeout(t);
+        t = setTimeout(() => fn(...a), ms);
+      };
+    },
+    cleanup: (fn: () => void) => void disposers.push(fn),
+    log: (...values: unknown[]) => console.debug(`[riff ${info.id}]`, ...values),
+    url: () => ({ href: loc.href, path: loc.pathname, query: Object.fromEntries(new URLSearchParams(loc.search)), hash: loc.hash }),
+    async act(actionId: string, fn?: (h: Handle) => void | Promise<void>) {
+      const action = manifest.actions.find((a) => a.id === actionId);
+      if (!action) throw new Error(`unknown action "${actionId}"`);
+      const target = resolve(anchor(action.anchor))[0];
+      if (!target) return false; // uncertain or missing: do not act
+      await (fn ? fn(target) : target.click());
+      const ok = await checkPostcondition(action.postcondition);
+      health(info, { kind: "postcondition", subject: actionId, verdict: ok ? "ok" : "failed" });
+      return ok;
+    },
+    addStyle: addStyleImpl,
+    hide(id: string) {
+      const primary = anchor(id).selectors.find((s) => !s.startsWith("role=") && !s.startsWith("text="));
+      if (!primary) throw new Error(`anchor "${id}" has no CSS selector to hide`);
+      return addStyleImpl(`${primary} { display: none !important; }`);
+    },
+    show: () => {
+      throw new Error("show() is not implemented yet (M1)");
+    },
+    onKey: () => {
+      throw new Error("onKey() is not implemented yet (M1)");
+    },
+    ui: undefined,
+    media: () => {
+      throw new Error("media() is not implemented yet (M1)");
+    },
+    store: undefined,
+    bridge: undefined,
+  };
+
+  async function checkPostcondition(p: Postcondition): Promise<boolean> {
+    const deadline = Date.now() + (p.timeoutMs ?? 3000);
+    while (Date.now() < deadline) {
+      const h = resolve(anchor(p.anchor))[0];
+      const el = h ? elements.get(h) : undefined;
+      const pass = (() => {
+        switch (p.kind) {
+          case "exists": return Boolean(el);
+          case "absent": return !el;
+          case "attr": {
+            const v = el?.getAttribute(p.attr);
+            return v != null && (p.equals === undefined || v === p.equals) && (p.matches === undefined || new RegExp(p.matches).test(v));
+          }
+          case "text": {
+            const t = h?.text() ?? "";
+            return Boolean(el) && (p.equals === undefined || t === p.equals) && (p.matches === undefined || new RegExp(p.matches).test(t));
+          }
+          case "media": {
+            const m = el as HTMLMediaElement | undefined;
+            return Boolean(m) && (m as any)[p.prop] === p.equals;
+          }
+        }
+      })();
+      if (pass) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  }
+
+  // Expose only what the manifest's capabilities allow (SPEC §6.2).
+  const scoped: Record<string, unknown> = {};
+  for (const [name, fn] of Object.entries(all) as [RuntimeFunctionName, unknown][]) {
+    const cap = RUNTIME_FUNCTIONS[name].capability;
+    if (!cap || caps.has(cap)) scoped[name] = fn;
+  }
+  Object.freeze(scoped);
+
+  try {
+    await body(scoped);
+  } catch (err) {
+    health(info, { kind: "error", verdict: "failed", detail: String((err as Error)?.message ?? err).slice(0, 300) });
+    throw err;
+  }
+}
+
+(globalThis as any).__riff = Object.freeze({ boot, dispose: () => disposers.splice(0).forEach((d) => d()) });

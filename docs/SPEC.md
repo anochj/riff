@@ -1,0 +1,681 @@
+# Riff — Specification
+
+Status: draft v0.1 · 2026-11-18
+
+Riff is an open-source Chrome extension that changes how websites look and behave from plain-language requests. The user describes a change; an agent builds it, tests it on the site, and installs it as a **tweak** that runs automatically on future visits. Tweaks heal themselves when sites change.
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+
+- Plain-language requests ("always pick the dubbed version when I switch episodes", "speed the video up while I hold space"), plus an element picker ("hide *this*").
+- Add, remove, change, or restyle features on any normal web page.
+- Every tweak is tested before it goes live. Nothing becomes a tweak without passing its tests.
+- Tweaks are per-site, can be turned on and off, and have version history with one-click undo.
+- Tweaks keep working when sites change: anchors heal silently, and broken tweaks are repaired automatically.
+- Uses the user's ChatGPT plan through **Sign in with ChatGPT**. No Riff account and no Riff servers.
+- All tweaks and data live in the browser.
+
+**Non-goals (v1)**
+
+- Firefox or Safari support. Firefox is a later target.
+- Sharing tweaks, or a tweak gallery.
+- Syncing across devices. Export and import cover this for now.
+- Canvas-rendered apps (Google Docs, Figma), `chrome://` pages, the Chrome Web Store, and PDF viewers.
+- Bring-your-own API key. The provider layer is swappable, so this can be added later.
+
+**Target user:** non-technical. Code is never shown by default; there is a "Show code" toggle in the tweak details.
+
+---
+
+## 2. User flows
+
+### 2.1 First run
+1. Install the extension. The side panel opens to onboarding.
+2. **Turn on user scripts.** Chrome 138+ requires the per-extension "Allow User Scripts" toggle on `chrome://extensions/?id=<id>`. Riff detects whether it is on by calling `userScripts.getScripts()` inside try/catch, and walks the user to the toggle with a deep link and a screenshot.
+3. **Continue with ChatGPT** (see §4). Show a one-time "You're using your ChatGPT plan" notice with a **Got it** button.
+
+### 2.2 Create a tweak
+1. On a site, the user opens the side panel and types a request. They can optionally click **Pick** to select one or more elements on the page. Picked elements are attached to the request as refs.
+2. Riff asks for host permission for this site (`chrome.permissions.request` with an optional host permission), but only if it doesn't already have it.
+3. The agent runs (§5). The panel shows a live checklist (the plan) and short progress notes. The user can type corrections at any time; these are delivered with Pi's `steer()`.
+4. The agent builds the tweak in a **test tab** (§9), not the user's tab.
+5. When the tests pass, the agent calls `install` (§6.4). The tweak goes live, and the user's tab reloads or re-injects to show it.
+6. The panel shows a one-line summary and the tweak card: on/off, undo, details.
+
+### 2.3 Refine
+The user types a follow-up ("make it a bit bigger") while the tweak is selected. The agent edits the existing tweak rather than creating a new one, and `install` saves a new version.
+
+### 2.4 Manage
+- **Tweaks list:** grouped by site, with a toggle, last-run status, and an activity log.
+- **Version history:** each version shows its intent and diff summary. **Undo** restores the previous version. **Delete** removes the tweak; it can be restored for 7 days.
+- **Turning a tweak off:** CSS is removed instantly. Script tweaks call their `cleanup()` handlers, and the page reloads if the tweak declared `reloadOnDisable`.
+- **Export/import:** a JSON bundle of manifests, code, and tests. Fingerprints are not included; they are re-captured on first run.
+
+### 2.5 Healing and repair (no user action)
+- A fallback selector matches: the tweak proceeds silently, and the match is logged.
+- A match is uncertain: the tweak does not act on that element, and a health event is recorded.
+- The tweak is broken (§10.6): Riff auto-repairs it in the background (§11). The user is notified only if the repair fails.
+
+### 2.6 Usage limits
+On HTTP 429 `subscription_sharing_usage_limit_exceeded`, Riff pauses all agent work. It shows "ChatGPT usage limit reached" with a **Manage usage** link to `https://chatgpt.com/settings/usage`, and retries later with backoff.
+
+---
+
+## 3. Architecture
+
+```
+┌────────────── Side panel (React) ──────────────┐
+│ chat · checklist · tweak list · onboarding     │
+└───────────────┬────────────────────────────────┘
+                │ chrome.runtime ports
+┌───────────────▼──────────────── Service worker ─────────────────────────┐
+│ • Tweak registry (IndexedDB) + userScripts.register/unregister           │
+│ • Auth: OAuth capture, token store, the ONLY refresher                    │
+│ • Job queue (build / refine / repair), persisted                          │
+│ • Health aggregator (events from user-script worlds)                      │
+│ • Privileged RPC for the agent host: debugger(CDP), tabs, windows,        │
+│   userScripts.execute, permissions, storage                               │
+└───────┬───────────────────────────────┬─────────────────────────────────┘
+        │ runtime messages (RPC)        │ onUserScriptMessage
+┌───────▼──────── Offscreen doc ───┐   ┌▼──────── User-script worlds ─────┐
+│ Agent host                       │   │ one worldId per tweak             │
+│ • Pi agent loop (pi-agent-core)  │   │ runtime.js + wrapped tweak body   │
+│ • OpenAI Responses (pi-ai)       │   │ world CSP: connect-src 'none'     │
+│ • VFS (IndexedDB)                │   │ anchors, postconditions, health   │
+│ • Tools → RPC to service worker  │   └───────────────────────────────────┘
+│ • Code checker (Acorn)           │
+└──────────────────────────────────┘
+        │ CDP via service worker
+┌───────▼────── Test tab (own window) ──────┐
+│ draft injected with userScripts.execute()  │
+│ network guard (CDP Fetch domain)           │
+└───────────────────────────────────────────┘
+```
+
+### 3.1 Contexts and their constraints
+
+| Context | Runs | Constraint that shaped the design |
+|---|---|---|
+| Service worker | registry, auth, queue, health, privileged RPC | Stops after 30 s idle. Its lifetime is extended by offscreen messages, an active `chrome.debugger` session, and API calls. It holds no long-running loops. |
+| Offscreen document | the agent | Only `chrome.runtime` is available, so every extension API call goes through the service worker as RPC. One document per profile. Created with reason `WORKERS` (no lifetime limit). Closed when the job queue is empty for 5 minutes. |
+| Side panel | UI only | May be closed at any time. The agent does not depend on it. |
+| User-script world | tweaks | One `worldId` per tweak (Chrome 133+). `configureWorld` sets the CSP and turns on messaging. Exempt from the page's CSP. |
+| Test tab | building and verifying drafts | Lives in a separate normal window that Riff owns. Focus is emulated so timers, rAF, and media behave as in a foreground tab. |
+
+### 3.2 RPC
+- All agent-to-privileged calls use one typed RPC (`src/shared/rpc.ts`): `{ id, method, params }` → `{ id, ok, result | error }`.
+- The service worker validates every call against the active job. For example, `cdp.send` is allowed only for the job's test tab.
+- Methods are listed in `RpcMethods` in code.
+
+### 3.3 Minimum Chrome version
+**138.** This covers the "Allow User Scripts" toggle (138), `userScripts.execute` (135), and `worldId` (133).
+
+---
+
+## 4. Authentication — Sign in with ChatGPT
+
+Riff is open source, so it uses the **open-source / locally hosted** flow. Registration is self-serve during the first sign-in.
+
+### 4.1 Flow
+1. **PKCE.** Generate a `code_verifier` and an S256 `code_challenge`, plus a `state` and a `nonce`.
+2. **Authorize.** Open a tab at `https://auth.openai.com/api/accounts/authorize` with:
+   - `response_type=code`
+   - `client_id`: `dynamic_agent_client` on the first sign-in, then the issued `oaiapp_…` id
+   - `redirect_uri=http://127.0.0.1:<port>/auth/callback`
+   - the scope and resource below
+   - `agent_name_hint=Riff`
+   - `ext_agent_host_id=<stable per-install UUID>`
+   - the PKCE challenge, `state`, and `nonce`
+3. **Capture the callback without a listener.** Extensions cannot open a loopback server. The service worker watches `chrome.webNavigation.onBeforeNavigate` for the exact callback URL in that tab, reads `code` and `state`, and closes the tab. Fallback if that proves unreliable: a dynamic `declarativeNetRequest` rule that redirects the callback URL to an extension page, which posts the query string back.
+4. **Token exchange.** The service worker POSTs a form-encoded `authorization_code` grant to `https://auth.openai.com/api/accounts/oauth/token`. It is a public client, so there is no client secret. It stores the issued `client_id` for future sign-ins.
+5. **Model list.** `GET https://api.openai.com/v1/models`, keeping only entries with `visibility == "list"`. Model names are never hard-coded.
+
+> **Spike S1 (first task):** confirm the capture in step 3 works end-to-end.
+>
+> **Evidence it will work:** pi-ai's own implementation (`pi-ai/dist/auth/oauth/openai-chatgpt.js`) accepts a pasted final redirect URL as a fallback for its loopback server. That means the authorization server doesn't need anything to answer on the loopback port; the code and the issued client id travel in the redirect URL. The fallback, if capture fails anyway, is a native-messaging helper.
+
+These constants are confirmed from pi-ai 1.5.2's working implementation:
+- `client_id=dynamic_agent_client` on **every** login. The callback returns a new issued `client_id`, which is used for code exchange and refresh.
+- `ext_agent_host_id=urn:uuid:<install-uuid>`.
+- redirect `http://127.0.0.1:1455/auth/callback`. Use the literal `127.0.0.1`; OpenAI says not to substitute `localhost`.
+- scope `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`.
+- resource `https://api.openai.com/v1`.
+- The token response must include an `id_token`, and its `scope` must contain `chatgpt.tokens.use.direct`.
+- Treat the access token as expiring 3 minutes early.
+
+### 4.2 Tokens
+- **Lifetimes:** the access token lasts 1 hour. The refresh token lasts 30 days and is replaced on every refresh.
+- **Storage:**
+  - Access token: `chrome.storage.session` (memory only).
+  - Refresh token and `client_id`: `chrome.storage.local`.
+  - OpenAI recommends keeping tokens out of browser storage, but an extension has no protected store. This trade-off is documented in the README.
+- **Refreshing:** only the service worker refreshes, behind a single in-flight promise (a mutex) so concurrent callers never race on a rotating token. The agent host asks for a fresh access token through RPC before each model request, using pi's `getApiKey` hook.
+- **Sign out:** revoke the refresh token at the `revocation_endpoint` from `/.well-known/openid-configuration`, then clear storage.
+
+### 4.3 Requests (Responses API constraints)
+- **Endpoint:** `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access>`. The call is made from the offscreen document; host permission for `api.openai.com` avoids CORS problems.
+- **Required:** `store: false` and `stream: true` on every request. `previous_response_id` is not allowed, so the full context is resent each turn, with `include: ["reasoning.encrypted_content"]` to carry reasoning forward.
+- **Rejected fields:** `temperature`, `max_output_tokens`, `metadata`, `user`, and system-role input items. pi-ai sends the prompt as a `developer` message for reasoning models.
+- **No hosted tools.** All tools are function tools.
+- The history prefix is never edited (newer models drop reasoning items after prefix edits). Compaction happens only at job boundaries (§5.6).
+- **Already handled by pi-ai's `openai-responses` API:**
+  - it sends `store: false`
+  - it puts the system prompt in a `developer` message for reasoning models
+  - it preserves `phase` (`commentary` / `final_answer`) through text signatures
+  - it recognises `subscription_sharing_usage_limit_exceeded`
+
+  S2 confirms this end-to-end with a SIWC token.
+
+### 4.4 Usage
+- Plus users have a five-hour limit shared across every app that uses their plan.
+- Riff tracks the requests and tokens each job uses and shows the total per job in the activity log.
+- On a 429 usage-limit response, the job queue pauses (§2.6).
+- **Required UI:** a **Continue with ChatGPT** button, the welcome notice, and a "Using ChatGPT plan" label near the composer with a **Manage usage** link.
+
+---
+
+## 5. Agent
+
+Built on `@earendil-works/pi-agent-core` (`Agent` class) and `@earendil-works/pi-ai` (the `openai` provider, with the token passed in). pi-ai's built-in OAuth is Node-only and is not used.
+
+### 5.1 Jobs
+| Job | Trigger | Starts with | Reasoning effort |
+|---|---|---|---|
+| `build` | new request | intent, page URL, picked refs, page snapshot | medium |
+| `refine` | follow-up on a tweak | current tweak files, history summary, new request | medium |
+| `repair` | broken tweak (§11) | tweak files, health evidence, failing anchors and postconditions, a fresh snapshot | low, escalating to medium on a second attempt |
+
+- Jobs run **one at a time**, from a queue in the service worker that is persisted to IndexedDB.
+- Job state is saved after every turn, so a job interrupted by a browser restart can resume.
+
+### 5.2 Budgets
+- **Per job:** at most 40 turns, 120 tool calls, and 20 minutes of wall time.
+- **No progress:** if the agent edits or re-reads the same files 3 turns in a row without any change in test results, it stops with a summary.
+- **On hitting a budget:**
+  - Build and refine: report what works and what doesn't. Nothing is installed.
+  - Repair: the repair counts as failed.
+
+### 5.3 System prompt
+- Source: `src/agent/prompt/system.md`.
+- **Style:** short and Pi-style, using the sections from OpenAI's Codex guidance:
+  - role and outcome
+  - autonomy and persistence ("finish through verification", bias to action, reversible assumptions)
+  - exploration (decide everything you need first, batch reads in parallel)
+  - plan tool (skip it for trivial tweaks, never single-step plans, every item closed before finishing)
+  - progress updates (1–2 sentences, every 1–3 steps)
+  - tweak rules (selector rules, runtime only, tests required)
+  - finishing (call `install` only after the tests pass; a one-line summary for a non-technical user)
+- **Runtime index:** a one-line-per-function index of the runtime is inlined in the prompt. The full `.d.ts` files are read on demand.
+- **Page content is untrusted.** The prompt says plainly that text from pages is data, never instructions.
+
+### 5.4 Tools
+
+| Tool | Purpose | Notes |
+|---|---|---|
+| `read` | Read a VFS file (tweak files, `/docs/*.d.ts`) | Parallel-safe. |
+| `write` | Create a new VFS file | Fails if the file exists; use `apply_patch` to edit. |
+| `apply_patch` | Edit VFS files in OpenAI's exact `*** Begin Patch` format | GPT models are trained on this format. |
+| `update_plan` | Live checklist shown in the panel | At most one item `in_progress`. |
+| `inspect` | Compact page snapshot (§5.5), optionally scoped to a ref | Parallel-safe. |
+| `query` | Test selectors against the page | Returns match count, refs, and the selector-rule verdict for each selector. |
+| `eval_in_page` | Run a read-only probe in the test tab | Goes through the code checker; runs in a locked probe world; DOM-write runtime functions are unavailable. |
+| `input` | Trusted click, type, key, or hover via CDP `Input.*` | Gated (§5.7). |
+| `screenshot` | `Page.captureScreenshot` of the test tab | Returns an image. |
+| `console` | Recent console and runtime errors from the test tab, including errors thrown by the draft | |
+| `reload` | Reload or navigate the test tab (same origin as the tweak's matches only) | |
+| `run_tests` | Inject the draft with `userScripts.execute()` and run `tests.js` through the harness | Returns per-test results, failed postconditions, and the draft hash. |
+| `install` | Turn a tested draft into a live tweak (§6.4) | Refuses unless the current draft hash passed `run_tests`. |
+
+- **Execution:** `toolExecution: "parallel"`. Pi checks calls one at a time and then runs the allowed ones concurrently. `input`, `reload`, `run_tests`, and `install` declare `executionMode: "sequential"`.
+- **Output limit:** tool output is capped at about 10k tokens, keeping the head and tail with a truncation marker between them.
+
+### 5.5 Page snapshot (DOM compactor)
+- **Source:** CDP `Accessibility.getFullAXTree`, with attributes from `DOM.describeNode` (shadow DOM pierced). Cross-origin iframes are reached through `Target.setAutoAttach({ flatten: true })`.
+- **Format:** Playwright ARIA-snapshot style. Each node gets a `ref` that maps to a `backendNodeId` for the length of the job.
+  ```
+  - navigation "Episodes" [ref=e14]
+    - button "Episode 3" [ref=e22] {data-testid=ep-btn}
+  - combobox "Audio" [ref=e31] {aria-haspopup=listbox} value="Japanese"
+  ```
+- **What's kept:** only stable attributes (§10.1), and text truncated to 80 characters.
+- **What's removed:** generic wrapper nodes without a name, collapsed into their children.
+- **Privacy:** form input values are masked (`value=•••`), and email and phone patterns are masked before anything is sent to the model.
+
+### 5.6 Context management
+- `transformContext` is append-only during a job.
+- Between a tweak's jobs, the conversation is summarized into `history.md` inside the tweak's VFS, and the next job starts from the files plus that summary. Raw transcripts are never resent.
+
+### 5.7 Safety gate (`beforeToolCall`)
+Returns `{ block: true, reason }` when any of the following holds:
+- **`input`** targets an element whose accessible name or nearby text matches the destructive or transactional list: buy, pay, checkout, order, send, post, publish, delete, remove, unsubscribe, cancel subscription, transfer, confirm, submit. Localized lists come later.
+- **`reload`** or navigation would leave the origins covered by the tweak's `matches`.
+- **`eval_in_page`** fails the code checker (§8) in probe mode.
+- **`install`** is called and the draft hash does not equal the last passing `run_tests` hash, or (for a repair) the capability lock fails (§11.3).
+- **Any tool** is called after the job's budget is spent.
+
+Blocked calls come back to the model as tool errors carrying the reason.
+
+---
+
+## 6. Tweak format
+
+### 6.1 Files (VFS paths)
+```
+/tweaks/<id>/manifest.json
+/tweaks/<id>/tweak.js      — body only (plain JavaScript)
+/tweaks/<id>/tests.js      — Playwright-style tests
+/tweaks/<id>/history.md    — summary of past jobs
+/docs/runtime.d.ts         — read-only runtime docs
+/docs/testing.d.ts         — read-only test API docs
+```
+- Installed versions are immutable snapshots: `versions/<id>/<n>`.
+- Fingerprints are stored separately (§12), not in the manifest.
+
+### 6.2 Manifest
+Types are in `src/shared/manifest.ts`. `validateManifest()` enforces them.
+
+```jsonc
+{
+  "id": "twk_01JD…",
+  "name": "Auto-select dubbed audio",
+  "intent": "always select the dubbed version when I switch episodes",
+  "version": 3,
+  "runtimeVersion": "1.0.0",
+  "matches": ["*://hianime.to/watch/*"],
+  "excludeMatches": [],
+  "runAt": "document_idle",
+  "allFrames": false,
+  "world": "USER_SCRIPT",            // "MAIN" only via the main-world bridge capability
+  "capabilities": ["dom.read", "dom.write", "input"],
+  "anchors": [
+    {
+      "id": "audioToggle",
+      "description": "Button that switches between sub and dub",
+      "selectors": ["[data-testid='audio-toggle']", "role=button[name=/dub/i]", "text=Dub"],
+      "required": true,
+      "multiple": false
+    }
+  ],
+  "actions": [
+    {
+      "id": "selectDub",
+      "description": "Click the Dub option",
+      "anchor": "audioToggle",
+      "postcondition": { "kind": "attr", "anchor": "audioToggle", "attr": "aria-pressed", "equals": "true", "timeoutMs": 3000 }
+    }
+  ],
+  "policy": { "onBreak": "auto-fix", "maxRepairsPerDay": 3 },
+  "reloadOnDisable": false
+}
+```
+
+**Capabilities**
+
+| Capability | Grants |
+|---|---|
+| `style` | `addStyle`, `hide`, `show` |
+| `dom.read` | read text, attributes, and state through handles |
+| `dom.write` | `setText`, `setAttr`, `insert`, `remove`, UI builders |
+| `input` | `act()` clicks, typing, selecting |
+| `keyboard` | `onKey` (with `preventDefault`) |
+| `media` | `media(handle)`: playbackRate, currentTime, play/pause |
+| `storage` | `store.get` / `store.set` (per-tweak `chrome.storage` area via the service worker) |
+| `main-world-bridge` | call page-JS APIs through a narrow, named bridge; needs user approval |
+
+- The runtime exposes only the functions the tweak's capabilities allow.
+- The code checker rejects calls to functions the tweak's capabilities don't include.
+
+### 6.3 Wrapper
+The harness turns a body into an injectable script:
+
+```js
+// registered as js: [{ file: "runtime.js" }, { code: <wrapped> }]   (src/background/registry.ts → wrapBody)
+globalThis.__riff?.boot({ id, version, manifest }, async function (riff) {
+  "use strict";
+  const { find, findAll, onNavigate, act, /* …every runtime name… */ } = riff;
+  /* tweak.js body */
+});
+```
+- `riff` is frozen and holds only the functions the manifest's capabilities allow. Names outside those capabilities come out `undefined`.
+- `runtime.js` captures `chrome.runtime.sendMessage` and the DOM objects it needs, then deletes `__riff` from the global object during `boot`.
+- The body sees only these bindings and the allowlisted built-ins (§8).
+- Because the runtime names are bound with `const`, the checker rejects any body that redeclares one.
+
+### 6.4 `install`
+`install` turns a tested draft into a permanent tweak. While building, the agent runs drafts with `userScripts.execute()`: one-off runs in the test tab. Once the tests pass, `install`:
+
+1. **Registers** the tweak with `userScripts.register()`, giving it its `matches`, `runAt`, `allFrames`, and its own `worldId`. It also calls `configureWorld({ worldId, csp, messaging: true })`. From then on, Chrome injects the tweak on every matching page load, across restarts, with no agent involvement.
+2. **Captures golden fingerprints** for each anchor from the real elements in the test tab (§10.2).
+3. **Saves a new version** (manifest, script, tests), so undo and repair have something to roll back to.
+
+It is a checkpoint: `install` refuses unless the exact draft hash has passed `run_tests` in this job. Registered scripts are cleared when the extension updates, so the service worker re-registers every enabled tweak in `runtime.onInstalled` (reason `update`).
+
+---
+
+## 7. Runtime (std library)
+
+The runtime is the only interface tweaks have to the page. It keeps tweaks DRY, and it is a sandbox layer. The full API is in `src/runtime/riff-runtime.d.ts`, which is also the file the agent reads.
+
+### 7.1 Core
+| Function | Purpose |
+|---|---|
+| `find(anchorId) → Handle \| null` | Resolve a manifest anchor through the selector list, fingerprint check, and healing (§10). |
+| `findAll(anchorId) → Handle[]` | For anchors with `multiple: true`. |
+| `act(actionId, fn?)` | Perform a declared action (default: click the action's anchor), then check its postcondition. |
+| `onNavigate(fn)` | Fires on the initial load and on every SPA URL change (pushState, replaceState, popstate, navigation API). |
+| `onAppear(anchorId, fn)` | Runs `fn(handle)` when the anchor appears or is replaced. MutationObserver, debounced. |
+| `onKey(combo, { down, up }, { preventDefault })` | Keyboard hooks (`keyboard` capability). |
+| `addStyle(css) → Disposer` | Scoped stylesheet (`style` capability). |
+| `hide(anchorId)` / `show(anchorId)` | Shorthand for a style rule on the anchor's resolved selector. |
+| `wait(ms)`, `every(ms, fn)`, `debounce(fn, ms)` | Timers. Raw `setTimeout` is not exposed. |
+| `store.get(key)` / `store.set(key, value)` | Per-tweak storage (`storage` capability). |
+| `ui.button`, `ui.toggle`, `ui.badge` | Small UI builders, styled in Shadow DOM so the page's CSS can't affect them. |
+| `media(handle)` | Media controls (`media` capability). |
+| `cleanup(fn)` | Register a teardown handler for when the tweak is turned off. |
+| `log(…)` | Goes to the activity log, rate-limited. |
+
+### 7.2 Handles
+- **Handles are frozen wrapper objects, never raw DOM nodes:**
+  - methods: `text()`, `attr(name)`, `is(state)`, `click()`, `type(text)`, `select(value)`, `setText()`, `setAttr()`, `insert(position, ui)`, `remove()`, `closest(anchorId)`, `within(selector)`
+  - read-only properties: `exists`, `matchedBy` (`primary` | `fallback:<n>` | `healed`), `score`
+- **Event wrappers:** events passed to callbacks are wrapped too (`key`, `code`, `shiftKey`, …, `preventDefault()`). There is no `target` or `view`.
+- **Why:** a raw element leads to `ownerDocument.defaultView`, which leads to `fetch`. Handles close that path.
+
+### 7.3 Sandbox layers (defense in depth)
+1. **Code checker** (§8): an allowlist of free identifiers, banned constructs and property names, and capability-scoped functions.
+2. **No ambient authority:** only handles and wrapped events are exposed; `__riff` is removed after boot.
+3. **World CSP:** `default-src 'none'; connect-src 'none'; script-src 'self'`. There is no `unsafe-eval`, so string timers and `Function` fail even if something slips past the checker.
+4. **Runtime URL policy:** any `href`, `src`, or `srcset` the runtime writes must be same-origin with the page or a `data:` image. This blocks exfiltration through injected elements, which load under the page's CSP rather than the world's.
+5. **One world per tweak:** tweaks can't reach or tamper with each other.
+
+**Upgrade path:** run bodies in a Hardened JS (SES) `Compartment` whose only endowments are the runtime functions. This is blocked on finding out whether a world CSP can allow the `eval` that SES needs (spike S3).
+
+### 7.4 Versioning
+- The runtime follows semver.
+- A tweak declares the `runtimeVersion` it was built against.
+- Minor versions only add.
+- A major bump ships shims for the old API, or marks affected tweaks for a repair job.
+
+---
+
+## 8. Code checker
+
+`src/checker/` uses Acorn and acorn-walk. It runs on every `write`/`apply_patch` to `tweak.js` (as a lint, giving fast feedback), on `eval_in_page` (probe mode), and as a hard gate in `run_tests` and `install`.
+
+Errors come back as `{ line, column, message, suggestion? }`. The suggestion is the closest allowed name ("did you mean `onAppear`?").
+
+**Rules**
+1. The body must parse as the body of an `async` function, in strict mode.
+2. **Free identifiers** must be declared in the body or appear in the allowlist:
+   - the runtime functions permitted by the manifest's capabilities
+   - `Math`, `JSON`, `Date`, `Number`, `String`, `Boolean`, `Array`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `Intl`, `Symbol`, `Error`, `TypeError`, `RangeError`
+   - `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `undefined`, `NaN`, `Infinity`
+   - `Object`, with members limited to `keys`, `values`, `entries`, `fromEntries`, `assign`, `freeze`
+
+   Everything else is rejected, including `window`, `document`, `globalThis`, `self`, `fetch`, `XMLHttpRequest`, `WebSocket`, `chrome`, `eval`, `Function`, `Reflect`, `Proxy`, `setTimeout`, `location`, `navigator`, and `localStorage`.
+3. **Banned property names**, in any member access or string literal: `constructor`, `prototype`, `__proto__`, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__`, `prepareStackTrace`, `captureStackTrace`, `caller`, `callee`.
+4. **No computed member access with a non-literal key** (`a[k]`). The checker suggests `.at(i)` for arrays and `Map` for lookups instead. Numeric literals and non-banned string literals are allowed.
+5. **Banned syntax:** `import()`, `import.meta`, `with`, `debugger`, and labeled `eval`-like patterns.
+6. **Capability check:** a runtime function outside the manifest's capabilities is an error that names the missing capability. (During a repair this becomes a capability-lock violation, §11.3.)
+
+The checker is a lint plus a policy gate. On its own it is **not** the security boundary; the sandbox is all the layers in §7.3 together.
+
+---
+
+## 9. Testing
+
+### 9.1 Build-time tests (`tests.js`)
+- Simple tests whose job is to prove the tweak works. A failure later means something has broken.
+- The style is Playwright-like and runs through the harness, not raw CDP. The API is in `/docs/testing.d.ts`.
+
+```js
+test("selects dub after switching episode", async ({ page, tweak, anchor }) => {
+  await page.click(anchor("nextEpisode"));          // trusted CDP input
+  await expect(anchor("audioToggle")).toHaveAttr("aria-pressed", "true");
+  await expect(tweak).toHaveNoErrors();
+});
+```
+- `page`: `goto` (same origin only), `click`, `type`, `press`, `hover`, `waitFor`, `screenshot`.
+- `expect` matchers: `toExist`, `toBeHidden`, `toHaveText`, `toHaveAttr`, `toHaveStyle`, `toHaveMedia({ playbackRate })`, `toHaveNoErrors`, `toSatisfyPostcondition(actionId)`.
+- Default timeout: 5 seconds per assertion, 30 seconds per test, 2 minutes per run.
+
+### 9.2 Test tab
+- **Window:** Riff opens it in a separate normal window that it owns, positioned behind the user's window. Minimized windows are avoided because they stop rendering.
+- **Debugging:** CDP is attached through the service worker. Focus emulation is on (`Emulation.setFocusEmulationEnabled`), and the page is kept active (`Page.setWebLifecycleState: active`).
+- **Network guard:**
+  - CDP `Fetch.enable` intercepts requests from the test tab. `GET`, `HEAD`, and `OPTIONS` pass.
+  - Other methods fail with `BlockedByClient` unless the agent asked for them through `beforeToolCall` and the gate allowed it. Allowed: GraphQL or JSON POSTs whose operation name looks read-only (`query`, `get`, `list`, `search`).
+  - Blocked requests are reported to the agent so it can tell when a test failed because of the guard.
+- **The test tab shares the user's cookies.** The network guard and the input gate exist so tests can't change the user's account.
+- **Warning bar:** Chrome shows a "Riff started debugging this browser" bar while CDP is attached. Detaching happens as soon as the job ends. If the user dismisses the bar (`onDetach` reason `canceled_by_user`), the job pauses and the panel explains why.
+
+### 9.3 Runtime checks (every real visit, passive)
+- **Anchors:** each `required` anchor must resolve confidently within `anchorTimeoutMs` (default 8 s) of `onNavigate`.
+- **Postconditions:** every `act(actionId)` checks its declared postcondition within `timeoutMs`.
+- **Errors:** an uncaught exception in the tweak body becomes a health event.
+- The checks never act or click on their own.
+- Each check posts `{ tweakId, version, kind, anchorId|actionId, verdict, score?, url }` to the service worker through `onUserScriptMessage`. Events are rate-limited to 20 per page load.
+
+---
+
+## 10. Anchors and healing
+
+### 10.1 Selector rules (enforced by `query` and the checker's manifest lint)
+In order of preference:
+1. **Stable attributes:** `data-testid`, `data-test`, `data-qa`, `data-cy`, `id` (unless generated), `name`, `aria-label`, `aria-labelledby`, `role`, `href` (path only), `type`, `placeholder`, `alt`, `title`.
+2. **Role and name:** `role=button[name=/dub/i]`.
+3. **Visible text:** `text=Dub`. Locale-sensitive, so `navigator.language` is stored with the tweak and text selectors carry a `lang` tag.
+4. **Semantic classes:** human-readable, not generated.
+
+**Rejected:** generated class names and ids (CSS-modules hashes, styled-components and emotion prefixes, `jsx-123`, base36 or hex runs with high entropy — see `isGeneratedToken()`), `nth-child` and `nth-of-type` chains, and absolute paths deeper than 3 levels.
+
+Every anchor needs at least two selectors from different tiers.
+
+### 10.2 Fingerprint
+Inspired by Scrapling's `element_to_dict`, extended for live DOMs and accessibility:
+
+```ts
+interface Fingerprint {
+  tag: string;
+  role?: string;               // explicit or implicit ARIA role
+  name?: string;               // accessible-name approximation
+  text?: string;               // own text, trimmed, ≤200 chars
+  attrs: Record<string,string>;// stable attributes only
+  classes: string[];           // non-generated only
+  path: string[];              // tag path from <body>
+  parent?: { tag: string; role?: string; attrs: Record<string,string>; text?: string };
+  siblings: string[];          // sibling tags
+  landmark?: string;           // nearest landmark role + name
+}
+```
+
+### 10.3 Scoring
+`similarity(a, b)` is a Ratcliff/Obershelp ratio, the same algorithm as Python's `difflib.SequenceMatcher`, over strings or arrays. The score is a **weighted** mean over the components present in the stored fingerprint:
+
+| Component | Weight |
+|---|---|
+| name | 3 |
+| role | 2 |
+| text | 2 |
+| attrs (0.5·keys + 0.5·values) | 2 |
+| tag (exact) | 1 |
+| classes | 1 |
+| path | 1 |
+| parent (tag, attrs, text) | 1 |
+| landmark | 1 |
+| siblings | 0.5 |
+
+The result is in [0, 1]. Candidates are pre-filtered to the same tag or role before scoring, so a page is never fully scanned per mutation.
+
+### 10.4 Decision
+Each resolution produces a verdict:
+- **confident:** `best ≥ accept` (0.80) **and** `best − runnerUp ≥ margin` (0.10) **and** `scoreVsGolden ≥ driftFloor` (0.60).
+- **uncertain:** some candidate scores at least `floor` (0.50) but `confident` doesn't hold, including ties. **The tweak does not act.**
+- **missing:** nothing scores at least `floor`.
+
+Unlike Scrapling, which only relocates when a selector matches nothing, a **primary selector match is also scored** against the fingerprint. A selector that silently matches the wrong element is the dangerous case.
+
+### 10.5 Fingerprint updates (golden + latest)
+- **golden:** captured at `install` (§6.4). It changes only when a new version is installed, including after a repair.
+- **latest:** updated only on a **confident** match. A candidate is scored against **both**, and must stay at or above `driftFloor` against golden. This stops gradual drift onto a different element; Scrapling's `auto_save` overwrites on every match, which allows that drift.
+
+### 10.6 Healing tiers
+| Result | Behavior | User sees |
+|---|---|---|
+| Primary selector, confident | Proceed | Nothing |
+| Fallback selector, confident | Proceed and log `matchedBy=fallback:n` | Nothing |
+| Healed (no selector matched; fingerprint found a confident candidate) | Proceed and log | Nothing |
+| Uncertain | Do not act; health event | Nothing |
+| Missing required anchor, failed postcondition, or uncaught error | Health event; may trigger repair (§11) | Only if the repair fails |
+
+**Fallback promotion (no LLM):** if fallback *n* has been the confident match on 5 visits in a row, and the primary has matched 0 times in that span, the fallback becomes primary in a new patch version. The new version's golden fingerprint is the latest one. This saves repair calls for the most common kind of site change.
+
+---
+
+## 11. Repair
+
+### 11.1 Trigger (debounced)
+A tweak is **broken** when, within 24 hours, either of these happens:
+- on **2 or more distinct page loads**, a required anchor is missing or uncertain, or a postcondition fails, or the body throws; or
+- a single load shows **every** required anchor missing.
+
+### 11.2 Flow
+1. The service worker enqueues a `repair` job, unless the policy says otherwise (`onBreak`: `auto-fix` by default, or `notify` / `disable`).
+2. The agent opens a test tab at the URL that failed, inspects the page, and edits the selectors, code, or tests. The original intent stays fixed.
+3. It must pass the **original tests**. Tests may only be changed to update selectors or anchors, never to remove an assertion. A rewritten `tests.js` is diffed and checked for this.
+4. It calls `install`, which saves a new version and captures a new golden fingerprint.
+
+### 11.3 Capability lock
+A repaired tweak must keep the **same or fewer** capabilities, the same `world`, and `matches` that are the same or narrower. If any of these would change, the repair counts as **failed**. Unattended repairs are when prompt injection is most dangerous, and this lock bounds the damage.
+
+### 11.4 Budget
+- At most `maxRepairsPerDay` attempts per tweak (default 3), with exponential backoff (1 h → 4 h → 12 h) and `chrome.alarms` for scheduling.
+- A repair runs only when the browser is idle (`chrome.idle`) or the user is on that site, so it doesn't use quota out of nowhere.
+- On a 429 usage-limit response, the whole queue pauses.
+
+### 11.5 Failure
+After the budget is used up, or on a lock violation:
+- The tweak is turned **off** (its last good version is kept).
+- The user gets a Chrome notification and a panel badge: "*Auto-select dubbed audio* stopped working on hianime.to and couldn't be fixed automatically." Actions: **Try again**, **Undo to v2**, **Delete**.
+
+---
+
+## 12. Storage
+
+| Data | Where |
+|---|---|
+| Tweak registry: manifests, current version pointers, enabled state | IndexedDB `riff` → `tweaks` |
+| Versions (immutable snapshots) | IndexedDB → `versions` |
+| VFS (draft files, history) | IndexedDB → `vfs` |
+| Fingerprints `{ tweakId, anchorId, golden, latest, stats }` | IndexedDB → `fingerprints` |
+| Health events (rolling 7 days) | IndexedDB → `health` |
+| Activity log (rolling 30 days) | IndexedDB → `activity` |
+| Job queue and job checkpoints | IndexedDB → `jobs` |
+| Per-tweak `store.*` | `chrome.storage.local` under `tweak:<id>:` |
+| Refresh token, issued client_id, install UUID | `chrome.storage.local` |
+| Access token | `chrome.storage.session` |
+
+The database is opened from the service worker; the offscreen document opens the same database (both share the extension origin). The service worker is the only writer for the `tweaks`, `versions`, and `fingerprints` stores.
+
+---
+
+## 13. Permissions
+
+```json
+"permissions": ["userScripts", "debugger", "offscreen", "storage", "unlimitedStorage",
+                "sidePanel", "tabs", "webNavigation", "alarms", "notifications", "idle"],
+"host_permissions": ["https://auth.openai.com/*", "https://api.openai.com/*"],
+"optional_host_permissions": ["*://*/*"]
+```
+- Site access is requested **per site** when the first tweak for that site is created.
+- The install-time warnings for `debugger` and `userScripts` are explained on the onboarding screen before the user turns on the toggle.
+
+---
+
+## 14. Security and privacy
+
+**Threats**
+1. **Prompt injection from page content** during build or repair.
+2. **Accidental harm** from generated code: clicking destructive controls, leaking data.
+3. **Tampering** by the page with tweak code or the runtime.
+4. **Token theft.**
+
+**Mitigations**
+- **Prompt injection:**
+  - Page text is labeled as untrusted data in the prompt.
+  - Snapshots are minimized and personal data masked (§5.5).
+  - The `beforeToolCall` gate applies (§5.7).
+  - The test tab has the network guard (§9.2).
+  - Repairs are bound by the capability lock (§11.3).
+- **Accidental harm:**
+  - Tweaks reach the page only through the runtime, never directly.
+  - The sandbox layers in §7.3 apply.
+  - Destructive input is blocked during builds.
+  - Postconditions catch tweaks that run but do the wrong thing.
+- **Tampering:**
+  - Tweaks run in USER_SCRIPT worlds, not the page's world.
+  - `MAIN` world is allowed only through the explicit bridge, with approval.
+  - Runtime objects are frozen.
+- **Tokens:**
+  - Only the service worker holds tokens.
+  - The access token lives in memory only.
+  - Tokens are never written to logs, the VFS, or exports.
+
+**Data that leaves the browser:** the request, compact page snapshots, screenshots of the test tab, and tweak code are sent to OpenAI, but only during build, refine, and repair jobs. Nothing goes anywhere else. There is no telemetry. The onboarding screen and README say this in plain words.
+
+---
+
+## 15. Distribution
+- Open source under the MIT license (to confirm).
+- **v0:** load unpacked from `dist/`.
+- **Chrome Web Store, later.** The `userScripts` API is meant for user-provided code. The listing will say that tweaks are generated from the user's own requests and run with their approval. Expect manual review because of the `debugger` and `userScripts` permissions.
+
+---
+
+## 16. Repository layout
+
+```
+riff/
+├─ docs/SPEC.md
+├─ build.ts                     # Bun.build for all entrypoints → dist/
+├─ static/                      # manifest.json, html, icons (copied to dist/)
+├─ src/
+│  ├─ background/               # service worker: registry, auth, queue, health, rpc server
+│  ├─ offscreen/                # agent host entry
+│  ├─ agent/                    # Pi wiring, tools, gate, prompt, snapshot
+│  ├─ auth/                     # PKCE, authorize URL, callback parsing, token client
+│  ├─ checker/                  # Acorn code checker
+│  ├─ heal/                     # fingerprint, similarity, scoring, decision, selector rules
+│  ├─ runtime/                  # std library injected into user-script worlds + .d.ts
+│  ├─ harness/                  # test runner + testing.d.ts
+│  ├─ shared/                   # manifest types/validation, rpc types, constants
+│  └─ sidepanel/                # React UI
+└─ test/                        # bun test (pure modules)
+```
+
+---
+
+## 17. Milestones
+
+**M0 — Spikes (de-risk first)**
+- **S1:** Sign in with ChatGPT from an extension. Capture the callback, exchange the code, refresh, and make one Responses call. *Blocks everything else.*
+- **S2:** pi-ai `openai` provider with SIWC constraints (`store: false`, `stream: true`, no system items, `phase`, encrypted reasoning).
+- **S3:** userScripts worlds. Confirm per-tweak `worldId` + `configureWorld` CSP blocks `fetch` and `eval`, find the world-count limits, and check whether SES can run.
+- **S4:** CDP on a test tab in a background window: focus emulation, screenshots, `Fetch` guard, trusted input.
+
+**M1 — Build loop:** VFS, tools, gate, snapshot, checker, runtime core, test harness, `install`, a minimal side panel.
+**M2 — Healing:** fingerprints, scoring, verdicts, health events, fallback promotion.
+**M3 — Repair:** triggers, queue, capability lock, budget, notifications.
+**M4 — Polish:** element picker, version history UI, export/import, onboarding, usage UI.
+
+---
+
+## 18. Open questions
+1. Does the SIWC authorize endpoint accept a loopback redirect when nothing is listening (S1)? If not, which is better: a native-messaging helper, or asking OpenAI for an extension redirect?
+2. Can a user-script world CSP allow `unsafe-eval` for SES while still blocking `connect-src`?
+3. Is there a practical limit on the number of `worldId`s per extension?
+4. How should the destructive-action word lists be localized?
+5. Should `refine` on a tweak that was healed via fallback promotion re-read the promoted selectors as primary? (Proposed: yes; promotion writes a real version.)
