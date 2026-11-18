@@ -24,6 +24,8 @@ export interface RpcMethods {
   "models.list": { params: { refresh?: boolean }; result: { models: ListedModel[] } };
   /** Spike S3 diagnostics: user-script world sandboxing on example.com. */
   "worlds.selfTest": { params: { runId: string }; result: { steps: SelfTestStep[] } };
+  /** Spike S4 diagnostics: the CDP-driven test tab on example.com. */
+  "testTab.selfTest": { params: { runId: string }; result: { steps: SelfTestStep[] } };
   /** Spike S2 diagnostics: a real pi-agent-core run in the offscreen agent host. */
   "agent.selfTest": { params: {}; result: { steps: SelfTestStep[] } };
 

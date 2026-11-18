@@ -8,6 +8,7 @@ import { WORLD_CSP, executeDraft } from "./registry.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
 import type { SelfTestStep } from "../shared/rpc.ts";
 import { selfTest } from "./self-test.ts";
+import { testTabSelfTest } from "./testtab-self-test.ts";
 import { worldsSelfTest } from "./worlds-self-test.ts";
 
 const OFFSCREEN_URL = "offscreen.html";
@@ -81,6 +82,7 @@ serve({
     return { models };
   },
   "worlds.selfTest": async ({ runId }) => ({ steps: await worldsSelfTest(runId) }),
+  "testTab.selfTest": async ({ runId }) => ({ steps: await testTabSelfTest(runId) }),
   "agent.selfTest": async () => {
     await ensureAgentHost();
     const response = (await chrome.runtime.sendMessage({ type: "riff.agentSelfTest" })) as

@@ -468,12 +468,24 @@ test("selects dub after switching episode", async ({ page, tweak, anchor }) => {
 - Default timeout: 5 seconds per assertion, 30 seconds per test, 2 minutes per run.
 
 ### 9.2 Test tab
-- **Window:** Riff opens it in a separate normal window that it owns, positioned behind the user's window. Minimized windows are avoided because they stop rendering.
-- **Debugging:** CDP is attached through the service worker. Focus emulation is on (`Emulation.setFocusEmulationEnabled`), and the page is kept active (`Page.setWebLifecycleState: active`).
+Implemented in `src/background/test-tab.ts` (`TestTab`) and verified in spike S4.
+- **Window:** Riff opens it in a separate normal window that it owns. Minimized windows are avoided because they stop rendering.
+  - **Focus:** Chrome on macOS ignores `focused: false` and focuses the new window shortly *after* `windows.create` resolves. `TestTab` watches `windows.onFocusChanged` for 3 s and hands focus straight back to the user's window.
+- **Debugging:** CDP is attached through the service worker. Focus emulation is on (`Emulation.setFocusEmulationEnabled`), and the page is kept active (`Page.setWebLifecycleState: active`). Both are required: a background window measured hidden, 0 fps, and 1 timer tick per second without them, and visible, about 55 fps, and about 45 ticks per second with them.
 - **Network guard:**
-  - CDP `Fetch.enable` intercepts requests from the test tab. `GET`, `HEAD`, and `OPTIONS` pass.
-  - Other methods fail with `BlockedByClient` unless the agent asked for them through `beforeToolCall` and the gate allowed it. Allowed: GraphQL or JSON POSTs whose operation name looks read-only (`query`, `get`, `list`, `search`).
-  - Blocked requests are reported to the agent so it can tell when a test failed because of the guard.
+  - **Coverage:** CDP `Fetch.enable` is on **before the first navigation** and stays on until the window is closed. Child targets (out-of-process iframes, workers) are auto-attached (`Target.setAutoAttach`, `waitForDebuggerOnStart`, flat sessions) and guarded on their own session before they run.
+  - **Methods:** `GET`, `HEAD`, and `OPTIONS` pass. Other methods fail with `BlockedByClient`, including `sendBeacon` (`Ping`) and form posts (`Document`), unless the gate approved that exact request once.
+  - **Approvals:** an approval is bound to **method + URL + SHA-256 of the body**. Approving a read-only GraphQL query therefore never lets a mutation to the same endpoint through.
+  - **Popups:** clicks whose link, form, or `formtarget` would open a new window are refused. Any tab the test tab opens anyway is closed at once, because popups are outside the guard.
+  - **Fail-safe:** guard decisions are logged only once Chromium confirms them. If a block can't be enforced, or the debugger detaches (Chromium resumes paused requests on detach), the test window is closed immediately. Cleanup closes the window **before** detaching.
+  - **Reporting:** blocked requests are reported to the agent so it can tell when a test failed because of the guard.
+- **Input:** `Input.dispatch*` events are trusted and give the page user activation. That activation also unlocks unmuted media.
+- **Media:**
+  - Muted autoplay works only for `<video>` elements, not `<audio>`.
+  - Unmuted playback needs activation, which a trusted click provides.
+  - Without activation, muted video at `playbackRate = 2` advanced only about 0.8–0.9× wall time, whether in the page or detached. With activation it measured 1.99×.
+  - So the harness's `page` gives the page activation with a trusted click on a neutral spot before any media test (M1).
+  - **The test tab is muted** (`chrome.tabs.update({ muted: true })`) when it opens, so media tests make no sound. Tab mute is used instead of `video.muted` because it leaves page state alone. The autoplay policy still sees unmuted media, and a tweak that reads or changes `muted` is tested against the real page. Verified in S4: `mutedInfo.reason` was `extension`, and activated playback at `playbackRate = 2` measured exactly 2.0× in the muted tab.
 - **The test tab shares the user's cookies.** The network guard and the input gate exist so tests can't change the user's account.
 - **Warning bar:** Chrome shows a "Riff started debugging this browser" bar while CDP is attached. Detaching happens as soon as the job ends. If the user dismisses the bar (`onDetach` reason `canceled_by_user`), the job pauses and the panel explains why.
 
@@ -704,7 +716,15 @@ riff/
   - **World limit:** 10 named worlds per document. The 11th and later scripts silently share the default world. The limit is per document: a new page gets fresh capacity, and 29 stored world configurations caused no problem. Re-injecting into an existing world in the same document reuses it, and its state persists.
   - **Runtime boot:** `runtime.js` plus a wrapped body boots in about 16 ms. `__riff` is removed, ungranted functions are `undefined`, and `fetch` fails.
   - **Bugs S3 found and fixed:** the boot hung on an unanswered fingerprint request (now answered, with a 2 s limit), and `text=` matched `<title>` (now restricted to rendered body elements).
-- **S4:** CDP on a test tab in a background window: focus emulation, screenshots, `Fetch` guard, trusted input.
+- **S4:** ✅ passed 2026-11-18. The **Check test tab** diagnostic was run in real Chrome by Codex computer use, and a Codex review found 11 issues, all fixed. Confirmed (details in §9.2):
+  - focus is handed back to the user
+  - focus emulation removes background throttling
+  - screenshots of the background window are not blank (2940×1490)
+  - trusted click, key down/up, and text input work, and grant activation, including for media
+  - clicks that would open new windows are refused
+  - the guard blocks POST, PUT, beacon, and form posts on the root page and inside a cross-origin child frame, while GET passes
+  - allow-once is bound to the request body
+  - every guard decision was enforced
 
 **M1 — Build loop:** VFS, tools, gate, snapshot, checker, runtime core, test harness, `install`, a minimal side panel.
 **M2 — Healing:** fingerprints, scoring, verdicts, health events, fallback promotion.

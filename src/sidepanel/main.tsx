@@ -181,6 +181,34 @@ function App() {
         >
           {testing ? "Checking…" : "Check tweak sandbox"}
         </button>
+        <button
+          className="secondary"
+          disabled={testing}
+          onClick={() => {
+            const granted = chrome.permissions.request({ origins: ["https://example.com/*"] });
+            void run(async () => {
+              setTesting(true);
+              setSteps([]);
+              setSandboxStatus("Waiting for example.com permission…");
+              try {
+                if (!(await granted)) throw new Error("Riff needs access to example.com for this check");
+                const runId = crypto.randomUUID();
+                sandboxRun.current = runId;
+                setSandboxStatus("Checking test tab (about 30 seconds; a window and Chrome's debugging bar will appear)…");
+                setSteps((await call("testTab.selfTest", { runId }, { timeoutMs: 120_000 })).steps);
+                setSandboxStatus("Test tab check finished.");
+              } catch (err) {
+                setSandboxStatus(`Test tab check stopped: ${err instanceof Error ? err.message : String(err)}. Any completed steps are shown below.`);
+                throw err;
+              } finally {
+                sandboxRun.current = undefined;
+                setTesting(false);
+              }
+            });
+          }}
+        >
+          {testing ? "Checking…" : "Check test tab"}
+        </button>
         {sandboxStatus && <p className="fine" role="status">{sandboxStatus}</p>}
         {steps?.map((s) => (
           <div key={s.name} className={`check ${s.ok ? "ok" : "fail"}`}>
