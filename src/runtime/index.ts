@@ -10,7 +10,7 @@ import type { AnchorSpec, Capability, Postcondition, TweakManifest } from "../sh
 import type { HealthEvent } from "../shared/rpc.ts";
 import { RUNTIME_FUNCTIONS, type RuntimeFunctionName } from "../shared/runtime-api.ts";
 
-type Body = (riff: Record<string, unknown>) => Promise<void>;
+type Body = (riff: Record<string, unknown>) => Promise<unknown>;
 interface BootInfo {
   id: string;
   version: number;
@@ -33,17 +33,24 @@ function health(info: BootInfo, e: Omit<HealthEvent, "type" | "tweakId" | "versi
 
 // ── Selectors ────────────────────────────────────────────────────────────────
 
-function queryAll(selector: string, root: ParentNode = doc): Element[] {
+/** Never match document metadata or non-rendered content (spike S3: text= matched <title>). */
+const NON_RENDERED = new Set(["head", "title", "meta", "link", "script", "style", "template", "noscript"]);
+
+function candidates(root: ParentNode): Element[] {
+  return [...root.querySelectorAll("*")].filter((el) => !NON_RENDERED.has(el.localName) && !el.closest("head"));
+}
+
+function queryAll(selector: string, root: ParentNode = doc.body ?? doc): Element[] {
   if (selector.startsWith("role=")) {
     const m = /^role=([a-z]+)(?:\[name=\/(.+)\/([a-z]*)\])?$/.exec(selector);
     if (!m) return [];
     const [, role, pattern, flags] = m;
     const re = pattern ? new RegExp(pattern, flags) : undefined;
-    return [...root.querySelectorAll("*")].filter((el) => roleOf(el) === role && (!re || re.test(accessibleName(el) ?? "")));
+    return candidates(root).filter((el) => roleOf(el) === role && (!re || re.test(accessibleName(el) ?? "")));
   }
   if (selector.startsWith("text=")) {
     const text = selector.slice(5).trim().toLowerCase();
-    return [...root.querySelectorAll("*")].filter((el) => {
+    return candidates(root).filter((el) => {
       const own = [...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent ?? "").join("").trim().toLowerCase();
       return own === text;
     });
@@ -98,14 +105,17 @@ function handle(el: Element, matchedBy: string, score?: number): Handle {
 
 const disposers: (() => void)[] = [];
 
-async function boot(info: BootInfo, body: Body): Promise<void> {
+/** Resolves with the body's return value (used by run_tests and probes via userScripts.execute). */
+async function boot(info: BootInfo, body: Body): Promise<unknown> {
   delete (globalThis as any).__riff;
   const { manifest } = info;
   const caps = new Set<Capability>(manifest.capabilities);
   const anchors = new Map(manifest.anchors.map((a) => [a.id, a]));
-  const fingerprints = (await sendMessage?.({ type: "riff.getFingerprints", tweakId: info.id }).catch(() => undefined)) as
-    | Record<string, StoredFingerprints>
-    | undefined;
+  // Bounded: an unanswered message must never block the tweak from starting (spike S3 found a hang here).
+  const fingerprints = (await Promise.race([
+    sendMessage?.({ type: "riff.getFingerprints", tweakId: info.id }).catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 2000, undefined)),
+  ])) as Record<string, StoredFingerprints> | undefined;
 
   const resolve = (spec: AnchorSpec): Handle[] => {
     const stored = fingerprints?.[spec.id];
@@ -273,7 +283,7 @@ async function boot(info: BootInfo, body: Body): Promise<void> {
   Object.freeze(scoped);
 
   try {
-    await body(scoped);
+    return await body(scoped);
   } catch (err) {
     health(info, { kind: "error", verdict: "failed", detail: String((err as Error)?.message ?? err).slice(0, 300) });
     throw err;

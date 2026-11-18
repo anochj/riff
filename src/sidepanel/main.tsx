@@ -1,7 +1,7 @@
 /** Side panel (SPEC §2). UI only — the agent keeps running when this closes. */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { call, type SelfTestStep } from "../shared/rpc.ts";
+import { call, type SelfTestProgress, type SelfTestStep } from "../shared/rpc.ts";
 import type { PlanItem } from "../agent/tools.ts";
 
 type Status = "loading" | "needs-user-scripts" | "signed-out" | "ready";
@@ -23,6 +23,8 @@ function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [steps, setSteps] = useState<SelfTestStep[]>();
   const [testing, setTesting] = useState(false);
+  const sandboxRun = useRef<string | undefined>(undefined);
+  const [sandboxStatus, setSandboxStatus] = useState<string>();
 
   const refresh = async () => {
     if (!(await userScriptsEnabled())) return setStatus("needs-user-scripts");
@@ -32,11 +34,16 @@ function App() {
 
   useEffect(() => {
     void refresh();
-    const onMessage = (m: { type?: string; plan?: PlanItem[] }) => {
+    const onMessage = (m: { type?: string; plan?: PlanItem[] } & Omit<Partial<SelfTestProgress>, "type">, sender: chrome.runtime.MessageSender) => {
       if (m?.type === "riff.plan" && m.plan) setPlan(m.plan);
       if (m?.type === "riff.authChanged") {
         setSigningIn(false);
         void refresh();
+      }
+      if (sender.id === chrome.runtime.id && m?.type === "riff.selfTestProgress" && m.runId === sandboxRun.current && m.step) {
+        const step = m.step;
+        setSteps((previous) => [...(previous ?? []), step]);
+        setSandboxStatus(`Last completed: ${step.name}. Checking…`);
       }
     };
     chrome.runtime.onMessage.addListener(onMessage);
@@ -143,6 +150,38 @@ function App() {
         >
           {testing ? "Checking…" : "Check agent loop"}
         </button>
+        <button
+          className="secondary"
+          disabled={testing}
+          onClick={() => {
+            // Request inside the click so Chrome treats it as a user gesture.
+            const granted = chrome.permissions.request({ origins: ["https://example.com/*"] });
+            void run(async () => {
+              setTesting(true);
+              setSteps([]);
+              setSandboxStatus("Waiting for example.com permission…");
+              try {
+                if (!(await granted)) throw new Error("Riff needs access to example.com for this check");
+                const runId = crypto.randomUUID();
+                sandboxRun.current = runId;
+                setSandboxStatus("Checking sandbox (up to 3 minutes)…");
+                // Worker work is capped at 150 s plus 8 s for cleanup. Retain streamed
+                // results even if the worker dies or the message channel never replies.
+                setSteps((await call("worlds.selfTest", { runId }, { timeoutMs: 175_000 })).steps);
+                setSandboxStatus("Sandbox check finished.");
+              } catch (err) {
+                setSandboxStatus(`Sandbox check stopped: ${err instanceof Error ? err.message : String(err)}. Any completed steps are shown below.`);
+                throw err;
+              } finally {
+                sandboxRun.current = undefined;
+                setTesting(false);
+              }
+            });
+          }}
+        >
+          {testing ? "Checking…" : "Check tweak sandbox"}
+        </button>
+        {sandboxStatus && <p className="fine" role="status">{sandboxStatus}</p>}
         {steps?.map((s) => (
           <div key={s.name} className={`check ${s.ok ? "ok" : "fail"}`}>
             <strong>{s.ok ? "✓" : "✗"} {s.name}</strong> <span className="fine">{s.ms} ms</span>

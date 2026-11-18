@@ -102,7 +102,7 @@ On HTTP 429 `subscription_sharing_usage_limit_exceeded`, Riff pauses all agent w
 | Service worker | registry, auth, queue, health, privileged RPC | Stops after 30 s idle. Its lifetime is extended by offscreen messages, an active `chrome.debugger` session, and API calls. It holds no long-running loops. |
 | Offscreen document | the agent | Only `chrome.runtime` is available, so every extension API call goes through the service worker as RPC. One document per profile. Created with reason `WORKERS` (no lifetime limit). Closed when the job queue is empty for 5 minutes. |
 | Side panel | UI only | May be closed at any time. The agent does not depend on it. |
-| User-script world | tweaks | One `worldId` per tweak (Chrome 133+). `configureWorld` sets the CSP and turns on messaging. Exempt from the page's CSP. |
+| User-script world | tweaks | One `worldId` per tweak (Chrome 133+). `configureWorld` sets the CSP and turns on messaging. Exempt from the page's CSP. Chrome allows **10 named worlds per document**; any further script silently runs in the default world, so the default world is locked down too (§7.3). |
 | Test tab | building and verifying drafts | Lives in a separate normal window that Riff owns. Focus is emulated so timers, rAF, and media behave as in a foreground tab. |
 
 ### 3.2 RPC
@@ -409,10 +409,14 @@ The runtime is the only interface tweaks have to the page. It keeps tweaks DRY, 
 1. **Code checker** (§8): an allowlist of free identifiers, banned constructs and property names, and capability-scoped functions.
 2. **No ambient authority:** only handles and wrapped events are exposed; `__riff` is removed after boot.
 3. **World CSP:** `default-src 'none'; connect-src 'none'; script-src 'self'`. There is no `unsafe-eval`, so string timers and `Function` fail even if something slips past the checker.
-4. **Runtime URL policy:** any `href`, `src`, or `srcset` the runtime writes must be same-origin with the page or a `data:` image. This blocks exfiltration through injected elements, which load under the page's CSP rather than the world's.
-5. **One world per tweak:** tweaks can't reach or tamper with each other.
+4. **Runtime URL policy:** any `href`, `src`, or `srcset` the runtime writes must be same-origin with the page or a `data:` image. S3 found that an `<img>` the world creates is governed by the **world's** CSP (`blocked:csp`), so this layer is defense in depth. It still covers cases S3 didn't test, such as setting `src` on an element the page created.
+5. **One world per tweak, capped:**
+   - Each tweak gets its own world, so tweaks can't reach or tamper with each other.
+   - Chrome allows 10 named worlds per document (S3). The service worker therefore gives the **default** user-script world the same strict CSP at startup and on install, so any tweak that overflows into it stays sandboxed.
+   - Registration gives the 9 most recently used matching tweaks on a page their own world. The rest knowingly share the locked default world, and the activity log records that.
+   - The runtime marks its world at boot. If it finds another tweak's marker there, it records a `shared-world` health event instead of failing.
 
-**Upgrade path:** run bodies in a Hardened JS (SES) `Compartment` whose only endowments are the runtime functions. This is blocked on finding out whether a world CSP can allow the `eval` that SES needs (spike S3).
+**Upgrade path:** run bodies in a Hardened JS (SES) `Compartment` whose only endowments are the runtime functions. S3 confirmed this is possible: a world CSP with `script-src 'self' 'unsafe-eval'; connect-src 'none'` allows `eval` and `new Function` while every network probe stays blocked.
 
 ### 7.4 Versioning
 - The runtime follows semver.
@@ -691,7 +695,15 @@ riff/
   - **Reasoning:** a medium-effort turn produced encrypted reasoning, and the next request resent it without being rejected.
   - **Phase:** `phase: final_answer` survived on every reply.
   - **Prompt caching:** cached tokens were 0, as expected for prompts this small; re-check with real system prompts in M1.
-- **S3:** userScripts worlds. Confirm per-tweak `worldId` + `configureWorld` CSP blocks `fetch` and `eval`, find the world-count limits, and check whether SES can run.
+- **S3:** ✅ passed 2026-11-18 (Chrome, example.com). Run with the side panel's **Check tweak sandbox**, using CDP Network events as the evidence. Results:
+  - **The strict world CSP blocks everything tested:** fetch, XHR, `sendBeacon`, WebSocket, `eval`, `new Function`, `setTimeout(string)`, and a cross-origin `<img>` it creates. XHR and the image show `blocked:csp` in CDP; the other requests never reached the network layer. In the default world, the same probes all reach the network (beacon → 405, image → 200, WebSocket created).
+    - *Gotcha:* `sendBeacon` returns `true` even when blocked, and world-CSP violations fire no `securitypolicyviolation` event on the page. Only CDP evidence is conclusive.
+  - **Chrome's default world CSP already blocks `eval` but allows all network.** Every Riff world must therefore set its own CSP.
+  - **SES is possible:** a world with `'unsafe-eval'` plus `connect-src 'none'` runs `eval` while network stays blocked.
+  - **Isolation:** page JS globals are not visible in user-script worlds, and `onUserScriptMessage` round-trips work.
+  - **World limit:** 10 named worlds per document. The 11th and later scripts silently share the default world. The limit is per document: a new page gets fresh capacity, and 29 stored world configurations caused no problem. Re-injecting into an existing world in the same document reuses it, and its state persists.
+  - **Runtime boot:** `runtime.js` plus a wrapped body boots in about 16 ms. `__riff` is removed, ungranted functions are `undefined`, and `fetch` fails.
+  - **Bugs S3 found and fixed:** the boot hung on an unanswered fingerprint request (now answered, with a 2 s limit), and `text=` matched `<title>` (now restricted to rendered body elements).
 - **S4:** CDP on a test tab in a background window: focus emulation, screenshots, `Fetch` guard, trusted input.
 
 **M1 — Build loop:** VFS, tools, gate, snapshot, checker, runtime core, test harness, `install`, a minimal side panel.
@@ -703,7 +715,7 @@ riff/
 
 ## 18. Open questions
 1. Does the SIWC authorize endpoint accept a loopback redirect when nothing is listening (S1)? If not, which is better: a native-messaging helper, or asking OpenAI for an extension redirect?
-2. Can a user-script world CSP allow `unsafe-eval` for SES while still blocking `connect-src`?
-3. Is there a practical limit on the number of `worldId`s per extension?
+2. ~~Can a user-script world CSP allow `unsafe-eval` for SES while still blocking `connect-src`?~~ Yes (S3).
+3. ~~Is there a practical limit on the number of `worldId`s per extension?~~ 10 named worlds per document, with silent fallback to the default world (S3). Open: confirm in a real tweak's page that the fallback world picks up the locked default CSP. Configuration changes only apply to new world instances, so this needs a fresh page.
 4. How should the destructive-action word lists be localized?
 5. Should `refine` on a tweak that was healed via fallback promotion re-read the promoted selectors as primary? (Proposed: yes; promotion writes a real version.)

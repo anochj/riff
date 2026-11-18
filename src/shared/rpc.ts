@@ -4,6 +4,7 @@
  */
 import type { ListedModel } from "../auth/openai.ts";
 import type { TweakManifest } from "./manifest.ts";
+import { withTimeout } from "./timeout.ts";
 
 export interface TweakFiles {
   manifest: TweakManifest;
@@ -21,6 +22,8 @@ export interface RpcMethods {
   "auth.selfTest": { params: {}; result: { steps: SelfTestStep[] } };
   /** Usable models from the live listing, highest priority first (cached for the session). */
   "models.list": { params: { refresh?: boolean }; result: { models: ListedModel[] } };
+  /** Spike S3 diagnostics: user-script world sandboxing on example.com. */
+  "worlds.selfTest": { params: { runId: string }; result: { steps: SelfTestStep[] } };
   /** Spike S2 diagnostics: a real pi-agent-core run in the offscreen agent host. */
   "agent.selfTest": { params: {}; result: { steps: SelfTestStep[] } };
 
@@ -44,6 +47,12 @@ export interface SelfTestStep {
   ms: number;
 }
 
+export interface SelfTestProgress {
+  type: "riff.selfTestProgress";
+  runId: string;
+  step: SelfTestStep;
+}
+
 export type RpcMethod = keyof RpcMethods;
 
 export interface RpcRequest<M extends RpcMethod = RpcMethod> {
@@ -56,9 +65,10 @@ export type RpcResponse<M extends RpcMethod = RpcMethod> =
   | { ok: true; result: RpcMethods[M]["result"] }
   | { ok: false; error: string };
 
-export async function call<M extends RpcMethod>(method: M, params: RpcMethods[M]["params"]): Promise<RpcMethods[M]["result"]> {
+export async function call<M extends RpcMethod>(method: M, params: RpcMethods[M]["params"], options?: { timeoutMs: number }): Promise<RpcMethods[M]["result"]> {
   const request: RpcRequest<M> = { rpc: true, method, params };
-  const response = (await chrome.runtime.sendMessage(request)) as RpcResponse<M> | undefined;
+  const send = () => chrome.runtime.sendMessage(request) as Promise<RpcResponse<M> | undefined>;
+  const response = await (options ? withTimeout(`rpc ${method}`, options.timeoutMs, send) : send());
   if (!response) throw new Error(`rpc ${method}: no response`);
   if (!response.ok) throw new Error(`rpc ${method}: ${response.error}`);
   return response.result;

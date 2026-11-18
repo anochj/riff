@@ -4,10 +4,11 @@
  */
 import { serve, type HealthEvent } from "../shared/rpc.ts";
 import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
-import { executeDraft } from "./registry.ts";
+import { WORLD_CSP, executeDraft } from "./registry.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
 import type { SelfTestStep } from "../shared/rpc.ts";
 import { selfTest } from "./self-test.ts";
+import { worldsSelfTest } from "./worlds-self-test.ts";
 
 const OFFSCREEN_URL = "offscreen.html";
 
@@ -28,8 +29,23 @@ chrome.runtime.onMessage.addListener((message: { type?: string; url?: string }, 
   return true;
 });
 
+/**
+ * Lock down the default user-script world too. Chrome may cap worlds per document and then
+ * silently inject extra scripts into the default world (multiple_user_script_worlds proposal,
+ * "World Limits"), so the fallback must be as strict as a tweak's own world.
+ */
+async function lockDefaultWorld(): Promise<void> {
+  try {
+    await chrome.userScripts.configureWorld({ csp: WORLD_CSP, messaging: true });
+  } catch (err) {
+    console.warn("[riff] could not configure the default user-script world (user scripts off?)", err);
+  }
+}
+void lockDefaultWorld();
+
 chrome.runtime.onInstalled.addListener(async (details) => {
   await installId();
+  await lockDefaultWorld();
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
   if (details.reason === "update") {
     // Registered user scripts are cleared on extension update (SPEC §6.4).
@@ -64,6 +80,7 @@ serve({
     await chrome.storage.session.set({ "models.list": models });
     return { models };
   },
+  "worlds.selfTest": async ({ runId }) => ({ steps: await worldsSelfTest(runId) }),
   "agent.selfTest": async () => {
     await ensureAgentHost();
     const response = (await chrome.runtime.sendMessage({ type: "riff.agentSelfTest" })) as
@@ -126,7 +143,17 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
-chrome.runtime.onUserScriptMessage.addListener((message: unknown) => {
+chrome.runtime.onUserScriptMessage.addListener((message: unknown, _sender, sendResponse) => {
+  const type = (message as { type?: string })?.type;
+  if (type === "riff.s3ping") {
+    sendResponse("pong"); // spike S3 messaging probe
+    return;
+  }
+  if (type === "riff.getFingerprints") {
+    // Every request needs an answer, or the runtime waits on it. TODO(M2): read from IndexedDB `fingerprints`.
+    sendResponse({});
+    return;
+  }
   const event = message as HealthEvent;
   if (event?.type !== "riff.health") return;
   // TODO(M2): persist to IndexedDB `health`, update fingerprints, evaluate repair triggers (SPEC §11.1).
