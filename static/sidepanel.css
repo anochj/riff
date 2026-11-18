@@ -25,3 +25,11 @@ button.secondary { background: transparent; color: var(--fg); border: 1px solid 
 .composer { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
 textarea { font: inherit; resize: vertical; border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: transparent; color: var(--fg); }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+button:disabled { opacity: 0.6; cursor: default; }
+.diagnostics { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.diagnostics[open] { gap: 8px; }
+.diagnostics summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.diagnostics > * + * { margin-top: 8px; }
+.check { overflow-wrap: anywhere; }
+.check.fail strong { color: var(--error); }
+.check .fine { white-space: pre-wrap; }

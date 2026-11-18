@@ -32,6 +32,7 @@ async function build(): Promise<boolean> {
     bundle("src/background/service-worker.ts", "background", "esm"),
     bundle("src/offscreen/agent-host.ts", "offscreen", "esm"),
     bundle("src/sidepanel/main.tsx", "sidepanel", "esm"),
+    bundle("src/auth-callback/main.ts", "auth-callback", "esm"),
     // chrome.userScripts injects the runtime as a classic script, so it must be an IIFE.
     bundle("src/runtime/index.ts", "runtime", "iife"),
   ]);

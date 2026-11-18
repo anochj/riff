@@ -3,10 +3,30 @@
  * and privileged RPC for the offscreen agent host. Holds no long-running loops.
  */
 import { serve, type HealthEvent } from "../shared/rpc.ts";
-import { accessToken, installId, isSignedIn, signIn, signOut } from "./auth.ts";
+import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
 import { executeDraft } from "./registry.ts";
+import { listModels, type ListedModel } from "../auth/openai.ts";
+import type { SelfTestStep } from "../shared/rpc.ts";
+import { selfTest } from "./self-test.ts";
 
 const OFFSCREEN_URL = "offscreen.html";
+
+// Top-level so these events can wake the service worker mid sign-in.
+registerAuthListeners();
+
+// Primary sign-in capture: the redirected callback page reports its URL.
+chrome.runtime.onMessage.addListener((message: { type?: string; url?: string }, sender, sendResponse) => {
+  if (message?.type !== "riff.authCallback" || typeof message.url !== "string") return false;
+  if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("auth-callback.html"))) return false;
+  completeSignIn(message.url, "redirect-page").then(
+    () => {
+      sendResponse({ ok: true });
+      if (sender.tab?.id !== undefined) setTimeout(() => void chrome.tabs.remove(sender.tab!.id!).catch(() => {}), 1500);
+    },
+    (err: unknown) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+  );
+  return true;
+});
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   await installId();
@@ -33,8 +53,26 @@ const testTabs = new Map<string, number>();
 serve({
   "auth.status": async () => ({ signedIn: await isSignedIn() }),
   "auth.signIn": async () => {
-    await signIn();
-    return { signedIn: true };
+    await beginSignIn();
+    return { started: true };
+  },
+  "auth.selfTest": async () => ({ steps: await selfTest() }),
+  "models.list": async ({ refresh }) => {
+    const cached = (await chrome.storage.session.get("models.list"))["models.list"] as ListedModel[] | undefined;
+    if (cached?.length && !refresh) return { models: cached };
+    const { models } = await listModels(await accessToken());
+    await chrome.storage.session.set({ "models.list": models });
+    return { models };
+  },
+  "agent.selfTest": async () => {
+    await ensureAgentHost();
+    const response = (await chrome.runtime.sendMessage({ type: "riff.agentSelfTest" })) as
+      | { ok: true; steps: SelfTestStep[] }
+      | { ok: false; error: string }
+      | undefined;
+    if (!response) throw new Error("agent host did not respond");
+    if (!response.ok) throw new Error(response.error);
+    return { steps: response.steps };
   },
   "auth.signOut": async () => {
     await signOut();

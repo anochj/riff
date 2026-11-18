@@ -129,11 +129,32 @@ Riff is open source, so it uses the **open-source / locally hosted** flow. Regis
    - `agent_name_hint=Riff`
    - `ext_agent_host_id=<stable per-install UUID>`
    - the PKCE challenge, `state`, and `nonce`
-3. **Capture the callback without a listener.** Extensions cannot open a loopback server. The service worker watches `chrome.webNavigation.onBeforeNavigate` for the exact callback URL in that tab, reads `code` and `state`, and closes the tab. Fallback if that proves unreliable: a dynamic `declarativeNetRequest` rule that redirects the callback URL to an extension page, which posts the query string back.
+3. **Capture the callback without a listener.** Extensions cannot open a loopback server.
+   - **Primary:** before navigating, the service worker adds a session `declarativeNetRequest` rule scoped to the sign-in tab. The rule redirects `http://127.0.0.1:1455/auth/callback?…` to the extension's `auth-callback.html`, keeping the query string. That page posts its URL to the service worker. The code never reaches whatever may be listening on port 1455, such as the Codex CLI.
+   - **Fallback:** top-level `webNavigation.onErrorOccurred` / `onCommitted` listeners catch the loopback URL if the redirect doesn't fire.
+   - **Recovery:** the pending login (verifier, state, tab) is kept in `chrome.storage.session`, so sign-in survives the service worker stopping while the user logs in.
+   - **Diagnostics:** the capture path used is recorded and shown in the side panel.
 4. **Token exchange.** The service worker POSTs a form-encoded `authorization_code` grant to `https://auth.openai.com/api/accounts/oauth/token`. It is a public client, so there is no client secret. It stores the issued `client_id` for future sign-ins.
-5. **Model list.** `GET https://api.openai.com/v1/models`, keeping only entries with `visibility == "list"`. Model names are never hard-coded.
+5. **Model list.** `GET https://api.openai.com/v1/models`. Model names are never hard-coded. With a SIWC token, the response has a Codex-style shape:
+   - `{ models: [...] }`, not `data`.
+   - Each model is named by its `slug`, not `id`.
+   - Keep entries with `visibility: "list"` (others are `"hide"`) and `supported_in_api !== false`, and sort them by `priority` (lowest first). The default model is the first one.
+   - Entries also carry per-model settings the agent should use instead of hard-coding them:
+     - `context_window` and `auto_compact_token_limit`
+     - `default_reasoning_level` and `supported_reasoning_levels`
+     - `supports_parallel_tool_calls`
+     - `apply_patch_tool_type`
+     - `truncation_policy`
+     - `base_instructions`
 
 > **Spike S1 (first task):** confirm the capture in step 3 works end-to-end.
+>
+> **Result (2026-11-18): S1 passed** in real Chrome, using the connection check in the side panel.
+> - Sign-in completed through the redirect-page path.
+> - A forced refresh returned a new access token.
+> - `/v1/models` returned 12 models, 10 of them usable. The top one was `gpt-6.2-sol`.
+> - A direct streaming Responses call to `gpt-6.2-sol` with `store: false` and `stream: true` succeeded: it replied "OK" in about 2 s and reported usage.
+> - Sending an empty model fails with "model is not supported when using Codex with a ChatGPT account", which confirms the token is served by the Codex backend.
 >
 > **Evidence it will work:** pi-ai's own implementation (`pi-ai/dist/auth/oauth/openai-chatgpt.js`) accepts a pasted final redirect URL as a fallback for its loopback server. That means the authorization server doesn't need anything to answer on the loopback port; the code and the issued client id travel in the redirect URL. The fallback, if capture fails anyway, is a native-messaging helper.
 
@@ -662,7 +683,14 @@ riff/
 
 **M0 — Spikes (de-risk first)**
 - **S1:** Sign in with ChatGPT from an extension. Capture the callback, exchange the code, refresh, and make one Responses call. *Blocks everything else.*
-- **S2:** pi-ai `openai` provider with SIWC constraints (`store: false`, `stream: true`, no system items, `phase`, encrypted reasoning).
+- **S1:** ✅ passed 2026-11-18 (see §4.1).
+- **S2:** ✅ passed 2026-11-18. A pi-agent-core `Agent` ran in the offscreen document with a SIWC token on `gpt-6.2-sol`. The model came from `/v1/models` via `modelFromListing` (`src/agent/models.ts`), and the check is in `src/offscreen/agent-self-test.ts`. Confirmed:
+  - **Tool calls:** the model sent three tool calls in one message, and Pi ran the allowed ones in parallel.
+  - **Gate:** `beforeToolCall` blocked a call, and the model got it back as an error and carried on.
+  - **Memory:** a later turn remembered earlier context with `store: false`, because Pi resends the full history.
+  - **Reasoning:** a medium-effort turn produced encrypted reasoning, and the next request resent it without being rejected.
+  - **Phase:** `phase: final_answer` survived on every reply.
+  - **Prompt caching:** cached tokens were 0, as expected for prompts this small; re-check with real system prompts in M1.
 - **S3:** userScripts worlds. Confirm per-tweak `worldId` + `configureWorld` CSP blocks `fetch` and `eval`, find the world-count limits, and check whether SES can run.
 - **S4:** CDP on a test tab in a background window: focus emulation, screenshots, `Fetch` guard, trusted input.
 

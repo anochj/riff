@@ -13,8 +13,14 @@ import type { Vfs } from "./vfs.ts";
 
 export const BUDGET = { maxTurns: 40, maxToolCalls: 120, maxWallMs: 20 * 60 * 1000 } as const;
 
-const models = createModels();
-models.setProvider(openaiProvider());
+export const riffModels = createModels();
+riffModels.setProvider(openaiProvider());
+
+/** Stream function for pi Agents: OpenAI Responses through pi-ai. */
+export const riffStream = riffModels.streamSimple.bind(riffModels);
+
+/** The service worker is the only token refresher (SPEC §4.2); ask it before every request. */
+export const riffApiKey = async (): Promise<string> => (await call("auth.accessToken", {})).token;
 
 export interface RiffJob {
   id: string;
@@ -39,9 +45,8 @@ export function createRiffAgent(job: RiffJob): Agent {
       thinkingLevel: job.kind === "repair" ? "low" : "medium",
       tools: createTools({ jobId: job.id, vfs: job.vfs, onPlan: job.onPlan }),
     },
-    streamFn: models.streamSimple.bind(models),
-    // The service worker is the only token refresher (SPEC §4.2); ask it before every request.
-    getApiKey: async () => (await call("auth.accessToken", {})).token,
+    streamFn: riffStream,
+    getApiKey: riffApiKey,
     toolExecution: "parallel",
     steeringMode: "all",
     sessionId: job.id,

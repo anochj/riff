@@ -1,7 +1,7 @@
 /** Side panel (SPEC §2). UI only — the agent keeps running when this closes. */
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { call } from "../shared/rpc.ts";
+import { call, type SelfTestStep } from "../shared/rpc.ts";
 import type { PlanItem } from "../agent/tools.ts";
 
 type Status = "loading" | "needs-user-scripts" | "signed-out" | "ready";
@@ -20,6 +20,9 @@ function App() {
   const [request, setRequest] = useState("");
   const [plan, setPlan] = useState<PlanItem[]>([]);
   const [error, setError] = useState<string>();
+  const [signingIn, setSigningIn] = useState(false);
+  const [steps, setSteps] = useState<SelfTestStep[]>();
+  const [testing, setTesting] = useState(false);
 
   const refresh = async () => {
     if (!(await userScriptsEnabled())) return setStatus("needs-user-scripts");
@@ -31,6 +34,10 @@ function App() {
     void refresh();
     const onMessage = (m: { type?: string; plan?: PlanItem[] }) => {
       if (m?.type === "riff.plan" && m.plan) setPlan(m.plan);
+      if (m?.type === "riff.authChanged") {
+        setSigningIn(false);
+        void refresh();
+      }
     };
     chrome.runtime.onMessage.addListener(onMessage);
     return () => chrome.runtime.onMessage.removeListener(onMessage);
@@ -66,8 +73,8 @@ function App() {
       <main className="onboarding">
         <h1>Riff</h1>
         <p>Change how any website looks and works, just by asking.</p>
-        <button className="chatgpt" onClick={() => run(async () => { await call("auth.signIn", {}); await refresh(); })}>
-          Continue with ChatGPT
+        <button className="chatgpt" disabled={signingIn} onClick={() => run(async () => { setSigningIn(true); await call("auth.signIn", {}); })}>
+          {signingIn ? "Finish signing in in the new tab…" : "Continue with ChatGPT"}
         </button>
         <p className="fine">Uses your ChatGPT plan. Your tweaks stay in this browser.</p>
         {error && <p className="error">{error}</p>}
@@ -102,6 +109,48 @@ function App() {
         </div>
         {error && <p className="error">{error}</p>}
       </form>
+      <details className="diagnostics">
+        <summary>Diagnostics</summary>
+        <button
+          className="secondary"
+          disabled={testing}
+          onClick={() =>
+            run(async () => {
+              setTesting(true);
+              try {
+                setSteps((await call("auth.selfTest", {})).steps);
+              } finally {
+                setTesting(false);
+              }
+            })
+          }
+        >
+          {testing ? "Checking…" : "Check ChatGPT connection"}
+        </button>
+        <button
+          className="secondary"
+          disabled={testing}
+          onClick={() =>
+            run(async () => {
+              setTesting(true);
+              try {
+                setSteps((await call("agent.selfTest", {})).steps);
+              } finally {
+                setTesting(false);
+              }
+            })
+          }
+        >
+          {testing ? "Checking…" : "Check agent loop"}
+        </button>
+        {steps?.map((s) => (
+          <div key={s.name} className={`check ${s.ok ? "ok" : "fail"}`}>
+            <strong>{s.ok ? "✓" : "✗"} {s.name}</strong> <span className="fine">{s.ms} ms</span>
+            <div className="fine">{s.detail}</div>
+          </div>
+        ))}
+        <button className="secondary" onClick={() => run(async () => call("auth.signOut", {}))}>Sign out</button>
+      </details>
     </main>
   );
 }

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Riff · Signing in</title>
+    <style>
+      :root { color-scheme: light dark; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: Canvas; color: CanvasText; }
+      main { max-width: 360px; padding: 16px; text-align: center; }
+      .error { color: #d92d20; }
+    </style>
+  </head>
+  <body>
+    <main><p id="status">Finishing sign-in…</p></main>
+    <script type="module" src="auth-callback.js"></script>
+  </body>
+</html>

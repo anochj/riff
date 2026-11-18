@@ -2,6 +2,7 @@
  * Typed RPC from the offscreen agent host (and side panel) to the service worker (SPEC §3.2).
  * Offscreen documents only get chrome.runtime, so every privileged call goes through here.
  */
+import type { ListedModel } from "../auth/openai.ts";
 import type { TweakManifest } from "./manifest.ts";
 
 export interface TweakFiles {
@@ -13,8 +14,15 @@ export interface TweakFiles {
 export interface RpcMethods {
   "auth.accessToken": { params: {}; result: { token: string } };
   "auth.status": { params: {}; result: { signedIn: boolean } };
-  "auth.signIn": { params: {}; result: { signedIn: true } };
+  /** Starts sign-in and returns; listen for { type: "riff.authChanged" } for completion. */
+  "auth.signIn": { params: {}; result: { started: true } };
   "auth.signOut": { params: {}; result: {} };
+  /** Spike S1/S2 diagnostics: refresh, list models, one streaming Responses call. */
+  "auth.selfTest": { params: {}; result: { steps: SelfTestStep[] } };
+  /** Usable models from the live listing, highest priority first (cached for the session). */
+  "models.list": { params: { refresh?: boolean }; result: { models: ListedModel[] } };
+  /** Spike S2 diagnostics: a real pi-agent-core run in the offscreen agent host. */
+  "agent.selfTest": { params: {}; result: { steps: SelfTestStep[] } };
 
   "testTab.open": { params: { jobId: string; url: string }; result: { tabId: number } };
   "testTab.close": { params: { jobId: string }; result: {} };
@@ -27,6 +35,13 @@ export interface RpcMethods {
   "tweaks.undo": { params: { id: string }; result: { version: number } };
 
   "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string }; result: { jobId: string } };
+}
+
+export interface SelfTestStep {
+  name: string;
+  ok: boolean;
+  detail: string;
+  ms: number;
 }
 
 export type RpcMethod = keyof RpcMethods;

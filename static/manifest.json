@@ -4,13 +4,46 @@
   "version": "0.1.0",
   "description": "Change how websites look and behave with plain-language requests.",
   "minimum_chrome_version": "138",
-  "background": { "service_worker": "background.js", "type": "module" },
-  "side_panel": { "default_path": "sidepanel.html" },
-  "action": { "default_title": "Riff" },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Riff"
+  },
   "permissions": [
-    "userScripts", "debugger", "offscreen", "storage", "unlimitedStorage",
-    "sidePanel", "tabs", "webNavigation", "alarms", "notifications", "idle"
+    "userScripts",
+    "debugger",
+    "offscreen",
+    "storage",
+    "unlimitedStorage",
+    "sidePanel",
+    "tabs",
+    "webNavigation",
+    "alarms",
+    "notifications",
+    "idle",
+    "declarativeNetRequest"
   ],
-  "host_permissions": ["https://auth.openai.com/*", "https://api.openai.com/*"],
-  "optional_host_permissions": ["*://*/*"]
+  "host_permissions": [
+    "https://auth.openai.com/*",
+    "https://api.openai.com/*",
+    "http://127.0.0.1:1455/*"
+  ],
+  "optional_host_permissions": [
+    "*://*/*"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "auth-callback.html"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
 }

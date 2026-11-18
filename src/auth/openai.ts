@@ -1,0 +1,191 @@
+/**
+ * Minimal OpenAI calls used outside the agent: model discovery and a smoke-test
+ * Responses request (SPEC §4.1 step 5, §4.3). The agent itself goes through pi-ai.
+ */
+
+export const API_BASE = "https://api.openai.com/v1";
+
+export interface ListedModel {
+  /** Normalised from `slug` (SIWC listing) or `id` (platform listing). */
+  id: string;
+  visibility?: string;
+  /** false = listed for ChatGPT clients but not callable through the API. */
+  supported_in_api?: boolean;
+  /** Ordering hint from the listing; lower sorts first. */
+  priority?: number;
+  context_window?: number;
+  default_reasoning_level?: string;
+  supported_reasoning_levels?: unknown;
+  display_name?: string;
+  [k: string]: unknown;
+}
+
+export interface ModelListing {
+  /** Usable models: visibility "list" (when the field is present) and not supported_in_api: false, by priority. */
+  models: ListedModel[];
+  total: number;
+  /** Distinct `visibility` values seen, for diagnostics ("(none)" when absent). */
+  visibilities: string[];
+  /** Top-level keys and the start of the raw body, for diagnostics (a model list holds no secrets). */
+  bodyKeys: string[];
+  bodySample: string;
+}
+
+/**
+ * GET /v1/models (never hard-code names).
+ *
+ * Spike S2 findings with a SIWC token: the body is `{ models: [...] }` (not `data`), entries are
+ * keyed by `slug` (not `id`), and carry `visibility` ("list" | "hide"), `supported_in_api`,
+ * `priority`, `context_window`, `default_reasoning_level` and `supported_reasoning_levels`.
+ */
+export async function listModels(token: string, fetchFn: typeof fetch = fetch): Promise<ModelListing> {
+  const res = await fetchFn(`${API_BASE}/models`, { headers: { authorization: `Bearer ${token}` } });
+  if (!res.ok) throw await apiError(res);
+  const raw = await res.text();
+  let body: Record<string, unknown> = {};
+  try {
+    body = JSON.parse(raw) as Record<string, unknown>;
+  } catch {}
+  const entries = (Array.isArray(body.models) ? body.models : Array.isArray(body.data) ? body.data : []) as Record<string, unknown>[];
+  const all: ListedModel[] = entries
+    .map((m) => ({ ...m, id: String(m.slug ?? m.id ?? "") }))
+    .filter((m) => m.id !== "");
+  const visibilities = [...new Set(all.map((m) => (typeof m.visibility === "string" ? m.visibility : "(none)")))];
+  const hasVisibility = all.some((m) => typeof m.visibility === "string");
+  const usable = all
+    .filter((m) => (!hasVisibility || m.visibility === "list") && m.supported_in_api !== false)
+    .sort((a, b) => (a.priority ?? Number.MAX_SAFE_INTEGER) - (b.priority ?? Number.MAX_SAFE_INTEGER));
+  return { models: usable, total: all.length, visibilities, bodyKeys: Object.keys(body), bodySample: raw.slice(0, 300) };
+}
+
+/** One line per model for diagnostics. */
+export function describeModel(m: ListedModel): string {
+  const parts = [m.id];
+  if (m.priority !== undefined) parts.push(`priority ${m.priority}`);
+  if (m.context_window) parts.push(`${Math.round(m.context_window / 1000)}k ctx`);
+  if (m.default_reasoning_level) parts.push(`reasoning ${m.default_reasoning_level}`);
+  return parts.join(" · ");
+}
+
+export interface CatalogModel {
+  id: string;
+  api?: string;
+  reasoning?: boolean;
+  type?: string;
+}
+
+const CATALOG_EXCLUDE = /(pro|spark|cyber|codex|chat-latest|nano|daybreak|audio|realtime|search)/i;
+const VARIANT_ORDER = ["sol", "astra", "terra", "luna", "", "mini"];
+
+/**
+ * Candidate models from a static catalog (pi-ai ships one for its "openai" provider and uses
+ * it with Sign in with ChatGPT). Newest general reasoning models first.
+ */
+export function catalogCandidates(catalog: readonly CatalogModel[]): string[] {
+  const parse = (id: string) => {
+    const m = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z]+))?$/i.exec(id);
+    return m ? { version: Number(m[1]), variant: (m[2] ?? "").toLowerCase() } : undefined;
+  };
+  return catalog
+    .filter((m) => (m.type ?? "chat") === "chat" && m.reasoning && (m.api ?? "openai-responses") === "openai-responses" && !CATALOG_EXCLUDE.test(m.id))
+    .map((m) => ({ id: m.id, p: parse(m.id) }))
+    .filter((m): m is { id: string; p: { version: number; variant: string } } => m.p !== undefined)
+    .sort((a, b) => b.p.version - a.p.version || rank(a.p.variant) - rank(b.p.variant))
+    .map((m) => m.id);
+}
+
+function rank(variant: string): number {
+  const i = VARIANT_ORDER.indexOf(variant);
+  return i === -1 ? VARIANT_ORDER.length : i;
+}
+
+const NON_CHAT = /(embedding|tts|whisper|transcribe|audio|realtime|image|dall-e|moderation|search|computer-use|babbage|davinci)/i;
+
+/** First chat-capable model in listing order (already sorted by priority); used only for the smoke test. */
+export function pickChatModel(models: ListedModel[]): ListedModel | undefined {
+  return models.find((m) => /^(gpt-|o\d|chat-)/i.test(m.id) && !NON_CHAT.test(m.id)) ?? models.find((m) => !NON_CHAT.test(m.id));
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | undefined,
+    message: string,
+  ) {
+    super(message);
+  }
+  get usageLimit(): boolean {
+    return this.status === 429 && (this.code ?? "").startsWith("subscription_sharing");
+  }
+}
+
+async function apiError(res: Response): Promise<ApiError> {
+  const text = await res.text().catch(() => "");
+  let code: string | undefined;
+  let message = text || res.statusText;
+  try {
+    const err = (JSON.parse(text) as { error?: { code?: string; message?: string } }).error;
+    code = err?.code;
+    message = err?.message ?? message;
+  } catch {}
+  return new ApiError(res.status, code, `${res.status}${code ? ` ${code}` : ""}: ${message}`);
+}
+
+export interface SmokeResult {
+  text: string;
+  usage?: unknown;
+  events: number;
+}
+
+/**
+ * One tiny streaming Responses call under SIWC constraints: store=false, stream=true,
+ * instructions instead of system items, no rejected fields.
+ */
+export async function smokeResponse(token: string, model: string, fetchFn: typeof fetch = fetch): Promise<SmokeResult> {
+  const res = await fetchFn(`${API_BASE}/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "text/event-stream" },
+    body: JSON.stringify({
+      model,
+      instructions: "You are a connectivity check. Follow the user's instruction exactly.",
+      input: [{ role: "user", content: [{ type: "input_text", text: "Reply with the single word OK." }] }],
+      store: false,
+      stream: true,
+    }),
+  });
+  if (!res.ok || !res.body) throw await apiError(res);
+  return parseResponseStream(res.body);
+}
+
+/** Parse a Responses SSE stream, collecting output text deltas and final usage. */
+export async function parseResponseStream(body: ReadableStream<Uint8Array>): Promise<SmokeResult> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let text = "";
+  let usage: unknown;
+  let events = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    let sep: number;
+    while ((sep = buffer.indexOf("\n\n")) !== -1) {
+      const block = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      const data = block
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trimStart())
+        .join("\n");
+      if (!data || data === "[DONE]") continue;
+      events++;
+      const event = JSON.parse(data) as { type?: string; delta?: string; response?: { usage?: unknown }; error?: { code?: string; message?: string } };
+      if (event.type === "response.output_text.delta" && event.delta) text += event.delta;
+      else if (event.type === "response.completed") usage = event.response?.usage;
+      else if (event.type === "error" || event.type === "response.failed")
+        throw new ApiError(0, event.error?.code, `stream error: ${event.error?.message ?? data.slice(0, 200)}`);
+    }
+    if (done) break;
+  }
+  return { text: text.trim(), usage, events };
+}
