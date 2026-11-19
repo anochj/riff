@@ -7,7 +7,7 @@ import type { StoredFingerprints } from "../heal/fingerprint.ts";
 import type { TweakManifest } from "./manifest.ts";
 
 export const DB_NAME = "riff";
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 
 export interface TweakRecord {
   id: string;
@@ -37,6 +37,25 @@ export interface FingerprintRecord extends StoredFingerprints {
   tweakId: string;
   anchorId: string;
   updatedAt: number;
+  /** Fallback-promotion tracking (SPEC §10.6): consecutive page loads won by the same fallback. */
+  streak?: { selectorIndex: number; loads: number; lastLoadId: string; version: number };
+}
+
+export interface HealthRecord {
+  id?: number;
+  tweakId: string;
+  version: number;
+  kind: "anchor" | "postcondition" | "error";
+  subject?: string;
+  verdict: string;
+  score?: number;
+  selectorIndex?: number;
+  pageLoadId: string;
+  /** Deadline verdict (SPEC §9.3); only final misses count against health. */
+  final?: boolean;
+  /** Origin + path only (no query or hash). */
+  page: string;
+  at: number;
 }
 
 export interface VfsSnapshot {
@@ -56,15 +75,22 @@ export interface ActivityRecord {
 export function openDb(factory: IDBFactory = indexedDB): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = factory.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
-      db.createObjectStore("tweaks", { keyPath: "id" });
-      db.createObjectStore("versions", { keyPath: ["id", "version"] }).createIndex("byTweak", "id");
-      db.createObjectStore("fingerprints", { keyPath: ["tweakId", "anchorId"] }).createIndex("byTweak", "tweakId");
-      db.createObjectStore("vfs", { keyPath: "jobId" });
-      db.createObjectStore("health", { autoIncrement: true, keyPath: "id" }).createIndex("byTweak", "tweakId");
-      db.createObjectStore("activity", { autoIncrement: true, keyPath: "id" }).createIndex("byTweak", "tweakId");
-      db.createObjectStore("jobs", { keyPath: "id" });
+      if (event.oldVersion < 1) {
+        db.createObjectStore("tweaks", { keyPath: "id" });
+        db.createObjectStore("versions", { keyPath: ["id", "version"] }).createIndex("byTweak", "id");
+        db.createObjectStore("fingerprints", { keyPath: ["tweakId", "anchorId"] }).createIndex("byTweak", "tweakId");
+        db.createObjectStore("vfs", { keyPath: "jobId" });
+        db.createObjectStore("health", { autoIncrement: true, keyPath: "id" }).createIndex("byTweak", "tweakId");
+        db.createObjectStore("activity", { autoIncrement: true, keyPath: "id" }).createIndex("byTweak", "tweakId");
+        db.createObjectStore("jobs", { keyPath: "id" });
+      }
+      if (event.oldVersion < 2) {
+        // v2: time index so retention can delete old health/activity in one bounded pass (M2 review).
+        req.transaction!.objectStore("health").createIndex("byTime", "at");
+        req.transaction!.objectStore("activity").createIndex("byTime", "at");
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -158,6 +184,22 @@ export class Store {
     tweaks.put(record);
     await complete(tx);
     return record;
+  }
+
+  /** Delete records older than `before` from a store with a `byTime` index, in one transaction. */
+  async deleteOlderThan(store: "health" | "activity", before: number): Promise<number> {
+    const tx = this.db.transaction(store, "readwrite");
+    let n = 0;
+    const req = tx.objectStore(store).index("byTime").openCursor(IDBKeyRange.upperBound(before, true));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      cursor.delete();
+      n++;
+      cursor.continue();
+    };
+    await complete(tx);
+    return n;
   }
 
   async latestVersionNumber(tweakId: string): Promise<number> {

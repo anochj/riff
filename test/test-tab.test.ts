@@ -40,3 +40,16 @@ test("page scripts parse", () => {
   }
   expect(mediaProbe(true)).toContain("audio.muted = true");
 });
+
+test("test-tab URLs carry a per-job marker that ordinary tabs never have", async () => {
+  const { hasMarker, markUrl, TEST_MARKER } = await import("../src/background/pages.ts");
+  const job = "0b7f3c1e-8d2a-4f6b-9c3d-2e1f0a9b8c7d";
+  const marked = markUrl("https://hianime.to/watch/x?ep=3#t=1", job);
+  expect(new URL(marked).searchParams.get(TEST_MARKER)).toBe("0b7f3c1e8d2a4f6b");
+  expect(new URL(marked).searchParams.get("ep")).toBe("3");
+  expect(new URL(marked).hash).toBe("#t=1");
+  expect(hasMarker(marked, job)).toBe(true);
+  expect(hasMarker("https://hianime.to/watch/x?ep=3", job)).toBe(false);
+  expect(hasMarker(markUrl(marked, job), job)).toBe(true); // idempotent
+  expect(markUrl(marked, job)).toBe(marked);
+});

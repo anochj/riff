@@ -4,7 +4,7 @@
  */
 import type { TweakManifest } from "../shared/manifest.ts";
 import type { RpcHandlers } from "../shared/rpc.ts";
-import { WORLD_CSP, wrapBody } from "./registry.ts";
+import { WORLD_CSP, guardForMarker, wrapBody } from "./registry.ts";
 import { runHarnessOp } from "./harness-ops.ts";
 import { jobRecord } from "./jobs.ts";
 import { draftTokenFor } from "./tweaks.ts";
@@ -33,14 +33,25 @@ export function pageFor(jobId: string): TestTab {
   return tab;
 }
 
+/** Add a line to a job's test-tab console log (e.g. errors from a draft's own world). */
+export function noteTestTabConsole(jobId: string, line: string): void {
+  tabs.get(jobId)?.consoleLog.push(line.slice(0, 500));
+}
+
 /** Riff's own test tabs (installed copies of tweaks stand down there). */
 export function isTestTab(tabId: number | undefined): boolean {
   return tabId !== undefined && [...tabs.values()].some((t) => t.tabId === tabId);
 }
 
+/** Is this tab the test tab of this particular job? Drafts run nowhere else. */
+export function isTestTabOf(jobId: string, tabId: number | undefined): boolean {
+  return tabId !== undefined && tabs.get(jobId)?.tabId === tabId;
+}
+
 export async function closePage(jobId: string): Promise<void> {
   const tab = tabs.get(jobId);
   tabs.delete(jobId);
+  await unregisterDraft(jobId);
   await tab?.close();
   await setOwned(jobId, undefined);
 }
@@ -50,6 +61,10 @@ export async function closePage(jobId: string): Promise<void> {
  * Close every window we still own and report which jobs lost their test tab.
  */
 export async function reconcileOrphanedTabs(): Promise<string[]> {
+  // A new worker has no live test tabs, so every draft registration is stale.
+  const drafts = await chrome.userScripts.getScripts().catch(() => []);
+  const stale = drafts.map((d) => d.id).filter((id) => id.startsWith("riff-draftreg-"));
+  if (stale.length) await chrome.userScripts.unregister({ ids: stale }).catch(() => {});
   const map = await owned();
   const lost: string[] = [];
   for (const [jobId, { tabId, windowId }] of Object.entries(map)) {
@@ -62,11 +77,90 @@ export async function reconcileOrphanedTabs(): Promise<string[]> {
   return lost;
 }
 
-/** Inject the draft tweak into the test tab (fresh world per document). Errors become console lines. */
-export async function runDraft(jobId: string, tab: TestTab, files: { manifest: TweakManifest; code: string }): Promise<unknown> {
+// ── Drafts at document_start, scoped to the test tab ─────────────────────────
+//
+// Installed tweaks register at document_start so their key dispatcher precedes page scripts.
+// Drafts must behave the same in tests (known M1 gap). chrome.userScripts can't target one tab,
+// so the test tab's URL carries a marker no ordinary tab has, and the draft's registration only
+// matches URLs with that marker (includeGlobs). If the marker is lost (e.g. a link drops the
+// query), the draft is injected after load instead, as before.
+
+export const TEST_MARKER = "riff-test";
+const shortId = (jobId: string) => jobId.replace(/-/g, "").slice(0, 16);
+const draftScriptId = (jobId: string) => `riff-draftreg-${shortId(jobId)}`;
+const draftWorldId = (tweakId: string) => `riff-draft-${tweakId}`;
+
+/** The URL with this job's test-tab marker added (kept as a query parameter). */
+export function markUrl(url: string, jobId: string): string {
   try {
-    const token = draftTokenFor(jobId, files.manifest.id);
-    return await executeInWorld(tab, `riff-draft-${files.manifest.id}`, files.manifest, files.code, token, files.manifest.allFrames);
+    const u = new URL(url);
+    u.searchParams.set(TEST_MARKER, shortId(jobId));
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+export function hasMarker(url: string | undefined, jobId: string): boolean {
+  try {
+    return new URL(url ?? "").searchParams.get(TEST_MARKER) === shortId(jobId);
+  } catch {
+    return false;
+  }
+}
+
+/** Register (or update) the draft to run at document_start in this job's marked test tab only. */
+export async function registerDraft(jobId: string, files: { manifest: TweakManifest; code: string }, startUrl: string): Promise<void> {
+  const worldId = draftWorldId(files.manifest.id);
+  await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
+  const script: chrome.userScripts.RegisteredUserScript = {
+    id: draftScriptId(jobId),
+    matches: [`${new URL(startUrl).origin}/*`],
+    // Chrome ignores includeGlobs for user scripts (E2E M2), so the code checks the marker itself
+    // (guardForMarker) and the SW refuses to start a draft outside its test tab.
+    includeGlobs: [`*${TEST_MARKER}=${shortId(jobId)}*`],
+    runAt: "document_start",
+    allFrames: false, // child frames don't carry the marker; they're injected after load (below)
+    world: "USER_SCRIPT",
+    worldId,
+    js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id)), TEST_MARKER, shortId(jobId)) }],
+  };
+  const existing = await chrome.userScripts.getScripts({ ids: [script.id] });
+  if (existing.length) await chrome.userScripts.update([script]);
+  else await chrome.userScripts.register([script]);
+}
+
+export async function unregisterDraft(jobId: string): Promise<void> {
+  await chrome.userScripts.unregister({ ids: [draftScriptId(jobId)] }).catch(() => {});
+}
+
+/**
+ * Load `url` in the test tab with the draft running: registered at document_start when the URL
+ * carries the marker, otherwise (or for child frames with allFrames) injected after load.
+ */
+export async function loadWithDraft(jobId: string, tab: TestTab, files: { manifest: TweakManifest; code: string }, url: string, startUrl: string): Promise<void> {
+  await registerDraft(jobId, files, startUrl);
+  tab.consoleLog.length = 0;
+  await tab.navigate(markUrl(url, jobId));
+  await ensureDraftRunning(jobId, tab, files);
+}
+
+/** The runtime marks its world when it boots; inject the old way anywhere it didn't. */
+async function ensureDraftRunning(jobId: string, tab: TestTab, files: { manifest: TweakManifest; code: string }): Promise<void> {
+  const worldId = draftWorldId(files.manifest.id);
+  const [top] = await chrome.userScripts.execute({ target: { tabId: tab.tabId }, world: "USER_SCRIPT", worldId, js: [{ code: "globalThis.__riffBooted ?? null" }] });
+  const token = draftTokenFor(jobId, files.manifest.id);
+  try {
+    if (top?.result !== files.manifest.id) {
+      log(jobId)("draft wasn't registered for this URL (marker lost?); injecting after load");
+      await executeInWorld(tab, worldId, files.manifest, files.code, token, files.manifest.allFrames);
+      return;
+    }
+    if (files.manifest.allFrames) {
+      const frames = (await chrome.webNavigation.getAllFrames({ tabId: tab.tabId })) ?? [];
+      const frameIds = frames.map((f) => f.frameId).filter((id) => id !== 0);
+      if (frameIds.length) await executeInWorld(tab, worldId, files.manifest, files.code, token, false, frameIds);
+    }
   } catch (err) {
     tab.consoleLog.push(`[tweak error] ${err instanceof Error ? err.message : String(err)}`);
     throw new Error(`the draft threw while starting: ${err instanceof Error ? err.message : String(err)}`);
@@ -74,10 +168,10 @@ export async function runDraft(jobId: string, tab: TestTab, files: { manifest: T
 }
 
 /** Run code in a user-script world on the job's test tab: runtime.js + the wrapped body. */
-async function executeInWorld(tab: TestTab, worldId: string, manifest: TweakManifest, body: string, token: string, allFrames = false): Promise<unknown> {
+async function executeInWorld(tab: TestTab, worldId: string, manifest: TweakManifest, body: string, token: string, allFrames = false, frameIds?: number[]): Promise<unknown> {
   await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
   const results = await chrome.userScripts.execute({
-    target: { tabId: tab.tabId, allFrames },
+    target: frameIds ? { tabId: tab.tabId, frameIds } : { tabId: tab.tabId, allFrames },
     world: "USER_SCRIPT",
     worldId,
     js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token) }],
@@ -90,7 +184,7 @@ async function executeInWorld(tab: TestTab, worldId: string, manifest: TweakMani
 
 export const pageHandlers: Pick<
   RpcHandlers,
-  "page.open" | "page.close" | "page.inspect" | "page.query" | "page.describeRef" | "page.input" | "page.screenshot" | "page.console" | "page.navigate" | "page.probe" | "userScripts.executeDraft" | "harness.op"
+  "page.open" | "page.close" | "page.inspect" | "page.query" | "page.describeRef" | "page.input" | "page.screenshot" | "page.console" | "page.navigate" | "page.probe" | "harness.op"
 > = {
   "page.open": async ({ jobId }) => {
     const existing = tabs.get(jobId);
@@ -99,7 +193,7 @@ export const pageHandlers: Pick<
     const job = await jobRecord(jobId);
     if (!job || job.status !== "running") throw new Error("no running job with that id");
     const origin = new URL(job.startUrl).origin;
-    const tab = await TestTab.open(job.startUrl, { log: log(jobId), allowNavigation: (u) => sameOrigin(u, origin) });
+    const tab = await TestTab.open(markUrl(job.startUrl, jobId), { log: log(jobId), allowNavigation: (u) => sameOrigin(u, origin) });
     await setOwned(jobId, { tabId: tab.tabId, windowId: tab.windowId });
     await tab.emulateForeground();
     tabs.set(jobId, tab);
@@ -142,7 +236,7 @@ export const pageHandlers: Pick<
     if (!target) throw new Error("the test tab has no URL to reload");
     const job = await jobRecord(jobId);
     if (!job || !sameOrigin(target, new URL(job.startUrl).origin)) throw new Error(`navigation refused: ${target} is outside this job's site`);
-    await tab.navigate(target);
+    await tab.navigate(markUrl(target, jobId));
     return {};
   },
   "page.probe": async ({ jobId, manifest, code }) => ({
@@ -150,7 +244,6 @@ export const pageHandlers: Pick<
     // draft asks for, they run with dom.read only, so handle.click() and friends refuse (M1 review).
     result: await executeInWorld(pageFor(jobId), `riff-probe-${jobId.slice(0, 12)}`, { ...manifest, capabilities: ["dom.read"] }, code, draftTokenFor(jobId, manifest.id)),
   }),
-  "userScripts.executeDraft": async ({ jobId, files }) => ({ results: [await runDraft(jobId, pageFor(jobId), files)] }),
   "harness.op": async ({ jobId, files, op }) => ({ result: (await runHarnessOp(jobId, files, op)) ?? null }),
 };
 

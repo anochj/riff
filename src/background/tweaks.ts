@@ -10,7 +10,7 @@ import { Store, type ActivityRecord, type FingerprintRecord, type TweakRecord, t
 import { capabilityLockViolations, matchesUrl, validateManifest, type TweakManifest } from "../shared/manifest.ts";
 import { jobRecord } from "./jobs.ts";
 import { pageFor } from "./pages.ts";
-import { register, unregister } from "./registry.ts";
+import { register, unregister, worldIdFor, wrapBody } from "./registry.ts";
 
 let store: Promise<Store> | undefined;
 export const db = () => (store ??= Store.open());
@@ -29,7 +29,7 @@ export async function logActivity(entry: Omit<ActivityRecord, "id" | "at">): Pro
 
 const locks = new Map<string, Promise<unknown>>();
 /** Run `fn` after any in-flight mutation of the same tweak (M1 review: stale snapshots overwrote installs). */
-function withTweakLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+export function withTweakLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   const run = (locks.get(id) ?? Promise.resolve()).then(fn, fn);
   locks.set(id, run.catch(() => {}));
   return run;
@@ -56,6 +56,11 @@ export function draftTokenFor(jobId: string, tweakId: string): string {
   const token = crypto.randomUUID();
   draftTokens.set(token, { tweakId, jobId });
   return token;
+}
+
+/** The job a draft token belongs to (drafts report errors to their test tab, not to health). */
+export function draftJobFor(token: unknown): string | undefined {
+  return typeof token === "string" ? draftTokens.get(token)?.jobId : undefined;
 }
 
 export async function resolveToken(token: unknown): Promise<{ tweakId: string; draft: boolean } | undefined> {
@@ -99,9 +104,23 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     const notFound: string[] = [];
     const now = Date.now();
     const records: FingerprintRecord[] = [];
+    const storedBefore = await fingerprintsFor(parsed.id);
+    const capture = async () => {
+      const out = new Map<string, Fingerprint>();
+      for (const anchor of parsed.anchors) {
+        const hit = await tab.resolveAnchor(anchor.selectors, anchor.multiple ? undefined : storedBefore[anchor.id]).catch(() => undefined);
+        const fp = hit ? ((await tab.fingerprintNode(hit.backendNodeId).catch(() => undefined)) as Fingerprint | undefined) : undefined;
+        if (fp) out.set(anchor.id, fp);
+      }
+      return out;
+    };
+    // Golden describes the page as the tweak first meets it, so prefer a clean load without the
+    // draft: after the tests the draft has already acted (E2E M2: a clicked "Show more" was gone).
+    // Anchors that only appear after an interaction keep the post-test capture.
+    const afterTests = await capture();
+    const clean = job.startUrl ? await cleanCapture(tab, job.startUrl, parsed.anchors.length, capture) : new Map<string, Fingerprint>();
     for (const anchor of parsed.anchors) {
-      const hit = await tab.resolveFirst(anchor.selectors).catch(() => undefined);
-      const fp = hit ? ((await tab.fingerprintNode(hit.backendNodeId).catch(() => undefined)) as Fingerprint | undefined) : undefined;
+      const fp = clean.get(anchor.id) ?? afterTests.get(anchor.id);
       if (fp) {
         records.push({ tweakId: parsed.id, anchorId: anchor.id, golden: fp, latest: fp, updatedAt: now });
         fingerprinted.push(anchor.id);
@@ -120,22 +139,84 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     }
     for (const r of records) await s.put("fingerprints", r);
     await logActivity({ tweakId: parsed.id, kind: "install", message: `v${saved.version} installed (${reason})${notFound.length ? `; no golden fingerprint yet for ${notFound.join(", ")}` : ""}` });
-    await applyToOpenTab(job.startUrl, saved.manifest);
+    await applyToOpenTab(job.startUrl, saved.manifest, { code: raw.code, token: await tokenFor(parsed.id) });
     return { version: saved.version, fingerprinted, notFound };
   });
+}
+
+/**
+ * Load the start page without the marker (so the draft doesn't run; installed copies stand down in
+ * test tabs) and capture, retrying briefly while a client-rendered page fills in.
+ */
+async function cleanCapture(
+  tab: { navigate(url: string): Promise<void> },
+  url: string,
+  anchorCount: number,
+  capture: () => Promise<Map<string, Fingerprint>>,
+): Promise<Map<string, Fingerprint>> {
+  try {
+    await tab.navigate(url);
+  } catch {
+    return new Map();
+  }
+  let best = new Map<string, Fingerprint>();
+  const deadline = Date.now() + 3_000;
+  do {
+    const got = await capture();
+    if (got.size > best.size) best = got;
+    if (best.size === anchorCount) break;
+    await new Promise((r) => setTimeout(r, 500));
+  } while (Date.now() < deadline);
+  return best;
 }
 
 /**
  * Registration only affects future page loads. Reload the person's tab that started the job (or
  * the active tab) when it matches, so the change shows up right away (SPEC §2.2 step 5).
  */
-async function applyToOpenTab(url: string | undefined, manifest: TweakManifest): Promise<void> {
+async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, live?: { code: string; token: string }): Promise<void> {
   const candidates = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
   for (const t of candidates) {
     if (t.id === undefined || !t.url) continue;
     const matches = manifest.matches.some((p) => matchesUrl(p, t.url!)) && !(manifest.excludeMatches ?? []).some((p) => matchesUrl(p, t.url!));
-    if (matches || (url && t.url === url)) await chrome.tabs.reload(t.id).catch(() => {});
+    if (!matches && !(url && t.url === url)) continue;
+    await chrome.tabs.reload(t.id).catch(() => {});
+    // Not awaited: callers hold the tweak lock, and the page may take a while to load.
+    if (live && matches) void ensureBooted(t.id, manifest, live).catch((err) => console.warn("[riff] post-reload check failed", err));
   }
+}
+
+/**
+ * A reload issued right after register() can commit before Chrome hands the new script to the
+ * renderer (E2E M2: the first load after install ran no installed copy). Check the version that
+ * booted once the page has loaded: start it directly if nothing booted, reload again if an older
+ * version did.
+ */
+async function ensureBooted(tabId: number, manifest: TweakManifest, live: { code: string; token: string }, retried = false): Promise<void> {
+  if (!(await waitForComplete(tabId, 15_000))) return;
+  const worldId = worldIdFor(manifest.id);
+  const [top] = await chrome.userScripts.execute({ target: { tabId }, world: "USER_SCRIPT", worldId, js: [{ code: "[globalThis.__riffBooted ?? null, globalThis.__riffBootedVersion ?? null]" }] });
+  const [id, version] = (top?.result as [string | null, number | null] | undefined) ?? [null, null];
+  if (id === manifest.id && version === manifest.version) return;
+  if (id === manifest.id) {
+    if (retried) return;
+    await chrome.tabs.reload(tabId);
+    return ensureBooted(tabId, manifest, live, true);
+  }
+  await chrome.userScripts.execute({ target: { tabId, allFrames: manifest.allFrames }, world: "USER_SCRIPT", worldId, js: [{ file: "runtime.js" }, { code: wrapBody(manifest, live.code, live.token) }] });
+  await logActivity({ tweakId: manifest.id, kind: "late-start", message: "the page reloaded before Chrome picked up the change; started it directly" });
+}
+
+async function waitForComplete(tabId: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  await new Promise((r) => setTimeout(r, 300)); // let the reload begin
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (!tab) return false;
+    if (tab.status === "complete") return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
 }
 
 // ── Manage ───────────────────────────────────────────────────────────────────
@@ -147,7 +228,7 @@ export async function listTweaks(url?: string): Promise<TweakRecord[]> {
   return all.filter((t) => t.manifest.matches.some((p) => matchesUrl(p, url)) && !(t.manifest.excludeMatches ?? []).some((p) => matchesUrl(p, url)));
 }
 
-async function currentVersion(id: string): Promise<{ tweak: TweakRecord; version: VersionRecord }> {
+export async function currentVersion(id: string): Promise<{ tweak: TweakRecord; version: VersionRecord }> {
   const s = await db();
   const tweak = await s.get<TweakRecord>("tweaks", id);
   if (!tweak) throw new Error(`no tweak ${id}`);
@@ -163,7 +244,7 @@ export function setEnabled(id: string, enabled: boolean): Promise<void> {
     else await unregister(id);
     await (await db()).put("tweaks", { ...tweak, enabled, updatedAt: Date.now() });
     await logActivity({ tweakId: id, kind: enabled ? "enable" : "disable", message: enabled ? "turned on" : "turned off" });
-    await applyToOpenTab(undefined, version.manifest);
+    await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id) } : undefined);
   });
 }
 
@@ -183,7 +264,7 @@ export function undo(id: string): Promise<number> {
     const saved = await s.appendVersion({ ...rest, reason: `undo to v${previous.version}`, restores: previous.version, createdAt: Date.now() }, tweak.enabled);
     if (tweak.enabled) await register(saved.manifest, previous.code, await tokenFor(id));
     await logActivity({ tweakId: id, kind: "undo", message: `back to v${previous.version} (now v${saved.version})` });
-    await applyToOpenTab(undefined, saved.manifest);
+    await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: previous.code, token: await tokenFor(id) } : undefined);
     return saved.version;
   });
 }

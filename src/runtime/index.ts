@@ -4,7 +4,7 @@
  *
  * Tweaks get handles and wrapped events, never raw DOM nodes (SPEC §7.2).
  */
-import { decide, type StoredFingerprints } from "../heal/fingerprint.ts";
+import { decide, familySelector, hasIdentity, relocate, type StoredFingerprints } from "../heal/fingerprint.ts";
 import { fingerprintOf } from "../heal/extract.ts";
 import type { AnchorSpec, Capability, Postcondition, TweakManifest } from "../shared/manifest.ts";
 import type { HealthEvent } from "../shared/rpc.ts";
@@ -25,13 +25,32 @@ const sendMessage: ((m: unknown) => Promise<unknown>) | undefined = (globalThis 
 const doc = document;
 const loc = location;
 
-const MAX_EVENTS_PER_LOAD = 20;
-let eventsSent = 0;
+/** Budget for provisional misses only; confident results, final verdicts and errors are always sent (deduped). */
+const MAX_PROVISIONAL_PER_LOAD = 20;
+/** Relocation scans at most this many candidates per stage (fingerprinting reads layout). */
+const MAX_POOL = 2000;
+/** SPEC §9.3: a required anchor has this long after a navigation before it counts as missing. */
+const ANCHOR_DEADLINE_MS = 8_000;
+let provisionalSent = 0;
 
-function health(info: BootInfo, e: Omit<HealthEvent, "type" | "token" | "tweakId" | "version" | "url">): void {
-  if (!sendMessage || eventsSent >= MAX_EVENTS_PER_LOAD) return;
-  eventsSent++;
-  void sendMessage({ type: "riff.health", token: info.token, tweakId: info.id, version: info.version, url: loc.href, ...e } satisfies HealthEvent).catch(() => {});
+/** One id per injection (page load): the SW judges each anchor by its best verdict in a load. */
+const pageLoadId = crypto.randomUUID();
+const sentKeys = new Set<string>();
+
+type HealthBody = Omit<HealthEvent, "type" | "token" | "tweakId" | "version" | "url" | "pageLoadId">;
+
+function health(info: BootInfo, e: HealthBody): void {
+  // Each (kind, subject, verdict) once per load (finals once per page path): onAppear re-resolves often.
+  const key = `${e.kind}:${e.subject ?? ""}:${e.verdict}${e.final ? `:final:${loc.pathname}` : ""}`;
+  const provisional = e.kind === "anchor" && !e.final && (e.verdict === "missing" || e.verdict === "uncertain");
+  if (!sendMessage || sentKeys.has(key) || (provisional && provisionalSent >= MAX_PROVISIONAL_PER_LOAD)) return;
+  sentKeys.add(key);
+  if (provisional) provisionalSent++;
+  void sendMessage({ type: "riff.health", token: info.token, tweakId: info.id, version: info.version, url: loc.href, pageLoadId, ...e } satisfies HealthEvent).catch(() => {
+    // Not delivered: let a later resolution report it again (M2 review).
+    sentKeys.delete(key);
+    if (provisional) provisionalSent--;
+  });
 }
 
 // ── Selectors ────────────────────────────────────────────────────────────────
@@ -222,6 +241,10 @@ function ready(runAt: TweakManifest["runAt"]): Promise<void> {
 
 async function boot(info: BootInfo, body: Body): Promise<unknown> {
   delete (globalThis as any).__riff;
+  // Lets the test tab confirm the draft booted from its document_start registration.
+  (globalThis as any).__riffBooted = info.id;
+  // Lets the SW confirm which version started after a reload (E2E M2: a reload can beat registration).
+  (globalThis as any).__riffBootedVersion = info.version;
   const { manifest } = info;
   await ready(manifest.runAt);
   const caps = new Set<Capability>(manifest.capabilities);
@@ -236,34 +259,88 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
   if (reply?.disabled) return undefined;
   const fingerprints = reply?.fingerprints;
 
+  /** Best verdict per anchor on the current page, for the deadline check (SPEC §9.3). */
+  const best = new Map<string, string>();
+  const RANK: Record<string, number> = { ok: 4, fallback: 3, healed: 2, uncertain: 1, missing: 0 };
+  const note = (id: string, verdict: string) => {
+    const prev = best.get(id);
+    if (prev === undefined || (RANK[verdict] ?? -1) > (RANK[prev] ?? -1)) best.set(id, verdict);
+  };
+
   const resolve = (spec: AnchorSpec): Handle[] => {
+    const handles = resolveInner(spec);
+    note(spec.id, handles.length ? "ok" : "missing");
+    return handles;
+  };
+
+  const resolveInner = (spec: AnchorSpec): Handle[] => {
     const stored = fingerprints?.[spec.id];
     for (const [i, selector] of spec.selectors.entries()) {
       const matches = queryAll(selector);
       if (!matches.length) continue;
       const matchedBy = i === 0 ? "primary" : `fallback:${i}`;
-      if (!stored || spec.multiple) return matches.map((el) => handle(el, matchedBy));
+      if (!stored || spec.multiple) {
+        // No golden yet (or a multi-anchor): report the first match; the SW only adopts it as golden if unique.
+        if (!spec.multiple) health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", selectorIndex: i, unique: matches.length === 1, fingerprint: fingerprintOf(matches[0]!) });
+        return matches.map((el) => handle(el, matchedBy));
+      }
       // Score selector matches too: a selector can silently match the wrong element (SPEC §10.4).
       const verdict = decide(stored, matches.map((el) => ({ item: el, fingerprint: fingerprintOf(el) })));
       if (verdict.kind === "confident") {
-        health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", score: verdict.best.score });
+        health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", score: verdict.best.score, selectorIndex: i, fingerprint: fingerprintOf(verdict.best.item) });
         return [handle(verdict.best.item, matchedBy, verdict.best.score)];
       }
     }
-    if (stored) {
-      // Nothing matched confidently: relocate by fingerprint among same-tag elements (Scrapling-style).
-      const pool = [...doc.getElementsByTagName(stored.latest.tag)];
-      const verdict = decide(stored, pool.map((el) => ({ item: el, fingerprint: fingerprintOf(el) })));
+    if (stored && (hasIdentity(stored.latest) || hasIdentity(stored.golden))) {
+      // Nothing matched confidently: relocate by fingerprint (Scrapling-style), bounded.
+      // Stage 1: same tag. Stage 2: same tag PLUS same kind of element, judged together, so a
+      // weaker family match can't win over an unresolved same-tag tie (M2 review).
+      const take = (list: ArrayLike<Element>, limit: number) => {
+        const out: { item: Element; fingerprint: ReturnType<typeof fingerprintOf> }[] = [];
+        for (let i = 0; i < list.length && out.length < limit; i++) out.push({ item: list[i]!, fingerprint: fingerprintOf(list[i]!) });
+        return out;
+      };
+      const sameTag = take(doc.getElementsByTagName(stored.latest.tag), MAX_POOL);
+      let verdict = relocate(stored, sameTag);
+      if (verdict.kind !== "confident") {
+        const family = [...doc.querySelectorAll(familySelector(stored.latest.tag))].filter((el) => el.localName !== stored.latest.tag);
+        verdict = relocate(stored, [...sameTag, ...take(family, MAX_POOL)]);
+      }
       if (verdict.kind === "confident") {
-        health(info, { kind: "anchor", subject: spec.id, verdict: "healed", score: verdict.best.score });
+        health(info, { kind: "anchor", subject: spec.id, verdict: "healed", score: verdict.best.score, selectorIndex: -1, fingerprint: fingerprintOf(verdict.best.item) });
         return [handle(verdict.best.item, "healed", verdict.best.score)];
       }
       health(info, { kind: "anchor", subject: spec.id, verdict: verdict.kind, detail: verdict.kind === "uncertain" ? verdict.reason : undefined });
+      if (verdict.kind === "uncertain") note(spec.id, "uncertain");
     } else {
       health(info, { kind: "anchor", subject: spec.id, verdict: "missing" });
     }
     return [];
   };
+
+  // Deadline check (SPEC §9.3): a required anchor the tweak looked for but never found confidently
+  // within 8 s of a navigation gets a *final* verdict. Early misses during rendering stay provisional.
+  const deadlineCheck = () => {
+    for (const spec of manifest.anchors) {
+      if (!spec.required || spec.multiple) continue;
+      const v = best.get(spec.id);
+      if (v === "missing" || v === "uncertain") health(info, { kind: "anchor", subject: spec.id, verdict: v, final: true });
+    }
+  };
+  let deadline = setTimeout(deadlineCheck, ANCHOR_DEADLINE_MS);
+  let lastPage = loc.pathname + loc.search;
+  const pageWatch = setInterval(() => {
+    const page = loc.pathname + loc.search;
+    if (page === lastPage) return;
+    lastPage = page;
+    best.clear();
+    clearTimeout(deadline);
+    deadline = setTimeout(deadlineCheck, ANCHOR_DEADLINE_MS);
+  }, 1_000);
+  disposers.push(() => {
+    clearTimeout(deadline);
+    clearInterval(pageWatch);
+  });
 
   const anchor = (id: string): AnchorSpec => {
     const spec = anchors.get(id);
@@ -416,6 +493,8 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
         switch (p.kind) {
           case "exists": return Boolean(el);
           case "absent": return !el;
+          case "visible": return Boolean(h?.is("visible"));
+          case "hidden": return !h || !h.is("visible");
           case "attr": {
             const v = el?.getAttribute(p.attr);
             return v != null && (p.equals === undefined || v === p.equals) && (p.matches === undefined || new RegExp(p.matches).test(v));

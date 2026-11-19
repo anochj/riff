@@ -11,6 +11,7 @@
  * Lives in the service worker; the agent host reaches it through RPC.
  */
 import { attributesFromDomSnapshot, compactSnapshot, type AXNode } from "../agent/snapshot.ts";
+import { decide, familySelector, hasIdentity, relocate, type Fingerprint, type StoredFingerprints } from "../heal/fingerprint.ts";
 import { withTimeout } from "../shared/timeout.ts";
 
 const MAX_CONSOLE = 200;
@@ -412,6 +413,45 @@ export class TestTab {
     return (await this.queryNodes(selectors)).map(({ selector, count, refs }) => ({ selector, count, refs }));
   }
 
+  /**
+   * Resolve an anchor exactly like the runtime (SPEC §10.4): with stored fingerprints, score every
+   * selector's matches and only accept a confident one, then relocate by fingerprint among
+   * same-tag elements; without them, the first selector that matches. (M1 known gap.)
+   */
+  async resolveAnchor(selectors: string[], stored?: StoredFingerprints): Promise<{ backendNodeId: number; matchedBy: string; score?: number } | undefined> {
+    if (!stored) {
+      const hit = await this.resolveFirst(selectors);
+      return hit && { backendNodeId: hit.backendNodeId, matchedBy: hit.index === 0 ? "primary" : `fallback:${hit.index}` };
+    }
+    const candidatesFor = async (ids: number[]) => {
+      const out: { item: number; fingerprint: Fingerprint }[] = [];
+      for (const id of ids) {
+        const fp = (await this.fingerprintNode(id).catch(() => undefined)) as Fingerprint | undefined;
+        if (fp) out.push({ item: id, fingerprint: fp });
+      }
+      return out;
+    };
+    const CAP = 300;
+    const results = await this.queryNodes(selectors, CAP);
+    for (const [i, r] of results.entries()) {
+      if (!r.backendNodeIds.length) continue;
+      // The runtime scores every match; a truncated list can't prove a margin (M2 review).
+      if (r.count > r.backendNodeIds.length) continue;
+      const v = decide(stored, await candidatesFor(r.backendNodeIds));
+      if (v.kind === "confident") return { backendNodeId: v.best.item, matchedBy: i === 0 ? "primary" : `fallback:${i}`, score: v.best.score };
+    }
+    if (!hasIdentity(stored.latest) && !hasIdentity(stored.golden)) return undefined;
+    // Relocation, same two stages as the runtime: same tag; then same tag + family judged together.
+    const [sameTag] = await this.queryNodes([stored.latest.tag], CAP);
+    const sameTagCandidates = await candidatesFor(sameTag?.backendNodeIds ?? []);
+    let v = relocate(stored, sameTagCandidates);
+    if (v.kind !== "confident") {
+      const [family] = await this.queryNodes([`:is(${familySelector(stored.latest.tag)}):not(${stored.latest.tag})`], CAP);
+      v = relocate(stored, [...sameTagCandidates, ...(await candidatesFor(family?.backendNodeIds ?? []))]);
+    }
+    return v.kind === "confident" ? { backendNodeId: v.best.item, matchedBy: "healed", score: v.best.score } : undefined;
+  }
+
   /** First selector (in order) that matches, like the runtime without stored fingerprints. */
   async resolveFirst(selectors: string[]): Promise<{ backendNodeId: number; selector: string; index: number } | undefined> {
     const results = await this.queryNodes(selectors);
@@ -482,17 +522,17 @@ export class TestTab {
   }
 
   /** Queries share DOM markers, so run them one at a time per tab (M1 review). */
-  private queryNodes(selectors: string[]): Promise<(QueryResult & { backendNodeIds: number[] })[]> {
-    const run = this.queryLock.then(() => this.queryNodesUnlocked(selectors));
+  private queryNodes(selectors: string[], cap = 20): Promise<(QueryResult & { backendNodeIds: number[] })[]> {
+    const run = this.queryLock.then(() => this.queryNodesUnlocked(selectors, cap));
     this.queryLock = run.catch(() => {});
     return run;
   }
 
-  private async queryNodesUnlocked(selectors: string[]): Promise<(QueryResult & { backendNodeIds: number[] })[]> {
+  private async queryNodesUnlocked(selectors: string[], cap = 20): Promise<(QueryResult & { backendNodeIds: number[] })[]> {
     const executionContextId = await this.isolatedContext();
     const evalIn = (expression: string) =>
       this.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string } }>("Runtime.evaluate", { expression, contextId: executionContextId, returnByValue: true });
-    const marked = await evalIn(`__riffQuery.mark(${JSON.stringify(selectors)})`);
+    const marked = await evalIn(`__riffQuery.mark(${JSON.stringify(selectors)}, ${Math.max(1, Math.min(cap, 500))})`);
     if (marked.exceptionDetails) throw new Error(`query failed: ${marked.exceptionDetails.text}`);
     const counts = (marked.result?.value ?? []) as number[];
     const refsBySelector = selectors.map(() => [] as string[]);

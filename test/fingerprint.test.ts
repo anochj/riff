@@ -66,3 +66,44 @@ test("advance: latest only moves on confident matches; golden never moves", () =
   expect(moved.latest).toBe(subButton);
   expect(advance(stored, { kind: "missing" }, subButton)).toBe(stored);
 });
+
+// ── E2E M2: an impostor reusing the real control's id, testid and class ──────────────────────
+const showMore: Fingerprint = {
+  tag: "button", role: "button", name: "Show more", text: "Show more",
+  attrs: { "data-testid": "show-more", id: "show-more" }, classes: ["read-more-btn"],
+  path: ["body", "main", "article", "button"], parent: { tag: "article", attrs: { id: "story" } },
+  siblings: ["h1", "p", "div"], landmark: "main",
+};
+const relabel = (name: string): Fingerprint => ({ ...showMore, name, text: name });
+
+test("a control with a different label is not confident, even when every attribute matches (E2E impostor)", () => {
+  const stored = { golden: showMore, latest: showMore };
+  expect(score(showMore, relabel("Show comments"))).toBeGreaterThan(0.8); // why the label needs its own gate
+  const v = decide(stored, [{ item: "impostor", fingerprint: relabel("Show comments") }]);
+  expect(v.kind).toBe("uncertain");
+  if (v.kind === "uncertain") expect(v.reason).toMatch(/label/);
+  for (const other of ["Show less", "Read more"]) expect(decide(stored, [{ item: 1, fingerprint: relabel(other) }]).kind).toBe("uncertain");
+});
+
+test("small label changes and casing still match a control", () => {
+  const stored = { golden: showMore, latest: showMore };
+  for (const same of ["Show more ▾", "SHOW MORE", "Show more (3)"]) expect(decide(stored, [{ item: 1, fingerprint: relabel(same) }]).kind).toBe("confident");
+});
+
+test("a toggle's label may differ from golden if it matches latest", () => {
+  const mute = relabel("Mute");
+  const v = decide({ golden: mute, latest: relabel("Unmute") }, [{ item: 1, fingerprint: relabel("Unmute") }]);
+  expect(v.kind).toBe("confident");
+});
+
+test("the label gate applies only to controls: a heading's text may vary", () => {
+  const heading: Fingerprint = { ...showMore, tag: "h1", role: "heading", name: "Episode 4", text: "Episode 4", attrs: { id: "title" } };
+  const v = decide({ golden: heading, latest: heading }, [{ item: 1, fingerprint: { ...heading, name: "Episode 5", text: "Episode 5" } }]);
+  expect(v.kind).toBe("confident");
+});
+
+test("latest can't drift onto an impostor: an unconfident match leaves it alone", () => {
+  const stored = { golden: showMore, latest: showMore };
+  const v = decide(stored, [{ item: 1, fingerprint: relabel("Show comments") }]);
+  expect(advance(stored, v, relabel("Show comments"))).toBe(stored);
+});

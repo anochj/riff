@@ -5,8 +5,9 @@
 import { serve, type HealthEvent } from "../shared/rpc.ts";
 import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
 import { enqueue, failOrphanedJobs, finish, recoverAfterRestart, running as runningJob, setAgentHostStarter } from "./jobs.ts";
-import { isTestTab, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
-import { fingerprintsFor, installDraft, installedHasCapability, listTweaks, reregisterAll, resolveToken, setEnabled, undo } from "./tweaks.ts";
+import { recordHealth, tweakHealth } from "./health.ts";
+import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
+import { draftJobFor, fingerprintsFor, installDraft, installedHasCapability, listTweaks, reregisterAll, resolveToken, setEnabled, undo } from "./tweaks.ts";
 import { WORLD_CSP } from "./registry.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
 import type { SelfTestStep } from "../shared/rpc.ts";
@@ -141,6 +142,14 @@ serve({
     return {};
   },
   "tweaks.undo": async ({ id }) => ({ version: await undo(id) }),
+  "tweaks.health": async ({ ids }) => {
+    const out: Record<string, { status: string; detail: string }> = {};
+    for (const id of ids.slice(0, 50)) {
+      const h = await tweakHealth(id).catch(() => undefined);
+      if (h) out[id] = { status: h.status, detail: h.detail };
+    }
+    return { health: out };
+  },
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -182,12 +191,24 @@ chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendRe
       if (!who) return { fingerprints: {} };
       // In Riff's test tabs only the draft runs; the installed copy stands down (M1 review).
       if (!who.draft && isTestTab(sender.tab?.id)) return { disabled: true };
+      // A draft runs only in its own job's test tab, never in the person's tabs (E2E M2).
+      if (who.draft) {
+        const job = draftJobFor((message as { token?: unknown }).token);
+        if (!job || !isTestTabOf(job, sender.tab?.id)) return { disabled: true };
+      }
       return { fingerprints: await fingerprintsFor(who.tweakId) };
     })().then(sendResponse, () => sendResponse({ fingerprints: {} }));
     return true;
   }
   const event = message as HealthEvent;
   if (event?.type !== "riff.health") return;
-  // TODO(M2): persist to IndexedDB `health`, update fingerprints, evaluate repair triggers (SPEC §11.1).
-  console.debug("health", event);
+  // A draft registered at document_start throws outside any execute() call: surface its errors in
+  // the job's test-tab console so run_tests' toHaveNoErrors() sees them.
+  const draftJob = draftJobFor(event.token);
+  if (draftJob) {
+    if (event.kind === "error") noteTestTabConsole(draftJob, `[tweak error] ${event.detail ?? "the draft threw"}`);
+    return;
+  }
+  // Repair triggers (SPEC §11.1) act on this in M3.
+  void recordHealth(event, sender).catch((err) => console.warn("[riff] health event dropped", err));
 });

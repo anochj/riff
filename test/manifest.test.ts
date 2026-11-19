@@ -35,6 +35,17 @@ test("actions need known anchors and postconditions", () => {
   expect(paths).toContain("actions[0].postcondition");
 });
 
+test("postconditions need a known kind and its fields (E2E: the agent wrote {state: 'visible'})", () => {
+  const withPost = (postcondition: unknown) => ({ ...manifest, actions: [{ ...manifest.actions[0]!, postcondition }] }) as unknown as TweakManifest;
+  const paths = (postcondition: unknown) => validateManifest(withPost(postcondition)).map((i) => i.path);
+  expect(paths({ anchor: "audioToggle", state: "visible" })).toContain("actions[0].postcondition.kind");
+  expect(paths({ anchor: "audioToggle", kind: "attr" })).toContain("actions[0].postcondition.attr");
+  expect(paths({ anchor: "audioToggle", kind: "text", matches: "(" })).toContain("actions[0].postcondition.matches");
+  expect(paths({ anchor: "audioToggle", kind: "media", prop: "volume", equals: 1 })).toContain("actions[0].postcondition.prop");
+  expect(paths({ anchor: "audioToggle", kind: "visible" })).toEqual([]);
+  expect(paths({ anchor: "audioToggle", kind: "hidden", timeoutMs: 5000 })).toEqual([]);
+});
+
 test("MAIN world needs the bridge capability", () => {
   expect(validateManifest({ ...manifest, world: "MAIN" }).map((i) => i.path)).toContain("world");
 });

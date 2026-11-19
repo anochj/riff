@@ -112,9 +112,10 @@ export function fingerprintOf(el: Element): Fingerprint {
     name: accessibleName(el),
     text: ownText(el),
     attrs: stableAttrs(el),
-    classes: [...el.classList].filter((c) => !isGeneratedToken(c)),
-    path,
-    siblings: parentEl ? [...parentEl.children].filter((c) => c !== el).map((c) => c.localName) : [],
+    // Bounded dimensions: similarity is quadratic, and a long list can't make one score expensive (M2 review).
+    classes: [...el.classList].filter((c) => !isGeneratedToken(c)).slice(0, 10),
+    path: path.slice(-15),
+    siblings: parentEl ? [...parentEl.children].filter((c) => c !== el).slice(0, 30).map((c) => c.localName) : [],
     landmark: landmarkOf(el),
   };
   if (parentEl) {

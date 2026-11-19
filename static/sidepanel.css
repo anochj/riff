@@ -44,3 +44,5 @@ button.link { background: none; color: var(--muted); padding: 2px 4px; text-deco
 .msg.error { color: var(--error); }
 .msg.done { font-weight: 600; }
 .activity { margin: 0; }
+.badge { font-size: 11px; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.badge.broken { color: var(--error); border-color: currentColor; }

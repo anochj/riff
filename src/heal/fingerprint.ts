@@ -120,10 +120,103 @@ export function decide<T>(
     return { kind: "uncertain", candidates: scored, reason: `ambiguous: lead ${(best.score - runnerUp.score).toFixed(2)} < ${t.margin}` };
   if (best.vsGolden < t.driftFloor)
     return { kind: "uncertain", candidates: scored, reason: `drifted from golden: ${best.vsGolden.toFixed(2)} < ${t.driftFloor}` };
+  const bestFp = candidates.find((c) => c.item === best.item)!.fingerprint;
+  if (!labelKept(stored, bestFp))
+    return { kind: "uncertain", candidates: scored, reason: `label changed: ${JSON.stringify(labelOf(bestFp) ?? "")} vs ${JSON.stringify(labelOf(stored.latest) ?? labelOf(stored.golden) ?? "")}` };
   return { kind: "confident", best };
+}
+
+// ── Control labels (E2E M2) ─────────────────────────────────────────────────────────────────
+
+/** Roles a tweak clicks or toggles. For these, the label is what makes it *this* control. */
+const CONTROL_ROLES = new Set(["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option"]);
+/** Normalized label similarity a control must keep. "Show more ▾" passes; "Show comments" (0.64) doesn't. */
+export const LABEL_FLOOR = 0.8;
+
+const normalizeLabel = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const labelOf = (f: Fingerprint) => f.name ?? f.text;
+
+/**
+ * A control matched by a selector, or relocated, must keep its label (against golden or latest,
+ * so a toggle's "Mute"/"Unmute" works). Without this, an impostor that reuses the real control's
+ * id, testid and class scores 0.83–0.88 and is accepted — and `latest` then drifts onto it
+ * (E2E M2: "Show comments" replacing "Show more"). Headings and text may vary; only controls are gated.
+ */
+export function labelKept(stored: StoredFingerprints, candidate: Fingerprint, floor = LABEL_FLOOR): boolean {
+  const refs = [stored.golden, stored.latest].filter((f) => f.role && CONTROL_ROLES.has(f.role) && labelOf(f));
+  if (!refs.length) return true;
+  const label = normalizeLabel(labelOf(candidate) ?? "");
+  return refs.some((f) => similarity(normalizeLabel(labelOf(f)!), label) >= floor);
 }
 
 /** `latest` is only advanced on a confident match; `golden` changes only at install. */
 export function advance(stored: StoredFingerprints, verdict: Verdict<unknown>, matched: Fingerprint): StoredFingerprints {
   return verdict.kind === "confident" ? { golden: stored.golden, latest: matched } : stored;
+}
+
+// ── Relocation (no selector matched): lessons from Scrapling (docs/research/scrapling.md) ──
+
+/** Below this, a candidate shares none of the stored element's identity (cf. Scrapling PR #588). */
+export const IDENTITY_FLOOR = 0.2;
+
+/** Anything identifying beyond structure: accessible name, own text, or stable attributes. */
+/** Attributes that describe a *kind* of element, not a particular one (M2 review: `type="button"`). */
+const GENERIC_ATTRS = new Set(["type", "role"]);
+
+/** The attributes that can identify a particular element. */
+export function identifyingAttrs(f: Fingerprint): Record<string, string> {
+  return Object.fromEntries(Object.entries(f.attrs).filter(([k]) => !GENERIC_ATTRS.has(k)));
+}
+
+export function hasIdentity(f: Fingerprint): boolean {
+  return Boolean(f.name || f.text || Object.keys(identifyingAttrs(f)).length);
+}
+
+/**
+ * Does the candidate keep some of the stored element's identity? Without this, a structural
+ * look-alike (same tag, path, parent, siblings) can win once the real element is gone —
+ * Scrapling #574: price spans scored 69% after the titles were removed.
+ */
+export function identityCompatible(stored: Fingerprint, candidate: Fingerprint, floor = IDENTITY_FLOOR): boolean {
+  const sims: number[] = [];
+  if (stored.name) sims.push(similarity(stored.name.toLowerCase(), (candidate.name ?? "").toLowerCase()));
+  if (stored.text) sims.push(similarity(stored.text.toLowerCase(), (candidate.text ?? "").toLowerCase()));
+  // Keyed: a value only counts when the candidate has the same identifying attribute.
+  for (const [k, v] of Object.entries(identifyingAttrs(stored))) {
+    const c = candidate.attrs[k];
+    if (c !== undefined) sims.push(similarity(v, c));
+  }
+  return sims.length > 0 && Math.max(...sims) >= floor;
+}
+
+/**
+ * Pick the relocated element, if any. Structure alone is never enough: a stored element with no
+ * identity is not relocated at all, and candidates must pass the identity floor. Ties and narrow
+ * leads stay uncertain (decide), unlike Scrapling, which returns every tied element.
+ */
+export function relocate<T>(stored: StoredFingerprints, candidates: { item: T; fingerprint: Fingerprint }[], t: Thresholds = DEFAULT_THRESHOLDS): Verdict<T> {
+  if (!hasIdentity(stored.golden) && !hasIdentity(stored.latest)) return { kind: "missing" };
+  const eligible = candidates.filter((c) => identityCompatible(stored.latest, c.fingerprint) || identityCompatible(stored.golden, c.fingerprint));
+  return decide(stored, eligible, t);
+}
+
+const TAG_FAMILIES: string[][] = [
+  ["h1", "h2", "h3", "h4", "h5", "h6"],
+  ["button", "a", "summary"],
+  ["input", "textarea", "select"],
+  ["p", "span", "div", "li", "td", "label", "strong", "em", "b", "small"],
+  ["video", "audio"],
+  ["ul", "ol"],
+  ["section", "article", "aside", "div"],
+];
+
+/**
+ * Second relocation pool: elements of the same *kind*, so a tag change (h2 → h3, article → div)
+ * is survivable — Scrapling #260. Every family containing the tag counts, so the mapping is
+ * symmetric (M2 review: div → article was missed). Scrapling scans every element; Riff stays bounded.
+ */
+export function familySelector(tag: string): string {
+  const members = new Set<string>([tag]);
+  for (const f of TAG_FAMILIES) if (f.includes(tag)) f.forEach((t) => members.add(t));
+  return [...members].join(",");
 }

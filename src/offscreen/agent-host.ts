@@ -20,7 +20,7 @@ export interface StartJobMessage {
 }
 
 async function loadDocs(): Promise<Record<string, string>> {
-  const paths = ["runtime.d.ts", "testing.d.ts"];
+  const paths = ["runtime.d.ts", "testing.d.ts", "manifest.d.ts"];
   const entries = await Promise.all(
     paths.map(async (p) => [`/docs/${p}`, await (await fetch(chrome.runtime.getURL(`docs/${p}`))).text()] as const),
   );

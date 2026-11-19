@@ -6,7 +6,8 @@ import { DESTRUCTIVE_RE } from "../agent/gate.ts";
 import type { Postcondition, TweakManifest } from "../shared/manifest.ts";
 import type { TweakFiles } from "../shared/rpc.ts";
 import { jobRecord } from "./jobs.ts";
-import { pageFor, runDraft } from "./pages.ts";
+import { loadWithDraft, pageFor } from "./pages.ts";
+import { fingerprintsFor } from "./tweaks.ts";
 import type { ElementState, TestTab } from "./test-tab.ts";
 
 export type HarnessTarget = { kind: "anchor"; id: string } | { kind: "ref"; ref: string } | { kind: "tweak" };
@@ -41,6 +42,8 @@ export function postconditionHolds(p: Postcondition, state: TargetState): boolea
   switch (p.kind) {
     case "exists": return state.exists;
     case "absent": return !state.exists;
+    case "visible": return state.exists && state.visible;
+    case "hidden": return !state.exists || !state.visible;
     case "attr": {
       if (!state.exists) return false;
       const v = state.attrs[p.attr];
@@ -58,8 +61,10 @@ async function resolve(tab: TestTab, manifest: TweakManifest, target: HarnessTar
   if (target.kind === "tweak") throw new Error("this matcher needs an anchor or ref, not the tweak");
   const spec = manifest.anchors.find((a) => a.id === target.id);
   if (!spec) throw new Error(`unknown anchor "${target.id}"; manifest anchors: ${manifest.anchors.map((a) => a.id).join(", ") || "none"}`);
-  const hit = await tab.resolveFirst(spec.selectors);
-  return hit && { id: hit.backendNodeId, matchedBy: hit.index === 0 ? "primary" : `fallback:${hit.index}` };
+  // Same resolution as the runtime: refine/repair tests see the element the tweak will use.
+  const stored = spec.multiple ? undefined : (await fingerprintsFor(manifest.id))[spec.id];
+  const hit = await tab.resolveAnchor(spec.selectors, stored);
+  return hit && { id: hit.backendNodeId, matchedBy: hit.matchedBy };
 }
 
 async function stateOf(tab: TestTab, manifest: TweakManifest, target: HarnessTarget, style: string[] = []): Promise<TargetState> {
@@ -94,11 +99,9 @@ export async function runHarnessOp(jobId: string, files: TweakFiles, op: Harness
   const { manifest } = files;
   switch (op.op) {
     case "reset": {
-      // Fresh page + fresh draft for every test.
-      const url = (await chrome.tabs.get(tab.tabId)).url ?? startUrl;
-      await tab.navigate(url);
-      tab.consoleLog.length = 0;
-      await runDraft(jobId, tab, files);
+      // Fresh page + fresh draft for every test, registered at document_start like an installed tweak.
+      const current = (await chrome.tabs.get(tab.tabId)).url;
+      await loadWithDraft(jobId, tab, files, current && sameOriginAs(current, startUrl) ? current : startUrl, startUrl);
       return null;
     }
     case "goto": {
@@ -107,13 +110,11 @@ export async function runHarnessOp(jobId: string, files: TweakFiles, op: Harness
         allowed = new URL(op.url).origin === new URL(startUrl).origin;
       } catch {}
       if (!allowed) throw new Error(`page.goto refused: ${op.url} is outside this tweak's sites`);
-      await tab.navigate(op.url);
-      await runDraft(jobId, tab, files);
+      await loadWithDraft(jobId, tab, files, op.url, startUrl);
       return null;
     }
     case "reload": {
-      await tab.navigate((await chrome.tabs.get(tab.tabId)).url ?? startUrl);
-      await runDraft(jobId, tab, files);
+      await loadWithDraft(jobId, tab, files, (await chrome.tabs.get(tab.tabId)).url ?? startUrl, startUrl);
       return null;
     }
     case "click":
@@ -140,5 +141,13 @@ export async function runHarnessOp(jobId: string, files: TweakFiles, op: Harness
       if (!action) throw new Error(`unknown action "${op.actionId}"`);
       return postconditionHolds(action.postcondition, await stateOf(tab, manifest, { kind: "anchor", id: action.postcondition.anchor }));
     }
+  }
+}
+
+function sameOriginAs(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
   }
 }

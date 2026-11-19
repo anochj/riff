@@ -28,6 +28,8 @@ export interface AnchorSpec {
 export type Postcondition = { anchor: string; timeoutMs?: number } & (
   | { kind: "exists" }
   | { kind: "absent" }
+  | { kind: "visible" }
+  | { kind: "hidden" }
   | { kind: "attr"; attr: string; equals?: string; matches?: string }
   | { kind: "text"; equals?: string; matches?: string }
   | { kind: "media"; prop: "playbackRate" | "paused" | "muted"; equals: number | boolean }
@@ -155,7 +157,10 @@ export function validateManifest(input: unknown): ValidationIssue[] {
       else actionIds.add(a.id);
       if (!anchorIds.has(a?.anchor)) add(`${p}.anchor`, `unknown anchor: ${a?.anchor}`);
       if (!a?.postcondition) add(`${p}.postcondition`, "every state-changing action needs a postcondition");
-      else if (!anchorIds.has(a.postcondition.anchor)) add(`${p}.postcondition.anchor`, `unknown anchor: ${a.postcondition.anchor}`);
+      else {
+        if (!anchorIds.has(a.postcondition.anchor)) add(`${p}.postcondition.anchor`, `unknown anchor: ${a.postcondition.anchor}`);
+        postconditionIssues(a.postcondition, `${p}.postcondition`).forEach((i) => issues.push(i));
+      }
     });
 
   if (!m.policy || !["auto-fix", "notify", "disable"].includes(m.policy.onBreak)) add("policy.onBreak", "invalid");
@@ -163,6 +168,38 @@ export function validateManifest(input: unknown): ValidationIssue[] {
     add("policy.maxRepairsPerDay", "must be an integer ≥ 0");
 
   return issues;
+}
+
+export const POSTCONDITION_KINDS = ["exists", "absent", "visible", "hidden", "attr", "text", "media"] as const;
+const MEDIA_PROPS = ["playbackRate", "paused", "muted"];
+
+/**
+ * The runtime and the harness switch on `kind`; anything else can never pass, so every visit would
+ * count as a failure (E2E M2: the agent wrote `{ "state": "visible" }` and validation accepted it).
+ */
+function postconditionIssues(raw: unknown, path: string): ValidationIssue[] {
+  const out: ValidationIssue[] = [];
+  const pc = raw as Record<string, unknown>;
+  if (!(POSTCONDITION_KINDS as readonly unknown[]).includes(pc.kind)) {
+    out.push({ path: `${path}.kind`, message: `must be one of ${POSTCONDITION_KINDS.join(", ")}, e.g. {"anchor":"panel","kind":"visible"}; see /docs/manifest.d.ts` });
+    return out;
+  }
+  if (pc.timeoutMs !== undefined && (!Number.isInteger(pc.timeoutMs) || (pc.timeoutMs as number) < 0 || (pc.timeoutMs as number) > 30_000))
+    out.push({ path: `${path}.timeoutMs`, message: "must be an integer from 0 to 30000" });
+  if (pc.kind === "attr" && (typeof pc.attr !== "string" || !pc.attr)) out.push({ path: `${path}.attr`, message: 'an "attr" postcondition needs the attribute name' });
+  if ((pc.kind === "attr" || pc.kind === "text") && pc.equals !== undefined && typeof pc.equals !== "string") out.push({ path: `${path}.equals`, message: "must be a string" });
+  if ((pc.kind === "attr" || pc.kind === "text") && pc.matches !== undefined) {
+    try {
+      new RegExp(String(pc.matches));
+    } catch {
+      out.push({ path: `${path}.matches`, message: "must be a valid regular expression" });
+    }
+  }
+  if (pc.kind === "media") {
+    if (!MEDIA_PROPS.includes(pc.prop as string)) out.push({ path: `${path}.prop`, message: `must be one of ${MEDIA_PROPS.join(", ")}` });
+    else if (typeof pc.equals !== (pc.prop === "playbackRate" ? "number" : "boolean")) out.push({ path: `${path}.equals`, message: pc.prop === "playbackRate" ? "must be a number" : "must be true or false" });
+  }
+  return out;
 }
 
 /**

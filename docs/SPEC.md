@@ -550,10 +550,17 @@ The result is in [0, 1]. Candidates are pre-filtered to the same tag or role bef
 ### 10.4 Decision
 Each resolution produces a verdict:
 - **confident:** `best ≥ accept` (0.80) **and** `best − runnerUp ≥ margin` (0.10) **and** `scoreVsGolden ≥ driftFloor` (0.60).
+  - **and, for a control** (button, link, checkbox, radio, switch, tab, menu item, option), its normalized label stays at least 0.80 similar to golden's or latest's. A control's label is its identity: in the M2 end-to-end run, a "Show comments" button that reused the real "Show more" button's id, test id and class scored 0.83–0.88 and was accepted, and `latest` drifted onto it. Small changes such as "Show more ▾" still pass, and checking against latest as well lets a toggle's label flip ("Mute" / "Unmute"). Headings and text may vary.
 - **uncertain:** some candidate scores at least `floor` (0.50) but `confident` doesn't hold, including ties. **The tweak does not act.**
 - **missing:** nothing scores at least `floor`.
 
 Unlike Scrapling, which only relocates when a selector matches nothing, a **primary selector match is also scored** against the fingerprint. A selector that silently matches the wrong element is the dangerous case.
+
+**Relocation**, when no selector matches confidently (M2, informed by [Scrapling's issues](research/scrapling.md)):
+- **No identity, no relocation:** a stored element with no name, no text, and no stable attributes is never relocated on structure alone.
+- **Identity floor:** a candidate must keep some of the stored identity. Its name, own text, or stable attribute values must reach a similarity of at least 0.2, which rules out structural look-alikes (Scrapling #574).
+- **Two pools:** first the same tag; then, if nothing is confident, the same kind of element (headings, clickables, text containers, and so on), so a tag change survives (#260). Pools are bounded: 2,000 elements in the runtime and 300 in the test tab.
+- **Same everywhere:** the runtime, the test harness, and `install` use the same resolution.
 
 ### 10.5 Fingerprint updates (golden + latest)
 - **golden:** captured at `install` (§6.4). It changes only when a new version is installed, including after a repair.
@@ -751,11 +758,45 @@ riff/
     - **Credentials:** per-tweak tokens authenticate `store` and fingerprint requests.
     - **Test tabs:** the installed copy of a tweak stands down in test tabs. Test-tab ownership is persisted, so a service-worker restart closes orphaned windows and fails the job.
     - **Jobs:** the queue pump is serialized, and the agent host refuses a second job. Notes sent during start-up are buffered, and the panel filters events by job.
-  - **Known gaps (M2):**
-    - Harness anchor resolution takes the first selector that matches, while the runtime also scores matches against stored fingerprints. Refine and repair tests may look at a different element than the tweak uses.
-    - Drafts are injected into the test tab after the page loads, so a page's own *early* `window` key listener can run before a draft's key dispatcher (installed tweaks don't have this problem).
+  - **Known gaps:**
+    - ~~Harness anchor resolution takes the first selector that matches, while the runtime also scores matches against stored fingerprints.~~ Fixed in M2: they now share `resolveAnchor`.
+    - ~~Drafts are injected into the test tab after the page loads, so a page's own early `window` key listener can run before a draft's key dispatcher.~~ Fixed in M2.
+      - Drafts are now registered at `document_start`, like installed tweaks.
+      - The registration is limited to the job's test tab by a `riff-test=<job>` URL marker that no ordinary tab has. *Chrome ignores `includeGlobs` for `chrome.userScripts`* (found in the M2 end-to-end run), so the registered code checks the marker itself, and the service worker refuses to start a draft outside its job's test tab.
+      - If the marker is lost, for example when a link drops the query, the draft is injected after load as before. Child frames with `allFrames` are always injected after load.
+      - Errors a draft throws in its own world reach the test tab's console, so `toHaveNoErrors()` sees them.
+      - Stale draft registrations are removed when the job ends and when the service worker restarts.
     - A job interrupted by a service-worker restart is failed, not resumed.
-**M2 — Healing:** fingerprints, scoring, verdicts, health events, fallback promotion.
+**M2 — Healing:** fingerprints, scoring, verdicts, health events, fallback promotion. *Implemented on `m2-healing`; reviewed by Codex (15 findings, all fixed). End-to-end check run 2026-11-18 in real Chrome via Codex computer use, against a local news page whose "Show more" markup was switched between loads.*
+  - **End-to-end results:** with the main selector broken, the fallback won on every load and the panel showed "Adapted to a site change"; on the sixth load it was promoted (v2). A relabelled button ("Show more ▾", no stable attributes) was relocated. A removed required anchor gave final misses and "Stopped working".
+  - **Bugs the end-to-end run found, fixed:**
+    - **Postconditions:** the agent never saw the manifest schema, wrote `{"state":"visible"}`, and validation accepted it, so every visit failed its postcondition. Validation now checks `kind` and its fields, `visible` / `hidden` kinds were added, and the agent reads `/docs/manifest.d.ts`.
+    - **Draft leak:** Chrome ignores `includeGlobs`, so drafts ran in the person's own tabs on the job's site (see M1 above).
+    - **Reload race:** a reload right after `register()` can beat Chrome's registration, so the first visit after install ran nothing. After the reload, Riff checks which version booted, injects it if none did, and reloads again if an older one did.
+    - **Golden capture:** `install` fingerprinted the page after the tests had changed it (the clicked button was gone). It now captures from a clean reload without the draft, and falls back to the post-test page for anchors that only appear after interaction.
+    - **Impostor acceptance and drift:** see the control-label rule in §10.4.
+  - **Open after the end-to-end run:**
+    - "Stopped working" stays for 24 hours after the site recovers.
+    - "Adapted" can show while the tweak does nothing, when its own code refuses the healed element.
+    - `hide()` / `addStyle()` use raw selectors and never heal.
+    - The agent sets `policy`, rewrites `intent`, and can widen `matches`.
+    - A transient "servers overloaded" error ends a job without retry.
+    - The test tab's "draft booted" check compares only the tweak id, so a test could run an older draft.
+  - **Health events:** identified by the tweak's token. Events from drafts and test tabs are ignored, and only events from the current version count. Each (kind, subject, verdict) is sent once per load. Early misses are provisional and capped at 20; confident results, final verdicts, and errors always go through. An event that fails to send is retried later.
+  - **Deadline verdicts (§9.3):** a required anchor the tweak looked for but never found confidently within 8 s of a navigation is reported as a *final* miss. Only final misses count against health.
+  - **Fingerprints:**
+    - `latest` advances only on confident matches that score at least the drift floor against golden.
+    - If install didn't capture a golden fingerprint, one is adopted only from a *unique* first match.
+    - Fingerprint dimensions are bounded: 10 classes, a 15-tag path, and 30 siblings.
+  - **Promotion:**
+    - A streak counts settled page loads for the current version. A primary win, a healed win, or a failed visit resets it.
+    - Promotion happens when a sixth load begins after five fallback wins. It skips disabled tweaks, keeps a tweak's on/off state, and is rolled back if registration fails.
+  - **Relocation:**
+    - Generic attributes (`type`, `role`) don't count as identity, and attributes are compared by key.
+    - The family pool is symmetric, and family candidates are judged together with same-tag candidates.
+    - A truncated candidate list in the test tab is treated as unproven.
+  - **Retention:** health records older than 7 days and activity older than 30 days are deleted at most once a day, through `byTime` indexes (DB v2).
+  - **Panel:** health badges refresh every 30 s while the panel is visible.
 **M3 — Repair:** triggers, queue, capability lock, budget, notifications.
 **M4 — Polish:** element picker, version history UI, export/import, onboarding, usage UI.
 

@@ -20,6 +20,15 @@ export function wrapBody(manifest: TweakManifest, body: string, token: string): 
   return `globalThis.__riff?.boot(${header}, async function (riff) {\n"use strict";\nconst { ${runtimeParamList()} } = riff;\n${body}\n});`;
 }
 
+/**
+ * Run `code` only when the page URL carries `name=value`. Chrome ignores `includeGlobs` for
+ * chrome.userScripts (E2E M2: a glob-limited script ran on unmarked URLs), so drafts registered
+ * for a job's origin must check the test-tab marker themselves.
+ */
+export function guardForMarker(code: string, name: string, value: string): string {
+  return `if (new URLSearchParams(location.search).get(${JSON.stringify(name)}) === ${JSON.stringify(value)}) {\n${code}\n}`;
+}
+
 function runtimeParamList(): string {
   // Destructured from the capability-scoped object the runtime passes in; missing ones are undefined.
   return ["find", "findAll", "onNavigate", "onAppear", "wait", "every", "debounce", "cleanup", "log", "url", "act", "onKey", "addStyle", "hide", "show", "ui", "media", "store", "bridge"].join(", ");

@@ -22,6 +22,12 @@ const TOOL_LABELS: Record<string, string> = {
   apply_patch: "Writing the change",
 };
 
+const HEALTH_LABELS: Record<string, string> = {
+  adapted: "Adapted to a site change",
+  warning: "Had a problem once",
+  broken: "Stopped working",
+};
+
 interface FeedItem {
   kind: "you" | "riff" | "error" | "done";
   text: string;
@@ -59,14 +65,28 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
   const [host, setHost] = useState<string>();
   const [site, setSite] = useState<{ origin: string; tabId: number } | undefined>();
   const [tweaks, setTweaks] = useState<TweakRecord[]>([]);
+  const [health, setHealth] = useState<Record<string, { status: string; detail: string }>>({});
 
   const loadTweaks = useCallback(async () => {
     const tab = await activeTab();
     const h = tab?.url && /^https?:/.test(tab.url) ? new URL(tab.url).host : undefined;
     setHost(h);
     setSite(h && tab?.id !== undefined ? { origin: new URL(tab.url!).origin, tabId: tab.id } : undefined);
-    setTweaks(h ? (await call("tweaks.list", { url: tab!.url! }).catch(() => ({ tweaks: [] }))).tweaks : []);
+    const list = h ? (await call("tweaks.list", { url: tab!.url! }).catch(() => ({ tweaks: [] }))).tweaks : [];
+    setTweaks(list);
+    if (list.length) setHealth((await call("tweaks.health", { ids: list.map((t) => t.id) }).catch(() => ({ health: {} }))).health);
   }, []);
+
+  // Health changes arrive from page visits the panel doesn't see; refresh while it is open.
+  useEffect(() => {
+    if (!tweaks.length) return;
+    const ids = tweaks.map((t) => t.id);
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void call("tweaks.health", { ids }).then((r) => setHealth(r.health), () => {});
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [tweaks]);
 
   useEffect(() => {
     void loadTweaks();
@@ -140,6 +160,11 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
               <label>
                 <input type="checkbox" checked={t.enabled} onChange={() => toggle(t)} /> {t.manifest.name}
               </label>
+              {t.enabled && HEALTH_LABELS[health[t.id]?.status ?? ""] && (
+                <span className={`badge ${health[t.id]!.status}`} title={health[t.id]!.detail || undefined}>
+                  {HEALTH_LABELS[health[t.id]!.status]}
+                </span>
+              )}
               {t.version > 1 && (
                 <button className="link" onClick={() => undo(t)} title="Go back to the previous version">
                   Undo

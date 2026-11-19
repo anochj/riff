@@ -5,6 +5,7 @@
 import type { ListedModel } from "../auth/openai.ts";
 import type { HarnessOp } from "../background/harness-ops.ts";
 import type { QueryResult } from "../background/test-tab.ts";
+import type { Fingerprint } from "../heal/fingerprint.ts";
 import type { TweakRecord } from "./db.ts";
 import type { TweakManifest } from "./manifest.ts";
 import { withTimeout } from "./timeout.ts";
@@ -44,7 +45,6 @@ export interface RpcMethods {
   "page.navigate": { params: { jobId: string; url?: string }; result: {} };
   "page.probe": { params: { jobId: string; manifest: TweakManifest; code: string }; result: { result: unknown } };
 
-  "userScripts.executeDraft": { params: { jobId: string; files: TweakFiles }; result: { results: unknown[] } };
   /** One test-harness operation (src/background/harness-ops.ts) for the job's test tab. */
   "harness.op": { params: { jobId: string; files: TweakFiles; op: HarnessOp }; result: { result: unknown } };
   "tweaks.install": {
@@ -54,6 +54,8 @@ export interface RpcMethods {
   "tweaks.list": { params: { url?: string }; result: { tweaks: TweakRecord[] } };
   "tweaks.setEnabled": { params: { id: string; enabled: boolean }; result: {} };
   "tweaks.undo": { params: { id: string }; result: { version: number } };
+  /** SPEC §11.1 status per tweak: healthy | adapted | warning | broken | unknown. */
+  "tweaks.health": { params: { ids: string[] }; result: { health: Record<string, { status: string; detail: string }> } };
 
   "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string }; result: { jobId: string; tweakId: string } };
   /** Deliver a mid-job message from the person to the running agent (pi steer()). */
@@ -132,4 +134,14 @@ export interface HealthEvent {
   score?: number;
   detail?: string;
   url: string;
+  /** Per injection; an anchor's verdict for a load is the best one seen in it. */
+  pageLoadId: string;
+  /** For confident anchor matches: which selector matched (-1 = healed by fingerprint). */
+  selectorIndex?: number;
+  /** For confident anchor matches: the matched element's fingerprint (advances `latest`). */
+  fingerprint?: Fingerprint;
+  /** The selector matched exactly one element (only then may it seed a golden fingerprint). */
+  unique?: boolean;
+  /** A deadline verdict (SPEC §9.3): only final misses count against health. */
+  final?: boolean;
 }
