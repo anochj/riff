@@ -83,6 +83,23 @@ function matchers(op: Op, target: Target, negate = false): Record<string, unknow
       const errors = (await op({ op: "errors" })) as string[];
       if ((errors.length === 0) === negate) throw new Error(negate ? "expected errors but there were none" : `the tweak or page threw:\n${errors.slice(0, 5).join("\n")}`);
     },
+    /** expect(tweak).toHaveCalled("notify", { title: /done/i }): an outward call the draft made (recorded, not performed). */
+    toHaveCalled: async (api: string, partial?: Record<string, unknown>) => {
+      const deadline = Date.now() + ASSERT_MS;
+      let calls: { api: string; args: unknown }[] = [];
+      const fits = (args: unknown) =>
+        !partial || (typeof args === "object" && args !== null && Object.entries(partial).every(([k, v]) => {
+          const actual = (args as Record<string, unknown>)[k];
+          return v instanceof RegExp ? v.test(String(actual ?? "")) : JSON.stringify(actual) === JSON.stringify(v);
+        }));
+      for (;;) {
+        calls = (await op({ op: "calls" })) as { api: string; args: unknown }[];
+        if (calls.some((c) => c.api === api && fits(c.args)) !== negate) return;
+        if (Date.now() >= deadline) break;
+        await sleep(150);
+      }
+      throw new Error(`expect(tweak)${negate ? ".not" : ""}.toHaveCalled(${show(api)}${partial ? `, ${show(partial)}` : ""}) failed; calls: ${show(calls.slice(-8))}`);
+    },
     toSatisfyPostcondition: async (actionId: string) => {
       const deadline = Date.now() + ASSERT_MS;
       for (;;) {
@@ -123,10 +140,18 @@ async function run(code: string, op: Op): Promise<{ results: TestResult[]; loadE
   };
   const expect = (target: Target) => matchers(op, target);
   const page = makePage(op);
+  // Test doubles for outward calls (registered at load time, applied before every test).
+  const doubles: { net: { pattern: string; response: { status?: number; body: unknown } }[]; site: Record<string, { status?: number; body: unknown }>; ask: unknown[] } = { net: [], site: {}, ask: [] };
+  const plain = (v: unknown) => JSON.parse(JSON.stringify(v ?? null));
+  const mock = Object.freeze({
+    net: (pattern: string, response: { status?: number; body: unknown }) => void doubles.net.push({ pattern: String(pattern), response: plain(response) }),
+    site: (actionId: string, response: { status?: number; body: unknown }) => void (doubles.site[String(actionId)] = plain(response)),
+    ask: (...answers: unknown[]) => void doubles.ask.push(...answers.map(plain)),
+  });
   try {
     // Defense in depth behind the checker: shadow the globals that reach the host.
     const shadowed = ["parent", "top", "window", "self", "globalThis", "frames", "opener", "postMessage", "addEventListener", "location", "document", "fetch"];
-    new Function("test", "expect", ...shadowed, `"use strict";\n${code}`)(test, expect, ...shadowed.map(() => undefined));
+    new Function("test", "expect", "mock", ...shadowed, `"use strict";\n${code}`)(test, expect, mock, ...shadowed.map(() => undefined));
   } catch (err) {
     return { results: [], loadError: `tests.js failed to load: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -143,6 +168,7 @@ async function run(code: string, op: Op): Promise<{ results: TestResult[]; loadE
     }
     const started = Date.now();
     try {
+      await op({ op: "mocks", mocks: doubles });
       await op({ op: "reset" });
       await Promise.race([
         t.fn(ctx),

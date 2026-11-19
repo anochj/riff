@@ -259,3 +259,15 @@ textarea:focus-visible { outline: none; }
 @keyframes pop-in { from { opacity: 0; transform: translateX(-20px); } to { opacity: 1; transform: none; } }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* About this tweak (v2: disclosures, settings, page, access) */
+.about { margin: 0 24px 12px; padding: 12px 14px; background: var(--raised); border-radius: 14px; animation: fade 0.25s; }
+.about-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+.about-list { margin: 0 0 8px; padding-left: 18px; color: var(--ink-2); }
+.about-muted { color: var(--ink-3); margin: 4px 0; }
+.about-form { display: grid; gap: 8px; margin-top: 8px; }
+.about-field { display: grid; gap: 4px; color: var(--ink-2); }
+.about-field input[type="text"], .about-field input[type="number"], .about-field input[type="password"], .about-field select {
+  font: inherit; color: var(--ink); background: var(--raised-2); border: 1px solid var(--raised-3); border-radius: 10px; padding: 6px 10px;
+}
+.about .acts { display: flex; gap: 16px; align-items: baseline; }

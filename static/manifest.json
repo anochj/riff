@@ -38,7 +38,10 @@
     "declarativeNetRequest",
     "scripting",
     "activeTab",
-    "favicon"
+    "favicon",
+    "downloads",
+    "contextMenus",
+    "clipboardWrite"
   ],
   "host_permissions": [
     "https://auth.openai.com/*",
@@ -60,10 +63,12 @@
   ],
   "sandbox": {
     "pages": [
-      "harness.html"
+      "harness.html",
+      "bghost.html",
+      "tweakpage-frame.html"
     ]
   },
   "content_security_policy": {
-    "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; img-src 'none'; style-src 'none'"
+    "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:"
   }
 }

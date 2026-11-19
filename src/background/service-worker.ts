@@ -12,6 +12,9 @@ import { recordHealth, tweakHealth } from "./health.ts";
 import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
 import { deleteTweak, draftJobFor, exportBundle, fingerprintsFor, installDraft, installedHasCapability, listTweaks, purgeTrash, reregisterAll, resolveToken, restoreTweak, restoreVersion, setEnabled, trashed, undo, versionsOf } from "./tweaks.ts";
 import { WORLD_CSP } from "./registry.ts";
+import { acceptPort, callerFor, clearBlockRules, handleCall, onMenuClicked, onNotificationClicked, settingsFor } from "./tweak-ops.ts";
+import { v2Handlers } from "./v2-rpc.ts";
+import { onScheduleAlarm, syncSchedules } from "./schedules.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
 import type { SelfTestStep } from "../shared/rpc.ts";
 import { selfTest } from "./self-test.ts";
@@ -141,6 +144,7 @@ async function ensureAgentHost(): Promise<void> {
 }
 
 serve({
+  ...v2Handlers,
   "auth.status": async () => ({ signedIn: await isSignedIn() }),
   "auth.signIn": async () => {
     await beginSignIn();
@@ -211,13 +215,19 @@ serve({
   },
 
   ...pageHandlers,
-  "tweaks.install": async ({ jobId, raw, draftHash, reason }) => installDraft(jobId, raw, draftHash, reason),
+  "tweaks.install": async ({ jobId, raw, draftHash, reason }) => {
+    const r = await installDraft(jobId, raw, draftHash, reason);
+    await syncSchedules().catch(() => {});
+    return r;
+  },
   "tweaks.list": async ({ url }) => ({ tweaks: await listTweaks(url) }),
   "tweaks.setEnabled": async ({ id, enabled }) => {
     // Turning off: cancel a repair first, so an install waiting on the tweak lock finds its job
     // cancelled when it gets there (Codex review). Then setEnabled waits out any install in progress.
     if (!enabled) await onToggledByPerson(id, false);
     await setEnabled(id, enabled);
+    if (!enabled) await clearBlockRules(id);
+    await syncSchedules();
     if (enabled) await onToggledByPerson(id, true);
     return {};
   },
@@ -238,6 +248,8 @@ serve({
     if (job?.tweakId === id) await cancelJob(job.id, "stopped: you deleted the tweak");
     await onToggledByPerson(id, false);
     await deleteTweak(id);
+    await clearBlockRules(id);
+    await syncSchedules();
     return {};
   },
   "tweaks.trash": async () => ({ tweaks: await trashed() }),
@@ -273,6 +285,12 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
+chrome.runtime.onUserScriptConnect.addListener(acceptPort);
+chrome.contextMenus?.onClicked.addListener(onMenuClicked);
+chrome.notifications.onClicked.addListener(onNotificationClicked);
+chrome.alarms.onAlarm.addListener((alarm) => void onScheduleAlarm(alarm, ensureAgentHost).catch((err) => console.warn("[riff] schedule failed", err)));
+void syncSchedules().catch(() => {});
+
 chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendResponse) => {
   const type = (message as { type?: string })?.type;
   if (type === "riff.s3ping") {
@@ -297,6 +315,18 @@ chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendRe
     })().then((value) => sendResponse({ ok: true, value }), (err: unknown) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
   }
+  if (type === "riff.call") {
+    // v2 runtime calls (src/background/tweak-ops.ts). Drafts only from their own test tab.
+    const m = message as { token?: string; op?: string; args?: Record<string, unknown> };
+    void (async () => {
+      const c = await callerFor(m.token, sender);
+      if (!c) throw new Error("unknown tweak");
+      if (c.draft && (!c.jobId || !isTestTabOf(c.jobId, sender.tab?.id))) throw new Error("drafts run only in their test tab");
+      if (!c.draft && isTestTab(sender.tab?.id)) throw new Error("installed tweaks stand down in Riff's test tabs");
+      return handleCall(c, String(m.op), m.args ?? {});
+    })().then((value) => sendResponse({ ok: true, value: value ?? null }), (err: unknown) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    return true;
+  }
   if (type === "riff.getFingerprints") {
     // Every request needs an answer, or the runtime waits on it (it gives up after 2 s).
     void (async () => {
@@ -309,7 +339,8 @@ chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendRe
         const job = draftJobFor((message as { token?: unknown }).token);
         if (!job || !isTestTabOf(job, sender.tab?.id)) return { disabled: true };
       }
-      return { fingerprints: await fingerprintsFor(who.tweakId) };
+      const c = await callerFor((message as { token?: unknown }).token, sender);
+      return { fingerprints: await fingerprintsFor(who.tweakId), settings: c ? await settingsFor(who.tweakId, c.manifest.settings) : {} };
     })().then(sendResponse, () => sendResponse({ fingerprints: {} }));
     return true;
   }

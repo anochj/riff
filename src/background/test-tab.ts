@@ -73,6 +73,21 @@ export function pausedBody(request: { postData?: string; postDataEntries?: { byt
 
 type Params = Record<string, unknown>;
 
+/** One request the page made (build-time network_log, docs/RUNTIME_EXPANSION.md §5.1). */
+export interface NetworkEntry {
+  seq: number;
+  requestId: string;
+  method: string;
+  url: string;
+  type: string;
+  status?: number;
+  mimeType?: string;
+  requestBody?: string;
+  /** Captured for fetch/XHR JSON and text responses (bounded). */
+  responseBody?: string;
+  blocked?: boolean;
+}
+
 export interface TestTabOptions {
   width?: number;
   height?: number;
@@ -100,6 +115,9 @@ export class TestTab {
   readonly popupsClosed: string[] = [];
   /** Recent console messages and uncaught errors from the page (root target). */
   readonly consoleLog: string[] = [];
+  /** Requests the page made since the tab opened (bounded ring). */
+  readonly networkLog: NetworkEntry[] = [];
+  private networkSeq = 0;
   /** ref → backendDOMNodeId, valid until the next navigation. */
   private readonly refs = new Map<string, number>();
   private readonly refDescriptions = new Map<string, { role: string; name: string }>();
@@ -120,6 +138,7 @@ export class TestTab {
     if (source.tabId !== this.tabId) return;
     const p = (params ?? {}) as Params;
     if (method === "Fetch.requestPaused") void this.handlePaused(p, source.sessionId);
+    else if (!source.sessionId && method.startsWith("Network.")) this.onNetwork(method, p);
     else if (!source.sessionId && method === "Runtime.consoleAPICalled") {
       const args = ((p.args ?? []) as { value?: unknown; description?: string }[]).map((a) => (a.value !== undefined ? String(a.value) : (a.description ?? ""))).join(" ");
       this.pushConsole(`[${String(p.type)}] ${args}`);
@@ -191,6 +210,8 @@ export class TestTab {
       tab.mainFrameId = (await tab.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree")).frameTree.frame.id;
       await tab.send("Page.setLifecycleEventsEnabled", { enabled: true });
       await tab.send("Runtime.enable");
+      // Network events feed network_log (read-only; the Fetch guard still decides what goes out).
+      await tab.send("Network.enable", { maxPostDataSize: 4096 }).catch(() => {});
       // Guard before any page script runs, then pick up OOPIFs and workers paused at start.
       await tab.enableGuard();
       await tab.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
@@ -341,6 +362,38 @@ export class TestTab {
     await this.send("Input.insertText", { text });
   }
 
+  private onNetwork(method: string, p: Params): void {
+    const id = String(p.requestId ?? "");
+    if (method === "Network.requestWillBeSent") {
+      const r = (p.request ?? {}) as { method?: string; url?: string; postData?: string };
+      if (!r.url || r.url.startsWith("data:")) return;
+      this.networkLog.push({ seq: ++this.networkSeq, requestId: id, method: r.method ?? "GET", url: r.url, type: String(p.type ?? ""), requestBody: r.postData?.slice(0, 4000) });
+      if (this.networkLog.length > 500) this.networkLog.splice(0, this.networkLog.length - 500);
+      return;
+    }
+    const entry = [...this.networkLog].reverse().find((e) => e.requestId === id);
+    if (!entry) return;
+    if (method === "Network.responseReceived") {
+      const r = (p.response ?? {}) as { status?: number; mimeType?: string };
+      entry.status = r.status;
+      entry.mimeType = r.mimeType;
+    } else if (method === "Network.loadingFailed") {
+      entry.blocked = String(p.blockedReason ?? p.errorText ?? "").length > 0;
+    } else if (method === "Network.loadingFinished") {
+      const textual = /json|text|javascript|xml/i.test(entry.mimeType ?? "");
+      if ((entry.type === "Fetch" || entry.type === "XHR") && textual) {
+        void this.send<{ body: string; base64Encoded: boolean }>("Network.getResponseBody", { requestId: id }, 5_000)
+          .then((b) => (entry.responseBody = b.base64Encoded ? "<binary>" : b.body.slice(0, 20_000)))
+          .catch(() => {});
+      }
+    }
+  }
+
+  /** The current network sequence number (a mark for network_log / record). */
+  get networkMark(): number {
+    return this.networkSeq;
+  }
+
   private pushConsole(line: string): void {
     this.consoleLog.push(line.slice(0, 500));
     if (this.consoleLog.length > MAX_CONSOLE) this.consoleLog.splice(0, this.consoleLog.length - MAX_CONSOLE);
@@ -400,6 +453,18 @@ export class TestTab {
 
   backendIdForRef(ref: string): number {
     return this.backendIdFor(ref);
+  }
+
+  /** Set (or remove, with null) an attribute on a ref's element, from Riff's isolated world. */
+  async setAttrOnRef(ref: string, name: string, value: string | null): Promise<void> {
+    const contextId = await this.isolatedContext();
+    const { object } = await this.send<{ object: { objectId?: string } }>("DOM.resolveNode", { backendNodeId: this.backendIdFor(ref), executionContextId: contextId });
+    if (!object.objectId) throw new Error(`${ref} is gone`);
+    await this.send("Runtime.callFunctionOn", {
+      objectId: object.objectId,
+      arguments: [{ value: name }, { value }],
+      functionDeclaration: "function (n, v) { const el = this.nodeType === 1 ? this : this.parentElement; if (!el) return; if (v === null) el.removeAttribute(n); else el.setAttribute(n, v); }",
+    });
   }
 
   private backendIdFor(ref: string): number {

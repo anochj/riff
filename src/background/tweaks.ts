@@ -4,11 +4,12 @@
  * The SW is the only writer. Mutations of one tweak are serialized.
  */
 import { draftHash } from "../agent/vfs.ts";
-import { checkTweakCode } from "../checker/index.ts";
+import { draftCodeIssues, versionSinks } from "../checker/draft.ts";
 import type { Fingerprint } from "../heal/fingerprint.ts";
 import { Store, type ActivityRecord, type FingerprintRecord, type TrashRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
 import { droppedAssertions } from "../checker/tests-lock.ts";
-import { capabilityLockViolations, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
+import { approvalNeeded, capabilityLockViolations, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
+import type { TweakExtras } from "../shared/rpc.ts";
 import { jobRecord } from "./jobs.ts";
 import { pageFor } from "./pages.ts";
 import { register, unregister, worldIdFor, wrapBody } from "./registry.ts";
@@ -20,7 +21,11 @@ export interface RawDraft {
   manifest: string;
   code: string;
   tests: string;
+  /** JSON of TweakExtras (v2 workspaces). Part of the tested hash. */
+  extras?: string;
 }
+
+
 
 export async function logActivity(entry: Omit<ActivityRecord, "id" | "at">): Promise<void> {
   await (await db()).put<ActivityRecord>("activity", { ...entry, at: Date.now() });
@@ -88,8 +93,9 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
   if (drafted.id !== job.tweakId) throw new Error(`install refused: this job owns tweak ${job.tweakId}, but the manifest id is ${drafted.id}`);
   const issues = validateManifest(drafted);
   if (issues.length) throw new Error(`install refused: manifest invalid: ${issues.map((i) => `${i.path} ${i.message}`).join("; ")}`);
-  const codeIssues = checkTweakCode(raw.code, { capabilities: drafted.capabilities });
-  if (codeIssues.length) throw new Error(`install refused: tweak.js fails the checker: ${codeIssues.map((i) => i.message).join("; ")}`);
+  const extras = raw.extras ? (JSON.parse(raw.extras) as TweakExtras) : undefined;
+  const codeIssues = draftCodeIssues(drafted, raw.code, extras);
+  if (codeIssues.length) throw new Error(`install refused: the code fails the checker: ${codeIssues.join("; ")}`);
 
   return withTweakLock(drafted.id, async () => {
     const stopped = async () => (await jobRecord(jobId))?.status !== "running";
@@ -105,9 +111,21 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
       const previous = await s.get<VersionRecord>("versions", [before.id, before.version]);
       const dropped = previous ? droppedAssertions(previous.tests, raw.tests) : [];
       if (dropped.length) throw new Error(`install refused: a repair keeps every original assertion: ${dropped.join("; ")}`);
+      // Sink diff (docs/RUNTIME_EXPANSION.md §9.3): an unattended repair of raw-access code may not
+      // start sending data anywhere new. Held for the person instead.
+      if (previous) {
+        const full = drafted.capabilities.includes("full-access");
+        const had = new Set(versionSinks(previous.code, previous.extras, full));
+        const added = versionSinks(raw.code, extras, full).filter((x) => !had.has(x));
+        if (added.length) throw new Error(`install held for the person's OK (capability lock): this repair adds new ways to send data (${added.join(", ")})`);
+      }
     }
+    // Tier 2–3, extra sites and site actions need the person's approval (request_capability).
+    const needs = approvalNeeded(drafted, job.approval, before?.manifest);
+    if (needs.length) throw new Error(`install refused: needs the person's approval first: ${needs.join("; ")}. Call request_capability${job.kind === "repair" ? " (not possible in a repair: keep the installed capabilities)" : ""}.`);
     // Intent and policy are Riff's, not the agent's. They don't affect the tests that passed.
-    const parsed: TweakManifest = { ...drafted, ...ownedFields(job.kind, job.request, before?.manifest) };
+    const parsed: TweakManifest = { ...drafted, ...ownedFields(job.kind, job.request, before?.manifest, job.approval) };
+    if (!parsed.approval) delete parsed.approval;
 
     // Golden fingerprints from the real elements in the test tab (SPEC §10.5).
     const tab = pageFor(jobId);
@@ -141,9 +159,9 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     // The job may have been cancelled while this install waited for the lock or captured
     // fingerprints (the person turned the tweak off mid-repair). Check again before committing.
     if (await stopped()) throw new Error("install refused: the job was stopped");
-    const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, reason, draftHash: testedHash, createdAt: now });
+    const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, ...(extras ? { extras } : {}), reason, draftHash: testedHash, createdAt: now });
     try {
-      await register(saved.manifest, raw.code, await tokenFor(parsed.id));
+      await register(saved.manifest, raw.code, await tokenFor(parsed.id), extras);
     } catch (err) {
       // Keep storage and Chrome in agreement: roll the pointer back if registration fails.
       if (before) await s.put("tweaks", before);
@@ -255,7 +273,7 @@ export async function currentVersion(id: string): Promise<{ tweak: TweakRecord; 
 export function setEnabled(id: string, enabled: boolean, options: { reload?: boolean } = {}): Promise<void> {
   return withTweakLock(id, async () => {
     const { tweak, version } = await currentVersion(id); // fresh read inside the lock
-    if (enabled) await register(version.manifest, version.code, await tokenFor(id));
+    if (enabled) await register(version.manifest, version.code, await tokenFor(id), version.extras);
     else await unregister(id);
     await (await db()).put("tweaks", { ...tweak, enabled, updatedAt: Date.now() });
     await logActivity({ tweakId: id, kind: enabled ? "enable" : "disable", message: enabled ? "turned on" : "turned off" });
@@ -306,7 +324,7 @@ async function restoreLocked(id: string, source: VersionRecord, verb: "undo" | "
   const { tweak } = await currentVersion(id);
   const { version: _old, ...rest } = source;
   const saved = await s.appendVersion({ ...rest, reason: `${verb} to v${source.version}`, restores: source.version, createdAt: Date.now() }, tweak.enabled);
-  if (tweak.enabled) await register(saved.manifest, source.code, await tokenFor(id));
+  if (tweak.enabled) await register(saved.manifest, source.code, await tokenFor(id), source.extras);
   await logActivity({ tweakId: id, kind: verb, message: `back to v${source.version} (now v${saved.version})` });
   await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: source.code, token: await tokenFor(id) } : undefined);
   return saved.version;
@@ -358,7 +376,7 @@ export function restoreTweak(id: string): Promise<void> {
     await s.delete("trash", id);
     if (tweak.enabled) {
       const { version } = await currentVersion(id);
-      await register(version.manifest, version.code, await tokenFor(id));
+      await register(version.manifest, version.code, await tokenFor(id), version.extras);
       await applyToOpenTab(undefined, version.manifest, { code: version.code, token: await tokenFor(id) });
     }
     await logActivity({ tweakId: id, kind: "restore", message: "restored from the trash" });
@@ -379,13 +397,13 @@ export async function purgeTrash(now = Date.now()): Promise<number> {
 }
 
 /** A file with each tweak's current manifest, code and tests (fingerprints are re-captured on import). */
-export async function exportBundle(ids?: string[]): Promise<{ format: "riff/1"; exportedAt: string; tweaks: { manifest: TweakManifest; code: string; tests: string }[] }> {
+export async function exportBundle(ids?: string[]): Promise<{ format: "riff/1"; exportedAt: string; tweaks: { manifest: TweakManifest; code: string; tests: string; extras?: TweakExtras }[] }> {
   const all = await listTweaks();
   const chosen = ids?.length ? all.filter((t) => ids.includes(t.id)) : all;
   const tweaks = [];
   for (const t of chosen) {
     const { version } = await currentVersion(t.id);
-    tweaks.push({ manifest: version.manifest, code: version.code, tests: version.tests });
+    tweaks.push({ manifest: version.manifest, code: version.code, tests: version.tests, ...(version.extras ? { extras: version.extras } : {}) });
   }
   return { format: "riff/1", exportedAt: new Date().toISOString(), tweaks };
 }
@@ -396,7 +414,7 @@ export async function reregisterAll(): Promise<number> {
   for (const t of await listTweaks()) {
     if (!t.enabled) continue;
     const { version } = await currentVersion(t.id);
-    await register(version.manifest, version.code, await tokenFor(t.id));
+    await register(version.manifest, version.code, await tokenFor(t.id), version.extras);
     n++;
   }
   return n;

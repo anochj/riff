@@ -4,7 +4,9 @@
  */
 import type { TweakManifest } from "../shared/manifest.ts";
 import type { RpcHandlers } from "../shared/rpc.ts";
-import { WORLD_CSP, draftKey, guardForMarker, wrapBody } from "./registry.ts";
+import type { TweakExtras } from "../shared/rpc.ts";
+import { WORLD_CSP, draftKey, guardForMarker, wrapBody, wrapHooks, wrapMain } from "./registry.ts";
+import { clearJobDoubles, setDraftManifest } from "./tweak-ops.ts";
 import { runHarnessOp } from "./harness-ops.ts";
 import { jobRecord } from "./jobs.ts";
 import { draftTokenFor } from "./tweaks.ts";
@@ -51,6 +53,7 @@ export function isTestTabOf(jobId: string, tabId: number | undefined): boolean {
 export async function closePage(jobId: string): Promise<void> {
   const tab = tabs.get(jobId);
   tabs.delete(jobId);
+  clearJobDoubles(jobId);
   await unregisterDraft(jobId);
   await tab?.close();
   await setOwned(jobId, undefined);
@@ -110,9 +113,11 @@ export function hasMarker(url: string | undefined, jobId: string): boolean {
 }
 
 /** Register (or update) the draft to run at document_start in this job's marked test tab only. */
-export async function registerDraft(jobId: string, files: { manifest: TweakManifest; code: string }, startUrl: string): Promise<void> {
+export async function registerDraft(jobId: string, files: { manifest: TweakManifest; code: string; extras?: TweakExtras }, startUrl: string): Promise<void> {
   const worldId = draftWorldId(files.manifest.id);
+  setDraftManifest(jobId, files.manifest);
   await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
+  await registerDraftMain(jobId, files, startUrl);
   const script: chrome.userScripts.RegisteredUserScript = {
     id: draftScriptId(jobId),
     matches: [`${new URL(startUrl).origin}/*`],
@@ -131,14 +136,33 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
 }
 
 export async function unregisterDraft(jobId: string): Promise<void> {
-  await chrome.userScripts.unregister({ ids: [draftScriptId(jobId)] }).catch(() => {});
+  await chrome.userScripts.unregister({ ids: [draftScriptId(jobId), `${draftScriptId(jobId)}-hooks`, `${draftScriptId(jobId)}-main`] }).catch(() => {});
+}
+
+/** hooks.js (document_start) and main.js run in the page's world in the test tab too, behind the marker. */
+async function registerDraftMain(jobId: string, files: { manifest: TweakManifest; extras?: TweakExtras }, startUrl: string): Promise<void> {
+  const caps = new Set(files.manifest.capabilities ?? []);
+  const base = { matches: [`${new URL(startUrl).origin}/*`], allFrames: false, world: "MAIN" as chrome.userScripts.ExecutionWorld };
+  const wanted: chrome.userScripts.RegisteredUserScript[] = [];
+  if ((caps.has("page-hook") || caps.has("main-world-bridge")) && files.extras?.hooks?.trim())
+    wanted.push({ ...base, id: `${draftScriptId(jobId)}-hooks`, runAt: "document_start", js: [{ file: "hooks-runtime.js" }, { code: guardForMarker(wrapHooks(files.manifest.id, files.extras.hooks), TEST_MARKER, shortId(jobId)) }] });
+  if (caps.has("full-access") && files.extras?.main?.trim())
+    wanted.push({ ...base, id: `${draftScriptId(jobId)}-main`, runAt: files.manifest.runAt, js: [{ code: guardForMarker(wrapMain(files.manifest.id, files.extras.main), TEST_MARKER, shortId(jobId)) }] });
+  const ids = [`${draftScriptId(jobId)}-hooks`, `${draftScriptId(jobId)}-main`];
+  const existing = new Set((await chrome.userScripts.getScripts({ ids })).map((x) => x.id));
+  const stale = ids.filter((id) => existing.has(id) && !wanted.some((w) => w.id === id));
+  if (stale.length) await chrome.userScripts.unregister({ ids: stale });
+  const update = wanted.filter((w) => existing.has(w.id));
+  const add = wanted.filter((w) => !existing.has(w.id));
+  if (update.length) await chrome.userScripts.update(update);
+  if (add.length) await chrome.userScripts.register(add);
 }
 
 /**
  * Load `url` in the test tab with the draft running: registered at document_start when the URL
  * carries the marker, otherwise (or for child frames with allFrames) injected after load.
  */
-export async function loadWithDraft(jobId: string, tab: TestTab, files: { manifest: TweakManifest; code: string }, url: string, startUrl: string): Promise<void> {
+export async function loadWithDraft(jobId: string, tab: TestTab, files: { manifest: TweakManifest; code: string; extras?: TweakExtras }, url: string, startUrl: string): Promise<void> {
   await registerDraft(jobId, files, startUrl);
   tab.consoleLog.length = 0;
   await tab.navigate(markUrl(url, jobId));
@@ -256,7 +280,7 @@ export const pageHandlers: Pick<
     await tab.navigate(markUrl(target, jobId));
     return {};
   },
-  "page.probe": async ({ jobId, manifest, code }) => ({
+  "page.probe": async ({ jobId, manifest, code }) => (setDraftManifest(jobId, { ...manifest, capabilities: ["dom.read"] }), {
     // The gate has already run the checker in probe mode on `code`. Probes are read-only: whatever the
     // draft asks for, they run with dom.read only, so handle.click() and friends refuse (M1 review).
     result: await executeInWorld(pageFor(jobId), `riff-probe-${jobId.slice(0, 12)}`, { ...manifest, capabilities: ["dom.read"] }, code, draftTokenFor(jobId, manifest.id)),

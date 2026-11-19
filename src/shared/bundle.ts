@@ -1,0 +1,125 @@
+/**
+ * Multi-file tweaks (docs/RUNTIME_EXPANSION.md §3.1): tweak.js (and parts, background.js) may import
+ * from ./lib/<name>.js and riff:<lib>. This turns an entry plus its modules into one body the
+ * runtime evaluates in the compartment. Modules run once each, in dependency order.
+ */
+import { parse, type Node } from "acorn";
+
+type AnyNode = Node & Record<string, any>;
+
+export class BundleError extends Error {
+  constructor(
+    readonly file: string,
+    message: string,
+  ) {
+    super(`${file}: ${message}`);
+  }
+}
+
+interface Rewritten {
+  code: string;
+  imports: string[];
+}
+
+function rewrite(file: string, source: string, isEntry: boolean): Rewritten {
+  let ast: AnyNode;
+  try {
+    ast = parse(source, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }) as AnyNode;
+  } catch (err) {
+    throw new BundleError(file, `syntax error: ${(err as Error).message}`);
+  }
+  const edits: { start: number; end: number; text: string }[] = [];
+  const imports: string[] = [];
+  const exported: string[] = [];
+  const modRef = (src: string) => (src.startsWith("riff:") ? `libs[${JSON.stringify(src.slice(5))}]` : `__mods[${JSON.stringify(src)}]`);
+  for (const node of ast.body as AnyNode[]) {
+    if (node.type === "ImportDeclaration") {
+      const src = String(node.source.value);
+      if (!src.startsWith("riff:")) imports.push(src);
+      const parts: string[] = [];
+      for (const s of node.specifiers as AnyNode[]) {
+        if (s.type === "ImportNamespaceSpecifier") parts.push(`const ${s.local.name} = ${modRef(src)};`);
+        else if (s.type === "ImportDefaultSpecifier") parts.push(`const ${s.local.name} = ${modRef(src)}.default;`);
+        else parts.push(`const ${s.local.name} = ${modRef(src)}[${JSON.stringify(s.imported.name ?? s.imported.value)}];`);
+      }
+      edits.push({ start: node.start, end: node.end, text: parts.join(" ") });
+    } else if (node.type === "ExportNamedDeclaration") {
+      if (node.source) throw new BundleError(file, "re-exports (export … from) are not supported");
+      if (node.declaration) {
+        const d = node.declaration as AnyNode;
+        if (d.type === "VariableDeclaration") for (const decl of d.declarations) collectNames(decl.id, exported);
+        else if (d.id) exported.push(d.id.name);
+        edits.push({ start: node.start, end: d.start, text: "" });
+      } else {
+        const pairs = (node.specifiers as AnyNode[]).map((s) => `${JSON.stringify(s.exported.name ?? s.exported.value)}: ${s.local.name}`);
+        exported.push(...pairs.map((p) => `@${p}`));
+        edits.push({ start: node.start, end: node.end, text: "" });
+      }
+    } else if (node.type === "ExportDefaultDeclaration") {
+      const d = node.declaration as AnyNode;
+      if ((d.type === "FunctionDeclaration" || d.type === "ClassDeclaration") && d.id) {
+        edits.push({ start: node.start, end: d.start, text: "" });
+        exported.push(`@"default": ${d.id.name}`);
+      } else {
+        edits.push({ start: node.start, end: d.start, text: "const __default = " });
+        if (source[node.end - 1] !== ";") edits.push({ start: node.end, end: node.end, text: ";" });
+        exported.push(`@"default": __default`);
+      }
+    } else if (node.type === "ExportAllDeclaration") {
+      throw new BundleError(file, "export * is not supported");
+    }
+  }
+  let code = source;
+  for (const e of edits.sort((a, b) => b.start - a.start)) code = code.slice(0, e.start) + e.text + code.slice(e.end);
+  if (!isEntry) {
+    const fields = exported.map((n) => (n.startsWith("@") ? n.slice(1) : n));
+    code = `${code}\nreturn Object.freeze({ ${fields.join(", ")} });`;
+  }
+  return { code, imports };
+}
+
+function collectNames(p: AnyNode, out: string[]): void {
+  if (!p) return;
+  if (p.type === "Identifier") out.push(p.name);
+  else if (p.type === "ObjectPattern") for (const prop of p.properties) collectNames(prop.type === "RestElement" ? prop.argument : prop.value, out);
+  else if (p.type === "ArrayPattern") for (const e of p.elements) collectNames(e, out);
+  else if (p.type === "AssignmentPattern") collectNames(p.left, out);
+  else if (p.type === "RestElement") collectNames(p.argument, out);
+}
+
+/**
+ * Bundle `entry` (a file name like "tweak.js") with the ./lib modules it reaches.
+ * `files` maps names relative to the tweak directory ("lib/a.js") to their source.
+ * Returns the source unchanged when it has no imports or exports.
+ */
+export function bundle(entry: string, files: Record<string, string>): string {
+  const source = files[entry];
+  if (source === undefined) throw new BundleError(entry, "missing");
+  if (!/\b(import|export)\b/.test(source)) return source;
+  const order: string[] = [];
+  const done = new Map<string, Rewritten>();
+  const visiting = new Set<string>();
+  const visit = (spec: string, from: string) => {
+    const name = spec.replace(/^\.\//, "");
+    if (done.has(name)) return;
+    if (visiting.has(name)) throw new BundleError(from, `import cycle through ${spec}`);
+    const src = files[name];
+    if (src === undefined) throw new BundleError(from, `cannot find ${spec} (write it as ${name})`);
+    visiting.add(name);
+    const r = rewrite(name, src, false);
+    for (const dep of r.imports) visit(dep, name);
+    visiting.delete(name);
+    done.set(name, r);
+    order.push(name);
+  };
+  const main = rewrite(entry, source, true);
+  for (const dep of main.imports) visit(dep, entry);
+  if (!order.length && main.code === source) return source;
+  const modules = order.map((name) => `__mods[${JSON.stringify(`./${name}`)}] = (() => {\n${done.get(name)!.code}\n})();`).join("\n");
+  return `const __mods = {};\n${modules}\n${main.code}`;
+}
+
+/** Module files of a tweak workspace, relative to its directory. */
+export function moduleFiles(all: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(all).filter(([k]) => /^lib\/[A-Za-z0-9_-]+\.js$/.test(k)));
+}

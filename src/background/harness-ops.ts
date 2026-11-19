@@ -2,13 +2,14 @@
  * Service-worker side of the test harness (SPEC §9.1). The sandboxed harness iframe turns
  * tests.js calls into ops; the agent host forwards them here for the job's test tab.
  */
-import { DESTRUCTIVE_RE } from "../agent/gate.ts";
+import { DESTRUCTIVE_RE } from "../shared/destructive.ts";
 import type { Postcondition, TweakManifest } from "../shared/manifest.ts";
 import type { TweakFiles } from "../shared/rpc.ts";
 import { jobRecord } from "./jobs.ts";
 import { loadWithDraft, pageFor } from "./pages.ts";
 import { fingerprintsFor } from "./tweaks.ts";
 import type { ElementState, TestTab } from "./test-tab.ts";
+import { resetSpies, setMocks, spiesFor, type Mocks } from "./tweak-ops.ts";
 
 export type HarnessTarget = { kind: "anchor"; id: string } | { kind: "ref"; ref: string } | { kind: "tweak" };
 
@@ -21,7 +22,9 @@ export type HarnessOp =
   | { op: "press"; key: string; hold?: number }
   | { op: "state"; target: HarnessTarget; style?: string[] }
   | { op: "errors" }
-  | { op: "postcondition"; actionId: string };
+  | { op: "postcondition"; actionId: string }
+  | { op: "mocks"; mocks: Partial<Mocks> }
+  | { op: "calls" };
 
 export type TargetState = ({ exists: true; matchedBy?: string } & ElementState) | { exists: false };
 
@@ -98,7 +101,13 @@ export async function runHarnessOp(jobId: string, files: TweakFiles, op: Harness
   const startUrl = job.startUrl;
   const { manifest } = files;
   switch (op.op) {
+    case "mocks":
+      setMocks(jobId, op.mocks ?? {});
+      return null;
+    case "calls":
+      return spiesFor(jobId);
     case "reset": {
+      resetSpies(jobId);
       // Fresh page + fresh draft for every test, registered at document_start like an installed tweak.
       const current = (await chrome.tabs.get(tab.tabId)).url;
       await loadWithDraft(jobId, tab, files, current && sameOriginAs(current, startUrl) ? current : startUrl, startUrl);

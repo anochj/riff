@@ -1,15 +1,22 @@
 /**
- * Code checker for tweak bodies (SPEC §8). A lint + policy gate, not the security
- * boundary on its own: it is one of the layers in SPEC §7.3.
+ * Code checker (SPEC §8, v2 in docs/RUNTIME_EXPANSION.md §2.1).
+ *
+ * - tweak / probe code runs in an SES Compartment, which is the sandbox boundary. The checker is a
+ *   lint + policy gate: names must be declared, runtime functions need their capability, `ask`
+ *   instructions must be literals, imports only from ./lib or riff:, no dynamic import/debugger.
+ * - tests.js runs in the sandboxed harness without SES, so the strict v1 rules still apply there.
  */
 import { parse, type Node } from "acorn";
 import { fullAncestor } from "acorn-walk";
-import type { Capability } from "../shared/manifest.ts";
+import { LIBS, type Capability } from "../shared/manifest.ts";
 import {
   ALLOWED_BUILTINS,
   BANNED_PROPERTIES,
+  FULL_ACCESS_GLOBALS,
   OBJECT_ALLOWED_MEMBERS,
   RUNTIME_FUNCTIONS,
+  TESTS_BUILTINS,
+  normalizeCapabilities,
   type RuntimeFunctionName,
 } from "../shared/runtime-api.ts";
 
@@ -22,8 +29,8 @@ export interface CheckIssue {
 
 export interface CheckOptions {
   capabilities: readonly Capability[];
-  /** "tweak" for tweak.js; "probe" for read-only eval_in_page snippets; "tests" for tests.js. */
-  mode?: "tweak" | "probe" | "tests";
+  /** "tweak" for tweak.js and its modules; "probe" for read-only eval_in_page snippets; "tests" for tests.js; "hooks" for hooks.js (MAIN world). */
+  mode?: "tweak" | "probe" | "tests" | "hooks";
 }
 
 const PREFIX = '(async function __riffBody() {"use strict";\n';
@@ -31,24 +38,37 @@ const SUFFIX = "\n})";
 const BANNED = new Set<string>(BANNED_PROPERTIES);
 const OBJECT_MEMBERS = new Set<string>(OBJECT_ALLOWED_MEMBERS);
 
-// Minimal structural types for the ESTree nodes we inspect.
+/** What hooks.js functions may reference: their arguments, plain JS, and the hook helpers. */
+const HOOKS_GLOBALS = ["hook", "emit", "log", "JSON", "Math", "Date", "Number", "String", "Boolean", "Array", "Object", "Map", "Set", "RegExp", "Promise", "Error", "URL", "URLSearchParams", "undefined", "NaN", "Infinity", "parseInt", "parseFloat", "isNaN", "isFinite"] as const;
+
 type AnyNode = Node & Record<string, any>;
+
+function parseCode(code: string, mode: NonNullable<CheckOptions["mode"]>): { ast: AnyNode; lineOffset: number } | CheckIssue {
+  try {
+    if (mode === "tests") {
+      return { ast: parse(PREFIX + code + SUFFIX, { ecmaVersion: "latest", sourceType: "script", locations: true }) as AnyNode, lineOffset: 1 };
+    }
+    // Modules are strict; top-level return/await are allowed (the runtime wraps bodies in an async function).
+    return { ast: parse(code, { ecmaVersion: "latest", sourceType: "module", locations: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }) as AnyNode, lineOffset: 0 };
+  } catch (err) {
+    const e = err as SyntaxError & { loc?: { line: number; column: number } };
+    const offset = mode === "tests" ? 1 : 0;
+    return { line: Math.max(1, (e.loc?.line ?? 1 + offset) - offset), column: (e.loc?.column ?? 0) + 1, message: `syntax error: ${e.message.replace(/\s*\(\d+:\d+\)$/, "")}` };
+  }
+}
 
 export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[] {
   const mode = options.mode ?? "tweak";
+  const strict = mode === "tests"; // v1 rules: no SES in the harness
+  const caps = normalizeCapabilities(options.capabilities);
   const issues: CheckIssue[] = [];
+  const parsed = parseCode(code, mode);
+  if ("message" in parsed) return [parsed];
+  const { ast, lineOffset } = parsed;
   const at = (node: AnyNode, message: string, suggestion?: string) => {
-    const loc = node.loc?.start ?? { line: 2, column: 0 };
-    issues.push({ line: Math.max(1, loc.line - 1), column: loc.column + 1, message, ...(suggestion ? { suggestion } : {}) });
+    const loc = node.loc?.start ?? { line: 1 + lineOffset, column: 0 };
+    issues.push({ line: Math.max(1, loc.line - lineOffset), column: loc.column + 1, message, ...(suggestion ? { suggestion } : {}) });
   };
-
-  let ast: AnyNode;
-  try {
-    ast = parse(PREFIX + code + SUFFIX, { ecmaVersion: "latest", sourceType: "script", locations: true }) as AnyNode;
-  } catch (err) {
-    const e = err as SyntaxError & { loc?: { line: number; column: number } };
-    return [{ line: Math.max(1, (e.loc?.line ?? 2) - 1), column: (e.loc?.column ?? 0) + 1, message: `syntax error: ${e.message.replace(/\s*\(\d+:\d+\)$/, "")}` }];
-  }
 
   // 1. Lexical scopes (strict mode): a declaration only covers its own scope. A flat "declared
   //    anywhere" set let `function f(chrome) {}` unlock the global `chrome` elsewhere (M1 review).
@@ -61,14 +81,13 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
   const isFunction = (n: AnyNode) => n.type === "FunctionDeclaration" || n.type === "FunctionExpression" || n.type === "ArrowFunctionExpression";
   const isBlock = (n: AnyNode) =>
     isFunction(n) || ["Program", "BlockStatement", "ForStatement", "ForInStatement", "ForOfStatement", "SwitchStatement", "CatchClause", "StaticBlock"].includes(n.type);
-  /** Nearest enclosing scope node, excluding `self` (ancestors end with the node itself). */
   const nearest = (ancestors: AnyNode[], pred: (n: AnyNode) => boolean, skipSelf = true) => {
     for (let i = ancestors.length - (skipSelf ? 2 : 1); i >= 0; i--) if (pred(ancestors[i]!)) return ancestors[i]!;
     return ancestors[0]!;
   };
   const declareName = (id: AnyNode, scope: AnyNode) => {
-    // The wrapper binds runtime names with const; redeclaring one is a SyntaxError at injection time.
-    if (mode !== "tests" && Object.hasOwn(RUNTIME_FUNCTIONS, id.name)) at(id, `\`${id.name}\` is a runtime function; pick another name`);
+    // Runtime names are compartment globals; shadowing one is legal JS but always a mistake here.
+    if (mode !== "tests" && mode !== "hooks" && Object.hasOwn(RUNTIME_FUNCTIONS, id.name)) at(id, `\`${id.name}\` is a runtime function; pick another name`);
     scopeOf(scope).add(id.name);
   };
   const declarePattern = (p: AnyNode | null | undefined, scope: AnyNode): void => {
@@ -89,7 +108,6 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         break;
       }
       case "FunctionDeclaration":
-        // Strict mode: function declarations are block-scoped.
         if (node.id) declareName(node.id, nearest(ancestors, isBlock));
         for (const p of node.params) declarePattern(p, node);
         break;
@@ -109,22 +127,30 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
       case "CatchClause":
         declarePattern(node.param, node);
         break;
+      case "ImportDeclaration":
+        for (const s of node.specifiers) scopeOf(ancestors[0]!).add(s.local.name);
+        break;
     }
   });
   const declaredAt = (name: string, ancestors: AnyNode[]) => ancestors.some((a) => scopes.get(a)?.has(name));
   const allDeclared = new Set([...scopes.values()].flatMap((s) => [...s]));
 
-  // 2. Names the body may use.
+  // 2. Names the code may use.
   const runtimeAllowed = new Set<string>();
   const runtimeDenied = new Map<string, string>();
-  for (const [name, info] of Object.entries(RUNTIME_FUNCTIONS) as [RuntimeFunctionName, (typeof RUNTIME_FUNCTIONS)[RuntimeFunctionName]][]) {
-    if (mode === "tests") runtimeDenied.set(name, "is a runtime function; tests use the page/anchor/tweak helpers from the test context");
-    else if (mode === "probe" && !info.probe) runtimeDenied.set(name, "not available in read-only probes");
-    else if (info.capability && !options.capabilities.includes(info.capability)) runtimeDenied.set(name, `requires the "${info.capability}" capability`);
-    else runtimeAllowed.add(name);
+  if (mode !== "hooks") {
+    for (const [name, info] of Object.entries(RUNTIME_FUNCTIONS) as [RuntimeFunctionName, (typeof RUNTIME_FUNCTIONS)[RuntimeFunctionName]][]) {
+      if (mode === "tests") runtimeDenied.set(name, "is a runtime function; tests use the page/anchor/tweak helpers from the test context");
+      else if (mode === "probe" && !info.probe) runtimeDenied.set(name, "not available in read-only probes");
+      else if (info.capability && !caps.has(info.capability)) runtimeDenied.set(name, `requires the "${info.capability}" capability`);
+      else runtimeAllowed.add(name);
+    }
   }
-  const builtins = new Set<string>(mode === "tests" ? [...ALLOWED_BUILTINS, "test", "expect"] : ALLOWED_BUILTINS);
+  const builtins = new Set<string>(
+    mode === "tests" ? [...TESTS_BUILTINS, "test", "expect", "mock"] : mode === "hooks" ? HOOKS_GLOBALS : [...ALLOWED_BUILTINS, ...(caps.has("full-access") && mode === "tweak" ? FULL_ACCESS_GLOBALS : [])],
+  );
   const known = [...allDeclared, ...runtimeAllowed, ...builtins];
+  const fullAccessHint = new Set<string>(mode === "tweak" ? FULL_ACCESS_GLOBALS : []);
 
   fullAncestor(ast, (node: AnyNode, _state: unknown, ancestors: AnyNode[]) => {
     switch (node.type) {
@@ -137,9 +163,11 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         if (runtimeAllowed.has(name) || builtins.has(name) || local) return;
         const denied = runtimeDenied.get(name);
         if (denied) return at(node, `\`${name}\` ${denied}`);
+        if (fullAccessHint.has(name) && !caps.has("full-access")) return at(node, `\`${name}\` is not available in tweaks`, "use the runtime ($, page, el…); raw DOM needs full access (request_capability)");
         return at(node, `\`${name}\` is not available in tweaks`, closest(name, known));
       }
       case "MemberExpression": {
+        if (!strict) return;
         const prop = node.property as AnyNode;
         if (!node.computed) {
           if (BANNED.has(prop.name)) at(prop, `property \`${prop.name}\` is not allowed`);
@@ -155,24 +183,22 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
       }
       case "AssignmentExpression":
       case "UpdateExpression": {
-        // Built-ins are frozen, but their global bindings could be replaced (`Promise = …`), also
-        // through destructuring (`({ expect } = …)`, `[Promise] = …`; Codex review).
+        // Global bindings could be replaced (`Promise = …`), also through destructuring (Codex review).
         const target = (node.type === "AssignmentExpression" ? node.left : node.argument) as AnyNode;
         for (const id of assignedIdentifiers(target)) if (!declaredAt(id.name, ancestors)) at(id, `cannot assign to \`${id.name}\`; declare your own variable`);
         return;
       }
       case "ForInStatement":
       case "ForOfStatement": {
-        // `for (x of …)` without let/const assigns to x.
         if (node.left.type === "VariableDeclaration") return;
         for (const id of assignedIdentifiers(node.left)) if (!declaredAt(id.name, ancestors)) at(id, `cannot assign to \`${id.name}\`; declare your own variable`);
         return;
       }
       case "Literal":
-        if (typeof node.value === "string" && BANNED.has(node.value)) at(node, `string \`${node.value}\` is not allowed`);
+        if (strict && typeof node.value === "string" && BANNED.has(node.value)) at(node, `string \`${node.value}\` is not allowed`);
         return;
       case "TemplateElement":
-        for (const banned of BANNED) if ((node.value?.cooked ?? "").includes(banned)) at(node, `string containing \`${banned}\` is not allowed`);
+        if (strict) for (const banned of BANNED) if ((node.value?.cooked ?? "").includes(banned)) at(node, `string containing \`${banned}\` is not allowed`);
         return;
       case "ImportExpression":
         return at(node, "dynamic import() is not allowed");
@@ -181,17 +207,35 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         return;
       case "DebuggerStatement":
         return at(node, "debugger statements are not allowed");
+      case "ImportDeclaration": {
+        const src = String(node.source.value);
+        if (mode !== "tweak") return at(node, "imports are only allowed in tweak files");
+        if (!/^\.\/lib\/[A-Za-z0-9_-]+\.js$/.test(src) && !src.startsWith("riff:")) at(node.source, `import from "./lib/<name>.js" or "riff:<lib>", not ${JSON.stringify(src)}`);
+        if (src.startsWith("riff:") && !(LIBS as readonly string[]).includes(src.slice(5))) at(node.source, `unknown lib ${src}; available: ${LIBS.map((l) => `riff:${l}`).join(", ")}`);
+        return;
+      }
+      case "ExportAllDeclaration":
+        return at(node, "export * is not supported; export names explicitly");
+      case "CallExpression": {
+        // ask(): the instruction is fixed at build time, so page text can't change the task.
+        if (node.callee.type === "Identifier" && node.callee.name === "ask" && !declaredAt("ask", ancestors)) {
+          const first = node.arguments[0] as AnyNode | undefined;
+          const literal = first && ((first.type === "Literal" && typeof first.value === "string") || (first.type === "TemplateLiteral" && first.expressions.length === 0));
+          if (!literal) at(node, "ask()'s instruction must be a string literal; pass page data as the second argument");
+        }
+        return;
+      }
       case "Property":
       case "MethodDefinition":
       case "PropertyDefinition": {
+        if (!strict) return;
         const key = node.key as AnyNode;
         const keyName = node.computed ? (key?.type === "Literal" ? key.value : undefined) : (key?.name ?? key?.value);
         if (typeof keyName === "string" && BANNED.has(keyName)) at(key, `property \`${keyName}\` is not allowed`);
         return;
       }
       case "ObjectPattern":
-        // acorn-walk doesn't visit a pattern's Property nodes, so check them here. Destructuring with
-        // a computed key reads a property, like `a[k]` (M1 review: it recovered Function).
+        if (!strict) return;
         for (const prop of node.properties as AnyNode[]) {
           if (prop.type !== "Property") continue;
           const key = prop.key as AnyNode;
@@ -206,6 +250,61 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
   return dedupe(issues);
 }
 
+// ── Sinks (docs/RUNTIME_EXPANSION.md §9.3) ──────────────────────────────────
+
+const SINK_CALLS = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "open", "submit", "requestSubmit", "postMessage", "insertAdjacentHTML", "write", "writeln", "dispatchEvent", "importScripts", "setHTMLUnsafe"]);
+const SINK_PROPS = new Set(["src", "srcset", "href", "action", "formAction", "srcdoc", "innerHTML", "outerHTML", "data", "poster", "location"]);
+const SINK_NAMES = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "location", "open"]);
+
+/**
+ * The data sinks a piece of code uses: network and navigation calls, URL/HTML property writes,
+ * references to `location`, and "dynamic" for computed access on window/document. A repair that
+ * adds a sink to a full-access tweak is held for the person (it could leak data).
+ */
+export function extractSinks(code: string): string[] {
+  let ast: AnyNode;
+  try {
+    ast = parse(code, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }) as AnyNode;
+  } catch {
+    return ["unparseable"];
+  }
+  const out = new Set<string>();
+  fullAncestor(ast, (node: AnyNode, _s: unknown, ancestors: AnyNode[]) => {
+    const parent = ancestors[ancestors.length - 2];
+    switch (node.type) {
+      case "CallExpression":
+      case "NewExpression": {
+        const c = node.callee as AnyNode;
+        const name = c.type === "Identifier" ? c.name : c.type === "MemberExpression" && !c.computed ? c.property.name : undefined;
+        if (name && SINK_CALLS.has(name)) out.add(`call:${name}`);
+        return;
+      }
+      case "AssignmentExpression": {
+        const t = node.left as AnyNode;
+        if (t.type === "MemberExpression") {
+          const prop = t.computed ? (t.property.type === "Literal" ? String(t.property.value) : undefined) : t.property.name;
+          if (prop && SINK_PROPS.has(prop)) out.add(`write:${prop}`);
+        } else if (t.type === "Identifier" && t.name === "location") out.add("write:location");
+        return;
+      }
+      case "Identifier":
+        if (SINK_NAMES.has(node.name) && !(parent?.type === "MemberExpression" && parent.property === node && !parent.computed) && !(parent?.type === "Property" && parent.key === node)) out.add(`ref:${node.name}`);
+        return;
+      case "MemberExpression":
+        if (node.computed && node.property.type !== "Literal" && node.object.type === "Identifier" && ["window", "document", "globalThis", "self"].includes(node.object.name)) out.add("dynamic");
+        return;
+    }
+  });
+  // setAttribute("src" | "href" | …, …) is a write too.
+  fullAncestor(ast, (node: AnyNode) => {
+    if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression" || node.callee.computed || node.callee.property.name !== "setAttribute") return;
+    const first = node.arguments[0] as AnyNode | undefined;
+    if (first?.type === "Literal" && SINK_PROPS.has(String(first.value).toLowerCase() === "formaction" ? "formAction" : String(first.value))) out.add(`write:${String(first.value)}`);
+    else if (first && first.type !== "Literal") out.add("dynamic");
+  });
+  return [...out].sort();
+}
+
 function dedupe(issues: CheckIssue[]): CheckIssue[] {
   const seen = new Set<string>();
   return issues.filter((i) => {
@@ -216,7 +315,6 @@ function dedupe(issues: CheckIssue[]): CheckIssue[] {
   });
 }
 
-/** Closest known name by edit distance, as a "did you mean" hint. */
 /** Identifiers an assignment target writes to: `a`, `{ a, b: c }`, `[a, ...b]`, `{ a = 1 }`. Member targets write no binding. */
 export function assignedIdentifiers(target: AnyNode | null | undefined): AnyNode[] {
   if (!target) return [];
@@ -230,6 +328,7 @@ export function assignedIdentifiers(target: AnyNode | null | undefined): AnyNode
   }
 }
 
+/** Closest known name by edit distance, as a "did you mean" hint. */
 export function closest(name: string, candidates: readonly string[]): string | undefined {
   let best: string | undefined;
   let bestDistance = Math.max(2, Math.floor(name.length / 3)) + 1;

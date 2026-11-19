@@ -1,23 +1,43 @@
 /**
- * Tweak registration with chrome.userScripts (SPEC §6.3–6.4). One worldId per tweak,
- * each with a locked-down CSP and messaging enabled for health events.
+ * Tweak registration with chrome.userScripts (SPEC §6.3–6.4, v2 §3). One worldId per tweak with a
+ * locked-down CSP and messaging enabled. A v2 tweak may register several scripts:
+ *   riff-<id>              tweak.js on the primary site (USER_SCRIPT world)
+ *   riff-<id>-part-<part>  each extra site part (same world id)
+ *   riff-<id>-hooks        hooks.js in the page's world, document_start (page-hook)
+ *   riff-<id>-main         main.js in the page's world (full-access)
  */
 import type { TweakManifest } from "../shared/manifest.ts";
+import type { TweakExtras } from "../shared/rpc.ts";
 
-/** SPEC §7.3 layer 3. No unsafe-eval: string timers and Function() fail even past the checker. */
-export const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'";
+/**
+ * SPEC §7.3 layer 3, v2: 'unsafe-eval' lets the SES Compartment evaluate the body; the world still
+ * has no network (connect-src 'none'), so `net` goes through the service worker.
+ */
+export const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'self' 'unsafe-eval'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'";
 
 export const worldIdFor = (tweakId: string) => `riff-${tweakId}`;
 export const scriptIdFor = (tweakId: string) => `riff-${tweakId}`;
+const partScriptId = (tweakId: string, part: string) => `riff-${tweakId}-part-${part}`;
+const hooksScriptId = (tweakId: string) => `riff-${tweakId}-hooks`;
+const mainScriptId = (tweakId: string) => `riff-${tweakId}-main`;
 
-/** Wrap a body so the runtime can boot it with capability-scoped globals. */
 /**
- * Wrap a body so the runtime can boot it with capability-scoped globals. `token` is this tweak's
- * credential for runtime → service-worker messages; it lives only in this world's code.
+ * Wrap a body so the runtime can boot it in its compartment. `token` is this tweak's credential for
+ * runtime → service-worker messages; it lives only in the runtime's closure, never in tweak code.
  */
-export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string): string {
-  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft });
-  return `globalThis.__riff?.boot(${header}, async function (riff) {\n"use strict";\nconst { ${runtimeParamList()} } = riff;\n${body}\n});`;
+export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string, part?: string): string {
+  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft, part });
+  return `globalThis.__riff?.boot(${header}, ${JSON.stringify(body)});`;
+}
+
+/** hooks.js runs in the page's world with only hook, emit and log (src/runtime/hooks-main.ts). */
+export function wrapHooks(tweakId: string, source: string): string {
+  return `globalThis.__riffHooks?.install(${JSON.stringify({ id: tweakId, channel: `riff-hook:${tweakId}` })}, function (hook, emit, log) {\n"use strict";\n${source}\n});`;
+}
+
+/** main.js (full access) runs in the page's world as-is; errors stay inside it. */
+export function wrapMain(tweakId: string, source: string): string {
+  return `(() => { try {\n${source}\n} catch (e) { console.debug(${JSON.stringify(`[riff ${tweakId} main]`)}, e); } })();`;
 }
 
 /**
@@ -43,11 +63,6 @@ export function guardForMarker(code: string, name: string, value: string): strin
   return `if (new URLSearchParams(location.search).get(${JSON.stringify(name)}) === ${JSON.stringify(value)}) {\n${code}\n}`;
 }
 
-function runtimeParamList(): string {
-  // Destructured from the capability-scoped object the runtime passes in; missing ones are undefined.
-  return ["find", "findAll", "onNavigate", "onAppear", "wait", "every", "debounce", "cleanup", "log", "url", "act", "onKey", "addStyle", "hide", "show", "ui", "media", "store", "bridge"].join(", ");
-}
-
 /** chrome.userScripts is undefined until the user enables "Allow User Scripts" (Chrome 138+). */
 export async function userScriptsAvailable(): Promise<boolean> {
   try {
@@ -58,26 +73,62 @@ export async function userScriptsAvailable(): Promise<boolean> {
   }
 }
 
-export async function register(manifest: TweakManifest, body: string, token: string): Promise<void> {
+/** Every script a tweak (version) needs. */
+export function scriptsFor(manifest: TweakManifest, body: string, token: string, extras: TweakExtras = {}): chrome.userScripts.RegisteredUserScript[] {
+  const worldId = worldIdFor(manifest.id);
+  const caps = new Set(manifest.capabilities ?? []);
+  const scripts: chrome.userScripts.RegisteredUserScript[] = [
+    {
+      id: scriptIdFor(manifest.id),
+      matches: manifest.matches,
+      excludeMatches: manifest.excludeMatches,
+      allFrames: manifest.allFrames,
+      // Always document_start so the runtime's key dispatcher precedes page scripts; the runtime
+      // itself waits for manifest.runAt before running the body.
+      runAt: "document_start",
+      world: "USER_SCRIPT",
+      worldId,
+      js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token) }],
+    },
+  ];
+  for (const part of manifest.parts ?? []) {
+    const code = extras.parts?.[part.id];
+    if (code === undefined) continue;
+    scripts.push({
+      id: partScriptId(manifest.id, part.id),
+      matches: part.matches,
+      excludeMatches: part.excludeMatches,
+      allFrames: false,
+      runAt: "document_start",
+      world: "USER_SCRIPT",
+      worldId,
+      js: [{ file: "runtime.js" }, { code: wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id) }],
+    });
+  }
+  const everywhere = [...manifest.matches, ...(manifest.parts ?? []).flatMap((p) => p.matches)];
+  if ((caps.has("page-hook") || caps.has("main-world-bridge")) && extras.hooks?.trim()) {
+    scripts.push({ id: hooksScriptId(manifest.id), matches: everywhere, allFrames: manifest.allFrames, runAt: "document_start", world: "MAIN", js: [{ file: "hooks-runtime.js" }, { code: wrapHooks(manifest.id, extras.hooks) }] });
+  }
+  if (caps.has("full-access") && extras.main?.trim()) {
+    scripts.push({ id: mainScriptId(manifest.id), matches: manifest.matches, allFrames: manifest.allFrames, runAt: manifest.runAt, world: "MAIN", js: [{ code: wrapMain(manifest.id, extras.main) }] });
+  }
+  return scripts;
+}
+
+export async function register(manifest: TweakManifest, body: string, token: string, extras?: TweakExtras): Promise<void> {
   const worldId = worldIdFor(manifest.id);
   await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
-  const script: chrome.userScripts.RegisteredUserScript = {
-    id: scriptIdFor(manifest.id),
-    matches: manifest.matches,
-    excludeMatches: manifest.excludeMatches,
-    allFrames: manifest.allFrames,
-    // Always document_start so the runtime's key dispatcher precedes page scripts; the runtime
-    // itself waits for manifest.runAt before running the body.
-    runAt: "document_start",
-    world: "USER_SCRIPT",
-    worldId,
-    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token) }],
-  };
-  const existing = await chrome.userScripts.getScripts({ ids: [script.id] });
-  if (existing.length) await chrome.userScripts.update([script]);
-  else await chrome.userScripts.register([script]);
+  const scripts = scriptsFor(manifest, body, token, extras);
+  const existing = new Set((await chrome.userScripts.getScripts()).map((s) => s.id).filter((id) => id === scriptIdFor(manifest.id) || id.startsWith(`${scriptIdFor(manifest.id)}-`)));
+  const stale = [...existing].filter((id) => !scripts.some((s) => s.id === id));
+  if (stale.length) await chrome.userScripts.unregister({ ids: stale });
+  const update = scripts.filter((s) => existing.has(s.id));
+  const add = scripts.filter((s) => !existing.has(s.id));
+  if (update.length) await chrome.userScripts.update(update);
+  if (add.length) await chrome.userScripts.register(add);
 }
 
 export async function unregister(tweakId: string): Promise<void> {
-  await chrome.userScripts.unregister({ ids: [scriptIdFor(tweakId)] }).catch(() => {});
+  const ids = (await chrome.userScripts.getScripts().catch(() => [])).map((s) => s.id).filter((id) => id === scriptIdFor(tweakId) || id.startsWith(`${scriptIdFor(tweakId)}-`));
+  if (ids.length) await chrome.userScripts.unregister({ ids }).catch(() => {});
 }

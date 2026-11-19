@@ -7,12 +7,8 @@ import { checkTweakCode } from "../checker/index.ts";
 import { droppedAssertions } from "../checker/tests-lock.ts";
 import { capabilityLockViolations, siteScopeIssues, type TweakManifest } from "../shared/manifest.ts";
 
-export const DESTRUCTIVE_WORDS = [
-  "buy", "pay", "checkout", "check out", "order", "purchase", "send", "post", "publish", "delete", "remove",
-  "unsubscribe", "cancel subscription", "transfer", "confirm", "submit", "place order", "sign out", "log out",
-];
-
-export const DESTRUCTIVE_RE = new RegExp(`\\b(${DESTRUCTIVE_WORDS.map((w) => w.replace(/\s+/g, "\\s+")).join("|")})\\b`, "i");
+export { DESTRUCTIVE_RE, DESTRUCTIVE_WORDS } from "../shared/destructive.ts";
+import { DESTRUCTIVE_RE } from "../shared/destructive.ts";
 
 export interface GateState {
   kind: "build" | "refine" | "repair";
@@ -39,7 +35,8 @@ export function gate(tool: string, args: Record<string, unknown>, s: GateState):
   if (s.budgetExhausted) return block("budget exhausted: stop and summarize what works and what does not");
 
   switch (tool) {
-    case "input": {
+    case "input":
+    case "record": {
       const ref = typeof args.ref === "string" ? args.ref : undefined;
       if (!ref) return undefined;
       const target = s.describeRef(ref);

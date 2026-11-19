@@ -25,6 +25,8 @@ export interface VersionRecord {
   manifest: TweakManifest;
   code: string;
   tests: string;
+  /** v2: parts, background, hooks, main, page and the source files (absent for v1 versions). */
+  extras?: import("./rpc.ts").TweakExtras;
   /** Why this version exists: "build", "refine", "repair", "promotion", "undo". */
   reason: string;
   /** For undo versions: the version whose files this one restores (undo walks back from there). */

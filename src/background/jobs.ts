@@ -2,7 +2,7 @@
  * Job queue (SPEC §5.1): one agent job at a time, persisted in IndexedDB `jobs`, handed to the
  * offscreen agent host. The SW owns state; the host reports back with `riff.jobDone`.
  */
-import type { TweakManifest } from "../shared/manifest.ts";
+import { mergeApproval, type Approval, type TweakManifest } from "../shared/manifest.ts";
 import { closePage } from "./pages.ts";
 import { db, logActivity } from "./tweaks.ts";
 import type { TrailStep, TweakRecord, VersionRecord } from "../shared/db.ts";
@@ -50,6 +50,8 @@ export interface JobRecord {
   trail?: TrailStep[];
   /** A question Riff is waiting on (the `ask` tool). */
   ask?: { question: string; options: string[] };
+  /** What the person approved in this job (request_capability): tier, extra sites, site actions. */
+  approval?: Approval;
 }
 
 /** What the agent host needs to run a job (sent in `riff.startJob`). */
@@ -218,6 +220,14 @@ export async function noteAnswer(jobId: string, answer: string): Promise<void> {
   await updateJob(jobId, (j) => ({ ...j, ask: undefined }));
 }
 
+/** Record the person's approval for this job (only the agent host's request_capability calls this, after asking). */
+export async function approveForJob(jobId: string, approval: Approval): Promise<void> {
+  const job = await jobRecord(jobId);
+  if (!job || job.status !== "running") throw new Error("no running job with that id");
+  if (job.kind === "repair") throw new Error("repairs run unattended and can't gain approvals");
+  await put({ ...job, approval: mergeApproval(job.approval, approval) });
+}
+
 export async function jobRecord(jobId: string): Promise<JobRecord | undefined> {
   return (await db()).get<JobRecord>("jobs", jobId);
 }
@@ -269,7 +279,9 @@ async function startMessage(job: JobRecord): Promise<StartJob> {
     const version = tweak ? await s.get<VersionRecord>("versions", [job.tweakId, tweak.version]) : undefined;
     if (!version) throw new Error(`tweak ${job.tweakId} not found`);
     files[`${tweakDir}/manifest.json`] = JSON.stringify(version.manifest, null, 2);
-    files[`${tweakDir}/tweak.js`] = version.code;
+    // v2 versions keep every source file (tweak.js unbundled, lib/, parts/, hooks.js …).
+    for (const [rel, content] of Object.entries(version.extras?.sources ?? {})) files[`${tweakDir}/${rel}`] = content;
+    files[`${tweakDir}/tweak.js`] ??= version.code;
     files[`${tweakDir}/tests.js`] = version.tests;
     originalManifest = version.manifest;
   }

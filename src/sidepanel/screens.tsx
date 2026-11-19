@@ -7,6 +7,7 @@ import { Composer } from "./composer.tsx";
 import { dayLabel, downloadJson, faviconUrl, firstAsk, plainError, siteKey, siteOfTweak, slug, toJobAttachments, type DraftAttachment } from "./data.ts";
 import { Icon } from "./icons.tsx";
 import { Mark, MiniKoi, Pond } from "./koi.tsx";
+import { TweakAbout } from "./tweak-about.tsx";
 import type { LiveJob, RepairState, Riff } from "./main.tsx";
 
 // ── Shared pieces ────────────────────────────────────────────────────────────
@@ -414,6 +415,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
   const [draft, setDraft] = useState("");
   const [atts, setAtts] = useState<DraftAttachment[]>([]);
   const [menu, setMenu] = useState(false);
+  const [about, setAbout] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const tweak = riff.tweaks.find((t) => t.id === id);
   const live = riff.live?.tweakId === id ? riff.live : undefined;
@@ -518,6 +520,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
       {menu && tweak && (
         <div className="menu down" role="menu">
           <button className="mi" role="menuitem" disabled={Boolean(live)} onClick={() => void act(() => call("tweaks.setEnabled", { id, enabled: !tweak.enabled }))}><Icon.power />{tweak.enabled ? "Turn off" : "Turn on"}</button>
+          <button className="mi" role="menuitem" onClick={() => { setMenu(false); setAbout(true); }}><Icon.settings />Settings and access</button>
           <button className="mi" role="menuitem" onClick={() => riff.go({ name: "versions", id, back })}><Icon.history />Earlier versions</button>
           <button className="mi" role="menuitem" onClick={() => void exportOne()}><Icon.download />Export</button>
           <button className="mi rose" role="menuitem" onClick={() => void remove()}><Icon.trash />Delete</button>
@@ -532,6 +535,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
           </div>
         </div>
       )}
+      {about && tweak && <TweakAbout id={id} onError={riff.error} onClose={() => setAbout(false)} />}
       <div className="conv" ref={scroller}>
         {messages.map((m) => {
           const day = dayLabel(m.at);

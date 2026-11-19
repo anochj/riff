@@ -7,7 +7,10 @@ import { checkTweakCode } from "../checker/index.ts";
 import { checkSelector } from "../heal/selector-rules.ts";
 import { validateManifest, type Capability, type TweakManifest } from "../shared/manifest.ts";
 import { call, type TweakFiles } from "../shared/rpc.ts";
+import { draftCodeIssues } from "../checker/draft.ts";
+import type { TweakExtras } from "../shared/rpc.ts";
 import { applyPatch } from "./apply-patch.ts";
+import { createV2Tools } from "./tools-v2.ts";
 import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
 
 /**
@@ -16,9 +19,13 @@ import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
  */
 export function lintAfterEdit(vfs: Vfs, paths: string[]): string {
   const notes: string[] = [];
+  const fmt = (path: string, issues: { line: number; column: number; message: string; suggestion?: string }[]) =>
+    issues.length ? notes.push(`${path}:\n${issues.map((i) => `  ${i.line}:${i.column} ${i.message}${i.suggestion ? ` (${i.suggestion})` : ""}`).join("\n")}`) : 0;
   for (const path of new Set(paths)) {
-    const dir = path.slice(0, path.lastIndexOf("/"));
-    if (path.endsWith("/manifest.json")) {
+    const m = /^(\/tweaks\/[^/]+)\/(.+)$/.exec(path);
+    if (!m) continue;
+    const [, dir, rel] = m as unknown as [string, string, string];
+    if (rel === "manifest.json") {
       const text = vfs.read(path);
       if (text === undefined) continue;
       try {
@@ -27,16 +34,19 @@ export function lintAfterEdit(vfs: Vfs, paths: string[]): string {
       } catch (err) {
         notes.push(`${path}: invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } else if (path.endsWith("/tweak.js")) {
-      const code = vfs.read(path);
-      if (code === undefined) continue;
-      let capabilities: Capability[] = [];
-      try {
-        capabilities = (JSON.parse(vfs.read(`${dir}/manifest.json`) ?? "{}") as { capabilities?: Capability[] }).capabilities ?? [];
-      } catch {}
-      const issues = checkTweakCode(code, { capabilities });
-      if (issues.length) notes.push(`${path}:\n${issues.map((i) => `  ${i.line}:${i.column} ${i.message}${i.suggestion ? ` (${i.suggestion})` : ""}`).join("\n")}`);
+      continue;
     }
+    const code = vfs.read(path);
+    if (code === undefined || !rel.endsWith(".js")) continue;
+    let capabilities: Capability[] = [];
+    try {
+      capabilities = (JSON.parse(vfs.read(`${dir}/manifest.json`) ?? "{}") as { capabilities?: Capability[] }).capabilities ?? [];
+    } catch {}
+    if (rel === "tests.js") fmt(path, checkTweakCode(code, { capabilities: [], mode: "tests" }));
+    else if (rel === "hooks.js") fmt(path, checkTweakCode(code, { capabilities, mode: "hooks" }));
+    else if (rel === "main.js") {
+      if (!capabilities.includes("full-access")) notes.push(`${path}: main.js only runs with the "full-access" capability`);
+    } else if (/^(tweak|background)\.js$|^lib\/|^parts\/|^page\//.test(rel)) fmt(path, checkTweakCode(code, { capabilities }));
   }
   return notes.length ? `\n\nChecks found problems to fix:\n${notes.join("\n")}` : "";
 }
@@ -124,8 +134,17 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
         },
       ]
     : [];
+  /** Recent page text the agent read (inspect/probe output): web_fetch refuses URLs carrying it. */
+  const recentPageText: string[] = [];
+  const remember = (t: string) => {
+    recentPageText.push(t.slice(0, 20_000));
+    if (recentPageText.length > 8) recentPageText.shift();
+    return t;
+  };
+  const v2 = createV2Tools(ctx, page, recentPageText);
   return [
     ...askTool,
+    ...v2,
     {
       name: "read",
       label: "Read file",
@@ -191,7 +210,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       parameters: obj({ ref: str("Optional ref to scope the snapshot to") }),
       async execute(_id, { ref }: { ref?: string }) {
         await page();
-        return text((await call("page.inspect", { jobId: ctx.jobId, ref })).text || "(empty page)");
+        return text(remember((await call("page.inspect", { jobId: ctx.jobId, ref })).text || "(empty page)"));
       },
     },
     {
@@ -213,12 +232,12 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
     {
       name: "eval_in_page",
       label: "Probe page",
-      description: "Run a read-only probe in the test tab, in a locked user-script world with the draft manifest's anchors. Only find, findAll, url, wait and log are available; return a JSON-serializable value.",
+      description: "Run a read-only probe in the test tab, in a locked user-script world with the draft manifest's anchors. The read SDK is available: find, findAll, $, $$, page (reads), url, parse, libs, wait, log and handle reads (text, attrs, rect, children, closest…); writes and input refuse. Return a JSON-serializable value.",
       parameters: obj({ code: str("Probe body, e.g. const h = find('player'); return h && h.text();") }, ["code"]),
       async execute(_id, { code }: { code: string }) {
         await page();
         const { result } = await call("page.probe", { jobId: ctx.jobId, manifest: draftManifest(ctx), code });
-        return text(JSON.stringify(result, null, 2) ?? "undefined");
+        return text(remember(JSON.stringify(result, null, 2) ?? "undefined"));
       },
     },
     {
@@ -289,16 +308,18 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
         } catch {
           throw new Error(`${ctx.tweakDir}/manifest.json is missing or not valid JSON`);
         }
+        const extras = raw.extras ? (JSON.parse(raw.extras) as TweakExtras) : undefined;
         const problems = [
           ...validateManifest(manifest).map((i) => `manifest.json ${i.path}: ${i.message}`),
-          ...checkTweakCode(raw.code, { capabilities: manifest.capabilities ?? [] }).map((i) => `tweak.js ${i.line}:${i.column} ${i.message}`),
+          ...(raw.bundleErrors ?? []),
+          ...draftCodeIssues(manifest, raw.code, extras),
           ...(raw.tests.trim() ? checkTweakCode(raw.tests, { capabilities: [], mode: "tests" }).map((i) => `tests.js ${i.line}:${i.column} ${i.message}`) : ["tests.js is empty: write at least one test"]),
         ];
         // Any edit invalidates an earlier pass.
         ctx.setPassedDraftHash(undefined);
         if (problems.length) return text(`Not run: fix these first.\n${problems.join("\n")}`);
         const hash = await draftHash(raw);
-        const run = await ctx.runTests({ manifest, code: raw.code, tests: raw.tests });
+        const run = await ctx.runTests({ manifest, code: raw.code, tests: raw.tests, ...(extras ? { extras } : {}) });
         const passed = !run.loadError && run.results.length > 0 && run.results.every((r) => r.ok);
         if (passed) ctx.setPassedDraftHash(hash);
         const lines = run.results.map((r) => `${r.ok ? "✓" : "✗"} ${r.name} (${r.ms} ms)${r.error ? `\n    ${r.error.replace(/\n/g, "\n    ")}` : ""}`);
@@ -314,7 +335,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       executionMode: "sequential",
       async execute(_id, { reason }: { reason?: string }) {
         // The gate already refused this call unless the current draft hash passed run_tests.
-        const raw = draftFiles(ctx);
+        const { bundleErrors: _ignored, ...raw } = draftFiles(ctx);
         const hash = await draftHash(raw);
         const r = await call("tweaks.install", { jobId: ctx.jobId, raw, draftHash: hash, reason: reason ?? "build" });
         return text(

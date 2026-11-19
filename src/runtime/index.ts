@@ -8,8 +8,14 @@ import { decide, familySelector, hasIdentity, relocate, type StoredFingerprints 
 import { fingerprintOf } from "../heal/extract.ts";
 import type { AnchorSpec, Capability, Postcondition, TweakManifest } from "../shared/manifest.ts";
 import type { HealthEvent } from "../shared/rpc.ts";
-import { RUNTIME_FUNCTIONS, type RuntimeFunctionName } from "../shared/runtime-api.ts";
+import { LIBS_GLOBAL } from "../shared/libs.ts";
+import { FULL_ACCESS_GLOBALS, RUNTIME_FUNCTIONS, normalizeCapabilities, type RuntimeFunctionName } from "../shared/runtime-api.ts";
+import { makeMedia, makeOutward, makeTimers, type ApiEnv } from "./api.ts";
+import { userScriptTransport } from "./client.ts";
+import { closeLayer, cssAllowed, each, el, handleFor, html, isTextField, layer, makePage, makeUi, parse, select, unwrap, view, type ElProps, type Handle, type RuntimeContext } from "./dom.ts";
+import { makeImage } from "./image.ts";
 import { querySelectorAllRiff } from "./query.ts";
+import { evaluateBody } from "./sandbox.ts";
 
 type Body = (riff: Record<string, unknown>) => Promise<unknown>;
 interface BootInfo {
@@ -24,8 +30,7 @@ interface BootInfo {
 
 // Capture what we need before any tweak code runs.
 const sendMessage: ((m: unknown) => Promise<unknown>) | undefined = (globalThis as any).chrome?.runtime?.sendMessage?.bind((globalThis as any).chrome.runtime);
-const doc = document;
-const loc = location;
+const connect = (globalThis as any).chrome?.runtime?.connect?.bind((globalThis as any).chrome.runtime);
 
 /** Budget for provisional misses only; confident results, final verdicts and errors are always sent (deduped). */
 const MAX_PROVISIONAL_PER_LOAD = 20;
@@ -43,12 +48,12 @@ type HealthBody = Omit<HealthEvent, "type" | "token" | "tweakId" | "version" | "
 
 function health(info: BootInfo, e: HealthBody): void {
   // Each (kind, subject, verdict) once per load (finals once per page path): onAppear re-resolves often.
-  const key = `${e.kind}:${e.subject ?? ""}:${e.verdict}${e.final ? `:final:${loc.pathname}` : ""}`;
+  const key = `${e.kind}:${e.subject ?? ""}:${e.verdict}${e.final ? `:final:${location.pathname}` : ""}`;
   const provisional = e.kind === "anchor" && !e.final && (e.verdict === "missing" || e.verdict === "uncertain");
   if (!sendMessage || sentKeys.has(key) || (provisional && provisionalSent >= MAX_PROVISIONAL_PER_LOAD)) return;
   sentKeys.add(key);
   if (provisional) provisionalSent++;
-  void sendMessage({ type: "riff.health", token: info.token, tweakId: info.id, version: info.version, url: loc.href, pageLoadId, ...e } satisfies HealthEvent).catch(() => {
+  void sendMessage({ type: "riff.health", token: info.token, tweakId: info.id, version: info.version, url: location.href, pageLoadId, ...e } satisfies HealthEvent).catch(() => {
     // Not delivered: let a later resolution report it again (M2 review).
     sentKeys.delete(key);
     if (provisional) provisionalSent--;
@@ -57,56 +62,8 @@ function health(info: BootInfo, e: HealthBody): void {
 
 // ── Selectors ────────────────────────────────────────────────────────────────
 
-function queryAll(selector: string, root: ParentNode = doc.body ?? doc): Element[] {
+function queryAll(selector: string, root: ParentNode = document.body ?? document): Element[] {
   return querySelectorAllRiff(selector, root);
-}
-
-// ── Handles ──────────────────────────────────────────────────────────────────
-
-export interface Handle {
-  readonly exists: boolean;
-  readonly matchedBy: string;
-  readonly score: number | undefined;
-  text(): string;
-  attr(name: string): string | null;
-  is(state: "visible" | "checked" | "disabled" | "pressed" | "selected"): boolean;
-  click(): void;
-  within(selector: string): Handle[];
-}
-
-const elements = new WeakMap<Handle, Element>();
-
-/** Capabilities of the tweak in this world; set at boot. Handle methods enforce them too. */
-let grantedCaps = new Set<Capability>();
-const requireCap = (cap: Capability, what: string) => {
-  if (!grantedCaps.has(cap)) throw new Error(`${what} requires the "${cap}" capability`);
-};
-
-function handle(el: Element, matchedBy: string, score?: number): Handle {
-  const h: Handle = Object.freeze({
-    exists: true,
-    matchedBy,
-    score,
-    text: () => ((el as HTMLElement).innerText ?? el.textContent ?? "").trim(),
-    attr: (name: string) => el.getAttribute(name),
-    is(state: string) {
-      switch (state) {
-        case "visible": return (el as HTMLElement).checkVisibility?.() ?? true;
-        case "checked": return (el as HTMLInputElement).checked === true || el.getAttribute("aria-checked") === "true";
-        case "disabled": return (el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true";
-        case "pressed": return el.getAttribute("aria-pressed") === "true";
-        case "selected": return el.getAttribute("aria-selected") === "true" || (el as HTMLOptionElement).selected === true;
-        default: return false;
-      }
-    },
-    click: () => {
-      requireCap("input", "handle.click()");
-      (el as HTMLElement).click();
-    },
-    within: (selector: string) => queryAll(selector, el).map((c) => handle(c, "within")),
-  });
-  elements.set(h, el);
-  return h;
 }
 
 // ── Keys ─────────────────────────────────────────────────────────────────────
@@ -214,34 +171,38 @@ function releaseAll(): void {
 window.addEventListener("blur", releaseAll, true);
 for (const type of ["keydown", "keyup", "keypress"] as const) window.addEventListener(type, dispatchKey, true);
 
-function isTextField(t: EventTarget | null): boolean {
-  if (!(t instanceof HTMLElement)) return false;
-  if (t.isContentEditable) return true;
-  if (t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return true;
-  return t instanceof HTMLInputElement && !["button", "checkbox", "radio", "range", "submit", "reset", "color", "file", "image"].includes(t.type);
-}
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 const disposers: (() => void)[] = [];
+const track = (d: () => void) => {
+  disposers.push(d);
+  return d;
+};
 
-/** Resolves with the body's return value (used by run_tests and probes via userScripts.execute). */
 /** Registration is always document_start (for the key dispatcher); the body waits for its runAt. */
 function ready(runAt: TweakManifest["runAt"]): Promise<void> {
   if (runAt === "document_start") return Promise.resolve();
-  const reached = () => (runAt === "document_end" ? doc.readyState !== "loading" : doc.readyState === "complete");
+  const reached = () => (runAt === "document_end" ? document.readyState !== "loading" : document.readyState === "complete");
   if (reached()) return Promise.resolve();
   return new Promise((resolve) => {
     const check = () => {
       if (!reached()) return;
-      doc.removeEventListener("readystatechange", check);
+      document.removeEventListener("readystatechange", check);
       resolve();
     };
-    doc.addEventListener("readystatechange", check);
+    document.addEventListener("readystatechange", check);
   });
 }
 
-async function boot(info: BootInfo, body: Body): Promise<unknown> {
+interface BootReply {
+  disabled?: boolean;
+  fingerprints?: Record<string, StoredFingerprints>;
+  settings?: Record<string, unknown>;
+}
+
+/** Resolves with the body's return value (used by run_tests and probes via userScripts.execute). */
+async function boot(info: BootInfo, body: string): Promise<unknown> {
   delete (globalThis as any).__riff;
   // Lets the test tab confirm the draft booted from its document_start registration.
   (globalThis as any).__riffBooted = info.id;
@@ -251,14 +212,13 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
   (globalThis as any).__riffBootedDraft = info.draft ?? null;
   const { manifest } = info;
   await ready(manifest.runAt);
-  const caps = new Set<Capability>(manifest.capabilities);
-  grantedCaps = caps;
+  const caps = normalizeCapabilities(manifest.capabilities);
   const anchors = new Map(manifest.anchors.map((a) => [a.id, a]));
   // Bounded: an unanswered message must never block the tweak from starting (spike S3 found a hang here).
   const reply = (await Promise.race([
     sendMessage?.({ type: "riff.getFingerprints", token: info.token }).catch(() => undefined),
     new Promise((resolve) => setTimeout(resolve, 2000, undefined)),
-  ])) as { disabled?: boolean; fingerprints?: Record<string, StoredFingerprints> } | undefined;
+  ])) as BootReply | undefined;
   // In Riff's own test tabs the installed copy stands down so tests exercise only the draft.
   if (reply?.disabled) return undefined;
   const fingerprints = reply?.fingerprints;
@@ -271,13 +231,14 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
     if (prev === undefined || (RANK[verdict] ?? -1) > (RANK[prev] ?? -1)) best.set(id, verdict);
   };
 
-  const resolve = (spec: AnchorSpec): Handle[] => {
-    const handles = resolveInner(spec);
-    note(spec.id, handles.length ? "ok" : "missing");
-    return handles;
+  type Hit = { el: Element; matchedBy: string; score?: number };
+  const resolveEls = (spec: AnchorSpec): Hit[] => {
+    const hits = resolveInner(spec);
+    note(spec.id, hits.length ? "ok" : "missing");
+    return hits;
   };
 
-  const resolveInner = (spec: AnchorSpec): Handle[] => {
+  const resolveInner = (spec: AnchorSpec): Hit[] => {
     const stored = fingerprints?.[spec.id];
     for (const [i, selector] of spec.selectors.entries()) {
       const matches = queryAll(selector);
@@ -286,13 +247,13 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
       if (!stored || spec.multiple) {
         // No golden yet (or a multi-anchor): report the first match; the SW only adopts it as golden if unique.
         if (!spec.multiple) health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", selectorIndex: i, unique: matches.length === 1, fingerprint: fingerprintOf(matches[0]!) });
-        return matches.map((el) => handle(el, matchedBy));
+        return matches.map((el) => ({ el, matchedBy }));
       }
       // Score selector matches too: a selector can silently match the wrong element (SPEC §10.4).
       const verdict = decide(stored, matches.map((el) => ({ item: el, fingerprint: fingerprintOf(el) })));
       if (verdict.kind === "confident") {
         health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", score: verdict.best.score, selectorIndex: i, fingerprint: fingerprintOf(verdict.best.item) });
-        return [handle(verdict.best.item, matchedBy, verdict.best.score)];
+        return [{ el: verdict.best.item, matchedBy, score: verdict.best.score }];
       }
     }
     if (stored && (hasIdentity(stored.latest) || hasIdentity(stored.golden))) {
@@ -304,15 +265,15 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
         for (let i = 0; i < list.length && out.length < limit; i++) out.push({ item: list[i]!, fingerprint: fingerprintOf(list[i]!) });
         return out;
       };
-      const sameTag = take(doc.getElementsByTagName(stored.latest.tag), MAX_POOL);
+      const sameTag = take(document.getElementsByTagName(stored.latest.tag), MAX_POOL);
       let verdict = relocate(stored, sameTag);
       if (verdict.kind !== "confident") {
-        const family = [...doc.querySelectorAll(familySelector(stored.latest.tag))].filter((el) => el.localName !== stored.latest.tag);
+        const family = [...document.querySelectorAll(familySelector(stored.latest.tag))].filter((el) => el.localName !== stored.latest.tag);
         verdict = relocate(stored, [...sameTag, ...take(family, MAX_POOL)]);
       }
       if (verdict.kind === "confident") {
         health(info, { kind: "anchor", subject: spec.id, verdict: "healed", score: verdict.best.score, selectorIndex: -1, fingerprint: fingerprintOf(verdict.best.item) });
-        return [handle(verdict.best.item, "healed", verdict.best.score)];
+        return [{ el: verdict.best.item, matchedBy: "healed", score: verdict.best.score }];
       }
       health(info, { kind: "anchor", subject: spec.id, verdict: verdict.kind, detail: verdict.kind === "uncertain" ? verdict.reason : undefined });
       if (verdict.kind === "uncertain") note(spec.id, "uncertain");
@@ -332,69 +293,100 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
     }
   };
   let deadline = setTimeout(deadlineCheck, ANCHOR_DEADLINE_MS);
-  let lastPage = loc.pathname + loc.search;
+  let lastPage = location.pathname + location.search;
   const pageWatch = setInterval(() => {
-    const page = loc.pathname + loc.search;
+    const page = location.pathname + location.search;
     if (page === lastPage) return;
     lastPage = page;
     best.clear();
     clearTimeout(deadline);
     deadline = setTimeout(deadlineCheck, ANCHOR_DEADLINE_MS);
   }, 1_000);
-  disposers.push(() => {
+  track(() => {
     clearTimeout(deadline);
     clearInterval(pageWatch);
   });
 
   const anchor = (id: string): AnchorSpec => {
     const spec = anchors.get(id);
-    if (!spec) throw new Error(`unknown anchor "${id}"; declared anchors: ${[...anchors.keys()].join(", ")}`);
+    if (!spec) throw new Error(`unknown anchor "${id}"; declared anchors: ${[...anchors.keys()].join(", ") || "none"}`);
     return spec;
   };
 
+  let errors = 0;
+  const ctx: RuntimeContext = {
+    caps,
+    connects: (manifest.connects ?? []).filter((c) => c !== "self"),
+    track,
+    resolveAnchor: (id: string) => resolveEls(anchor(id)).map((h) => h.el),
+    onError(where, err) {
+      const detail = `${where}: ${String((err as Error)?.message ?? err)}`.slice(0, 300);
+      console.debug(`[riff ${info.id}]`, detail, err);
+      if (errors++ < 20) health(info, { kind: "error", verdict: "failed", detail });
+    },
+  };
+  ctx.handle = (el: Element) => handleFor(ctx, el, "event");
+  const wrapHits = (hits: Hit[]) => hits.map((h) => handleFor(ctx, h.el, h.matchedBy, h.score));
+
+  const transport = userScriptTransport(info.token, sendMessage, connect);
+  const log = (...values: unknown[]) => console.debug(`[riff ${info.id}]`, ...values);
+  const env: ApiEnv = { ctx, transport, manifest, settings: reply?.settings ?? {}, draft: Boolean(info.draft), log };
+  const timers = makeTimers(ctx);
+  const outward = makeOutward(env);
+
   const hidden = new Map<string, () => void>();
-  const storeCall = async (op: "get" | "set", key: string, value?: unknown): Promise<unknown> => {
-    if (!sendMessage) throw new Error("storage is unavailable");
-    const r = (await sendMessage({ type: "riff.store", token: info.token, op, key: String(key).slice(0, 200), value })) as { ok?: boolean; value?: unknown; error?: string } | undefined;
-    if (!r?.ok) throw new Error(r?.error ?? "storage failed");
-    return r.value;
+  const addStyleImpl = (css: string) => {
+    if (!cssAllowed(ctx, String(css))) throw new Error("addStyle(): url() outside the URL policy, or @import");
+    const style = document.createElement("style");
+    style.dataset.riff = info.id;
+    style.textContent = String(css);
+    (document.head ?? document.documentElement).append(style);
+    return track(() => style.remove());
   };
 
-  const addStyleImpl = (css: string) => {
-    const style = doc.createElement("style");
-    style.dataset.riff = info.id;
-    style.textContent = css;
-    (doc.head ?? doc.documentElement).append(style);
-    const dispose = () => style.remove();
-    disposers.push(dispose);
-    return dispose;
-  };
+  const layerFn = Object.assign((opts?: Parameters<typeof layer>[1]) => layer(ctx, opts), { close: (h: unknown) => closeLayer(h) });
 
   const all: Record<RuntimeFunctionName, unknown> = {
-    find: (id: string) => resolve(anchor(id))[0] ?? null,
-    findAll: (id: string) => resolve(anchor(id)),
+    find: (id: string) => wrapHits(resolveEls(anchor(id)))[0] ?? null,
+    findAll: (id: string) => wrapHits(resolveEls(anchor(id))),
+    $: (target: string, within?: unknown) => {
+      const [first] = select(ctx, target, unwrap(within));
+      return first ? handleFor(ctx, first, String(target).startsWith("@") ? "anchor" : "selector") : null;
+    },
+    $$: (target: string, within?: unknown) => select(ctx, target, unwrap(within)).map((e) => handleFor(ctx, e, String(target).startsWith("@") ? "anchor" : "selector")),
+    each: (target: string, fn: (h: Handle) => void | (() => void)) => each(ctx, target, fn),
     onNavigate(fn: () => void) {
-      let last = loc.href;
+      let last = location.href;
       const fire = () => {
-        if (loc.href === last) return;
-        last = loc.href;
-        fn();
+        if (location.href === last) return;
+        last = location.href;
+        try {
+          fn();
+        } catch (err) {
+          ctx.onError("onNavigate", err);
+        }
       };
       // The Navigation API's events reach every world; poll as a fallback for older paths.
       (globalThis as any).navigation?.addEventListener?.("navigatesuccess", fire);
       const timer = setInterval(fire, 500);
-      disposers.push(() => clearInterval(timer));
+      track(() => {
+        clearInterval(timer);
+        (globalThis as any).navigation?.removeEventListener?.("navigatesuccess", fire);
+      });
       fn();
     },
     onAppear(id: string, fn: (h: Handle) => void) {
       const spec = anchor(id);
       let current: Element | undefined;
       const check = () => {
-        const h = resolve(spec)[0];
-        const el = h ? elements.get(h) : undefined;
-        if (h && el && el !== current) {
-          current = el;
-          fn(h);
+        const hit = resolveEls(spec)[0];
+        if (hit && hit.el !== current) {
+          current = hit.el;
+          try {
+            fn(handleFor(ctx, hit.el, hit.matchedBy, hit.score));
+          } catch (err) {
+            ctx.onError(`onAppear ${id}`, err);
+          }
         }
       };
       let pending = 0;
@@ -402,33 +394,38 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
         clearTimeout(pending);
         pending = setTimeout(check, 100) as unknown as number;
       });
-      observer.observe(doc.documentElement, { childList: true, subtree: true });
-      disposers.push(() => observer.disconnect());
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      track(() => observer.disconnect());
       check();
     },
-    wait: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
-    every(ms: number, fn: () => void) {
-      const t = setInterval(fn, Math.max(100, ms));
-      const dispose = () => clearInterval(t);
-      disposers.push(dispose);
-      return dispose;
-    },
-    debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number) {
-      let t: ReturnType<typeof setTimeout> | undefined;
-      return (...a: A) => {
-        clearTimeout(t);
-        t = setTimeout(() => fn(...a), ms);
-      };
-    },
-    cleanup: (fn: () => void) => void disposers.push(fn),
-    log: (...values: unknown[]) => console.debug(`[riff ${info.id}]`, ...values),
-    url: () => ({ href: loc.href, path: loc.pathname, query: Object.fromEntries(new URLSearchParams(loc.search)), hash: loc.hash }),
+    page: makePage(ctx),
+    url: () => Object.freeze({ href: location.href, path: location.pathname, query: Object.freeze(Object.fromEntries(new URLSearchParams(location.search))), hash: location.hash }),
+    parse: (markup: string) => parse(ctx, markup),
+    libs: LIBS_GLOBAL,
+    settings: outward.settings,
+    wait: timers.wait,
+    every: timers.every,
+    debounce: timers.debounce,
+    throttle: timers.throttle,
+    at: timers.at,
+    idle: timers.idle,
+    cleanup: (fn: () => void) => void track(fn),
+    log,
+    console: Object.freeze({ log, info: log, debug: log, warn: log, error: (...v: unknown[]) => log("error:", ...v) }),
+    setTimeout: timers.setTimeout,
+    setInterval: timers.setInterval,
+    clearTimeout: timers.clearTimeout,
+    clearInterval: timers.clearInterval,
+    requestAnimationFrame: timers.requestAnimationFrame,
+    cancelAnimationFrame: timers.cancelAnimationFrame,
+    queueMicrotask: timers.queueMicrotask,
     async act(actionId: string, fn?: (h: Handle) => void | Promise<void>) {
       const action = manifest.actions.find((a) => a.id === actionId);
       if (!action) throw new Error(`unknown action "${actionId}"`);
-      const target = resolve(anchor(action.anchor))[0];
-      if (!target) return false; // uncertain or missing: do not act
-      await (fn ? fn(target) : target.click());
+      const hit = resolveEls(anchor(action.anchor))[0];
+      if (!hit) return false; // uncertain or missing: do not act
+      // A declared action is the one sanctioned way past the destructive-word gate.
+      await (fn ? fn(handleFor(ctx, hit.el, hit.matchedBy, hit.score)) : (hit.el as HTMLElement).click());
       const ok = await checkPostcondition(action.postcondition);
       health(info, { kind: "postcondition", subject: actionId, verdict: ok ? "ok" : "failed" });
       return ok;
@@ -450,49 +447,41 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
     onKey(combo: string, handlers: { down?: (e: KeyEvent) => void; up?: (e: KeyEvent) => void }, options: { preventDefault?: boolean } = {}) {
       const hook: KeyHook = { combo: parseCombo(combo), down: handlers.down, up: handlers.up, preventDefault: Boolean(options.preventDefault) };
       keyHooks.add(hook);
-      const dispose = () => void keyHooks.delete(hook);
-      disposers.push(dispose);
-      return dispose;
+      return track(() => void keyHooks.delete(hook));
     },
-    ui: undefined, // M4
-    media(h: Handle) {
-      const el = elements.get(h);
-      if (!(el instanceof HTMLMediaElement)) throw new Error("media() needs a handle to a <video> or <audio> element");
-      return Object.freeze({
-        get playbackRate() {
-          return el.playbackRate;
-        },
-        set playbackRate(v: number) {
-          el.playbackRate = Math.min(16, Math.max(0.0625, Number(v) || 1));
-        },
-        get currentTime() {
-          return el.currentTime;
-        },
-        set currentTime(v: number) {
-          el.currentTime = Math.max(0, Number(v) || 0);
-        },
-        get paused() {
-          return el.paused;
-        },
-        get duration() {
-          return el.duration;
-        },
-        play: () => void el.play().catch(() => {}),
-        pause: () => el.pause(),
-      });
+    el: (tag: string, props?: ElProps | null, ...children: unknown[]) => el(ctx, tag, props, ...children),
+    html: (markup: string) => html(ctx, markup),
+    layer: layerFn,
+    ui: makeUi(ctx),
+    view: (root: unknown, state: Record<string, unknown>, render: (s: any, set: any) => unknown) => view(ctx, root, state, render),
+    media: makeMedia(ctx),
+    speak: outward.speak,
+    store: outward.store,
+    db: outward.db,
+    channel: outward.channel,
+    image: makeImage(transport),
+    block: outward.block,
+    net: outward.net,
+    clipboard: outward.clipboard,
+    download: outward.download,
+    notify: outward.notify,
+    tabs: outward.tabs,
+    menu: outward.menu,
+    ask: outward.ask,
+    schedule: () => {
+      throw new Error("schedule() runs in background.js; page code can read what it stored with store/db");
     },
-    store: Object.freeze({
-      get: (key: string) => storeCall("get", key),
-      set: (key: string, value: unknown) => storeCall("set", key, value).then(() => undefined),
-    }),
-    bridge: undefined, // main-world bridge: later milestone
+    state: outward.state,
+    hook: outward.hook,
+    site: outward.site,
   };
 
   async function checkPostcondition(p: Postcondition): Promise<boolean> {
     const deadline = Date.now() + (p.timeoutMs ?? 3000);
     while (Date.now() < deadline) {
-      const h = resolve(anchor(p.anchor))[0];
-      const el = h ? elements.get(h) : undefined;
+      const hit = resolveEls(anchor(p.anchor))[0];
+      const el = hit?.el;
+      const h = el ? handleFor(ctx, el, hit.matchedBy) : undefined;
       const pass = (() => {
         switch (p.kind) {
           case "exists": return Boolean(el);
@@ -519,20 +508,44 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
     return false;
   }
 
-  // Expose only what the manifest's capabilities allow (SPEC §6.2).
-  const scoped: Record<string, unknown> = {};
+  // The compartment's globals: only what the manifest's capabilities allow (SPEC §6.2), the safe
+  // web helpers, and the real Date/Math (SES tames them inside compartments).
+  const globals: Record<string, unknown> = {};
   for (const [name, fn] of Object.entries(all) as [RuntimeFunctionName, unknown][]) {
     const cap = RUNTIME_FUNCTIONS[name].capability;
-    if (!cap || caps.has(cap)) scoped[name] = fn;
+    if (!cap || caps.has(cap)) globals[name] = fn;
   }
-  Object.freeze(scoped);
+  Object.assign(globals, safeWebGlobals());
+  if (caps.has("full-access")) for (const name of FULL_ACCESS_GLOBALS) globals[name] = (globalThis as any)[name];
 
   try {
-    return await body(scoped);
+    return await evaluateBody(body, globals, { name: `${info.id}-v${info.version}`, allowWithoutSes: Boolean((globalThis as any).__riffAllowNoSes) });
   } catch (err) {
     health(info, { kind: "error", verdict: "failed", detail: String((err as Error)?.message ?? err).slice(0, 300) });
     throw err;
   }
 }
 
-(globalThis as any).__riff = Object.freeze({ boot, dispose: () => disposers.splice(0).forEach((d) => d()) });
+function safeWebGlobals(): Record<string, unknown> {
+  const g = globalThis as any;
+  return {
+    Date: g.Date,
+    Math: g.Math,
+    URL: g.URL,
+    URLSearchParams: g.URLSearchParams,
+    TextEncoder: g.TextEncoder,
+    TextDecoder: g.TextDecoder,
+    structuredClone: g.structuredClone,
+    Blob: g.Blob,
+    AbortController: g.AbortController,
+    atob: g.atob,
+    btoa: g.btoa,
+    crypto: Object.freeze({ randomUUID: () => g.crypto.randomUUID(), getRandomValues: <T extends ArrayBufferView>(a: T) => g.crypto.getRandomValues(a) }),
+  };
+}
+
+(globalThis as any).__riff = Object.freeze({ boot, dispose: () => disposers.splice(0).reverse().forEach((d) => {
+  try {
+    d();
+  } catch {}
+}) });

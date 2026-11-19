@@ -1,8 +1,11 @@
 /**
  * Riff test API for tests.js. Playwright-style; runs through the harness in the test tab.
  * Keep tests few and simple: prove the request works the way the person would check it.
- * Each test starts on a freshly reloaded page with the draft injected. Only `test`, `expect` and
+ * Each test starts on a freshly reloaded page with the draft injected. Only `test`, `expect`, `mock` and
  * standard built-ins are available (the code checker enforces this); assertions poll for 5 s.
+ * Outward calls never happen for real in tests: notify, download, tabs, clipboard, menu, speak and block are
+ * recorded (assert with expect(tweak).toHaveCalled(api, partialArgs)); site actions, non-GET net requests and
+ * ask() answer from mocks you register at the top of tests.js.
  * Tests run with the person's cookies: destructive clicks (buy, send, delete, …) are refused and
  * non-GET requests are blocked.
  * Write each test as a top-level test() call, and each assertion as an `await expect(...)` statement
@@ -43,6 +46,9 @@ interface Matchers {
   toHaveMedia(expected: { playbackRate?: number; paused?: boolean; muted?: boolean }): Promise<void>;
   toHaveNoErrors(): Promise<void>;
   toSatisfyPostcondition(actionId: string): Promise<void>;
+  /** expect(tweak).toHaveCalled("notify", { title: /done/i }). APIs: "notify", "download", "tabs.open", "tabs.go",
+   *  "clipboard", "menu.add", "speak", "block", "site:<actionId>". Values in `partial` may be RegExps. */
+  toHaveCalled(api: string, partial?: Record<string, unknown>): Promise<void>;
   readonly not: Matchers;
 }
 
@@ -59,3 +65,12 @@ interface TestContext {
 /** Defaults: 5 s per assertion, 30 s per test. */
 declare function test(name: string, fn: (ctx: TestContext) => Promise<void>, options?: { timeout?: number }): void;
 declare function expect(target: Target): Matchers;
+/** Register test doubles at the top level of tests.js (they apply to every test). */
+declare const mock: {
+  /** Answer net requests whose URL matches the glob, e.g. mock.net("https://api.example.com/*", { body: { price: 3 } }). */
+  net(urlGlob: string, response: { status?: number; body: unknown }): void;
+  /** Answer site(actionId, …) calls. */
+  site(actionId: string, response: { status?: number; body: unknown }): void;
+  /** Answers for ask(), in order (the last one repeats). */
+  ask(...answers: unknown[]): void;
+};

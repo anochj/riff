@@ -33,8 +33,15 @@ async function build(): Promise<boolean> {
     bundle("src/offscreen/agent-host.ts", "offscreen", "esm"),
     bundle("src/sidepanel/main.tsx", "sidepanel", "esm"),
     bundle("src/auth-callback/main.ts", "auth-callback", "esm"),
-    // chrome.userScripts injects the runtime as a classic script, so it must be an IIFE.
-    bundle("src/runtime/index.ts", "runtime", "iife"),
+    // chrome.userScripts injects the runtime as a classic script, so it must be an IIFE (SES first).
+    bundle("src/runtime/entry.ts", "runtime", "iife"),
+    // hooks.js host in the page's own world (page-hook tweaks), document_start.
+    bundle("src/runtime/hooks-main.ts", "hooks-runtime", "iife"),
+    // Sandboxed host for background.js schedules.
+    bundle("src/bg/sandbox.ts", "bghost", "iife"),
+    // Tweak pages: the extension page and its sandboxed frame.
+    bundle("src/tweakpage/main.ts", "tweakpage", "esm"),
+    bundle("src/tweakpage/frame.ts", "tweakpage-frame", "iife"),
     // Evaluated by the test tab in a CDP isolated world for the `query` tool.
     bundle("src/runtime/query-entry.ts", "query", "iife"),
     // Sandboxed test harness: classic script (null-origin pages can't load extension modules).

@@ -11,13 +11,50 @@ import type { MessageRecord, TrailStep, TrashRecord, TweakRecord } from "./db.ts
 import type { TweakManifest } from "./manifest.ts";
 import { withTimeout } from "./timeout.ts";
 
+/** v2 files beyond tweak.js (docs/RUNTIME_EXPANSION.md §3.1), already bundled. */
+export interface TweakExtras {
+  /** Part id → bundled code. */
+  parts?: Record<string, string>;
+  background?: string;
+  hooks?: string;
+  main?: string;
+  /** Tweak page (page/index.js), bundled. */
+  page?: string;
+  /** Every source file of the workspace, relative to the tweak dir (so refine/repair can edit them). */
+  sources?: Record<string, string>;
+}
+
 export interface TweakFiles {
   manifest: TweakManifest;
   code: string;
   tests: string;
+  extras?: TweakExtras;
 }
 
 export interface RpcMethods {
+  // ── v2 (docs/RUNTIME_EXPANSION.md) ──
+  /** The person approved a tier-2/3 capability, extra sites or site actions in this job. */
+  "jobs.approve": { params: { jobId: string; approval: { tier: number; sites: string[]; siteActions: string[]; summary: string } }; result: {} };
+  "page.network": { params: { jobId: string; since?: number; filter?: string }; result: { mark: number; entries: import("../background/test-tab.ts").NetworkEntry[] } };
+  "page.state": { params: { jobId: string; request: unknown; ref?: string }; result: { result: unknown } };
+  "page.domMark": { params: { jobId: string; name: string }; result: { lines: number } };
+  "page.domDiff": { params: { jobId: string; from: string; to?: string }; result: { added: string[]; removed: string[] } };
+  "page.record": {
+    params: { jobId: string; ref: string; action: "click" | "hover" | "type"; text?: string };
+    result: { dom: { added: string[]; removed: string[] }; requests: import("../background/test-tab.ts").NetworkEntry[]; urlChanged: string | null };
+  };
+  "web.fetch": { params: { jobId: string; url: string }; result: { status: number; type: string; text: string } };
+  "tweaks.settings": { params: { id: string }; result: { specs: import("./manifest.ts").SettingSpec[]; values: Record<string, unknown>; disclosures: string[]; hasPage: boolean; origins: string[] } };
+  "tweaks.saveSettings": { params: { id: string; values: Record<string, unknown> }; result: {} };
+  /** From the panel (user gesture): grant host access for the tweak's connects origins. */
+  "tweaks.allowOrigins": { params: { id: string }; result: { granted: boolean } };
+  "bg.load": { params: { tweakId: string }; result: { manifest: TweakManifest; code: string; token: string; settings: Record<string, unknown> } };
+  "tweakpage.load": { params: { tweakId: string }; result: { manifest: TweakManifest; code: string; settings: Record<string, unknown> } };
+  "tweakpage.call": { params: { tweakId: string; op: string; args?: Record<string, unknown> }; result: { value: unknown } };
+  /** Open a tweak's page (page/index.js) in a new tab. */
+  "tweaks.openPage": { params: { id: string }; result: {} };
+  "bg.call": { params: { token: string; op: string; args?: Record<string, unknown> }; result: { value: unknown } };
+
   "auth.accessToken": { params: {}; result: { token: string } };
   "auth.status": { params: {}; result: { signedIn: boolean } };
   /** Starts sign-in and returns; listen for { type: "riff.authChanged" } for completion. */
@@ -49,7 +86,7 @@ export interface RpcMethods {
   /** One test-harness operation (src/background/harness-ops.ts) for the job's test tab. */
   "harness.op": { params: { jobId: string; files: TweakFiles; op: HarnessOp }; result: { result: unknown } };
   "tweaks.install": {
-    params: { jobId: string; raw: { manifest: string; code: string; tests: string }; draftHash: string; reason: string };
+    params: { jobId: string; raw: { manifest: string; code: string; tests: string; extras?: string }; draftHash: string; reason: string };
     result: { version: number; fingerprinted: string[]; notFound: string[] };
   };
   "tweaks.list": { params: { url?: string }; result: { tweaks: TweakRecord[] } };

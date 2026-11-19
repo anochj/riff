@@ -1,16 +1,104 @@
 /** Tweak manifest: types and validation. See docs/SPEC.md §6.2. */
 
 export const CAPABILITIES = [
+  // Tier 0: this page only, through handles.
   "style",
-  "dom.read",
+  "dom.read", // v1 alias: reading is always allowed
   "dom.write",
   "input",
   "keyboard",
   "media",
   "storage",
-  "main-world-bridge",
+  "image",
+  "block",
+  // Tier 1: leaves the page, bounded by the manifest (connects, declared services).
+  "network",
+  "clipboard",
+  "download",
+  "notify",
+  "tabs",
+  "menu",
+  "ai",
+  "schedule",
+  // Tier 2: the page's own JS and the site's API, through declared hooks.
+  "state",
+  "page-hook",
+  "site-actions",
+  "main-world-bridge", // v1 alias of page-hook
+  // Tier 3: raw DOM and code in the page's own world.
+  "full-access",
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
+
+/** Risk tier per capability (docs/RUNTIME_EXPANSION.md §2.2). */
+export const CAPABILITY_TIER: Record<Capability, 0 | 1 | 2 | 3> = {
+  style: 0, "dom.read": 0, "dom.write": 0, input: 0, keyboard: 0, media: 0, storage: 0, image: 0, block: 0,
+  network: 1, clipboard: 1, download: 1, notify: 1, tabs: 1, menu: 1, ai: 1, schedule: 1,
+  state: 2, "page-hook": 2, "site-actions": 2, "main-world-bridge": 2,
+  "full-access": 3,
+};
+
+/** An extra site a multi-site tweak runs on. The primary site is the manifest's own `matches`. */
+export interface PartSpec {
+  id: string;
+  matches: string[];
+  excludeMatches?: string[];
+  /** VFS file name inside the tweak, e.g. "parts/letterboxd.js". */
+  entry: string;
+  runAt?: RunAt;
+}
+
+/** A write to the person's account through the site's own API, sent with the page's fetch. */
+export interface SiteActionSpec {
+  id: string;
+  description: string;
+  method: "POST" | "PUT" | "PATCH" | "DELETE" | "GET";
+  /** URL with `*` wildcards, on one of the tweak's sites. */
+  url: string;
+  /** JSON body keys the request may carry (top level). Omit for no body. */
+  bodyKeys?: string[];
+  /** Accepted HTTP status range, default [200, 299]. */
+  okStatus?: [number, number];
+}
+
+/** App state a tweak reads (React/Vue components, stores, page globals). */
+export interface StateSpec {
+  id: string;
+  description: string;
+  source: "global" | "component" | "redux" | "json-script";
+  /** global: dotted path from window. component: CSS selector of a rendered element. json-script: selector of a <script type=json>. */
+  target: string;
+  /** Dotted path inside what the source yields, e.g. "hooks.2" or "props.items". */
+  path?: string;
+}
+
+export interface ScheduleSpec {
+  id: string;
+  /** Minutes between runs (Chrome alarms: 1 minute minimum). */
+  everyMinutes: number;
+}
+
+export interface SettingSpec {
+  id: string;
+  label: string;
+  type: "number" | "text" | "boolean" | "choice" | "secret";
+  default?: string | number | boolean;
+  options?: string[];
+  /** Secrets: the only origin the service worker attaches it to, and how. */
+  origin?: string;
+  header?: string;
+}
+
+/** Set by Riff (never the agent) when the person approves a tier-2/3 tweak or extra sites. */
+export interface Approval {
+  tier: number;
+  sites: string[];
+  siteActions: string[];
+  approvedAt: number;
+  summary: string;
+}
+
+export const LIBS = ["markdown", "csv", "dates", "fuzzy", "diff"] as const;
 
 export type World = "USER_SCRIPT" | "MAIN";
 export type RunAt = "document_start" | "document_end" | "document_idle";
@@ -59,6 +147,57 @@ export interface TweakManifest {
   actions: ActionSpec[];
   policy: { onBreak: BreakPolicy; maxRepairsPerDay: number };
   reloadOnDisable?: boolean;
+  // ── v2 (runtimeVersion 2.x) ──
+  /** Extra sites (multi-site tweaks). */
+  parts?: PartSpec[];
+  /** Origins `net` may reach ("https://api.example.com"), or "self" for each site's own origin. */
+  connects?: string[];
+  siteActions?: SiteActionSpec[];
+  state?: StateSpec[];
+  schedules?: ScheduleSpec[];
+  settings?: SettingSpec[];
+  libs?: string[];
+  /** Riff-owned. */
+  approval?: Approval;
+}
+
+/** The tweak's risk tier: its highest capability, or 1 if it reaches other sites. */
+export function tierOf(m: Pick<TweakManifest, "capabilities" | "parts" | "connects">): number {
+  let tier = 0;
+  for (const c of m.capabilities ?? []) tier = Math.max(tier, CAPABILITY_TIER[c] ?? 0);
+  if ((m.parts?.length ?? 0) > 0 || (m.connects ?? []).some((c) => c !== "self")) tier = Math.max(tier, 1);
+  return tier;
+}
+
+/** Hosts of the extra-site parts (what the person approves as "also runs on"). */
+export function partHosts(m: Pick<TweakManifest, "parts">): string[] {
+  const out = new Set<string>();
+  for (const p of m.parts ?? []) for (const pattern of p.matches) out.add(hostOfPattern(pattern));
+  return [...out].filter(Boolean);
+}
+
+export function hostOfPattern(pattern: string): string {
+  return (/^(?:\*|https?):\/\/([^/]*)\//.exec(pattern)?.[1] ?? "").toLowerCase().replace(/:\d+$/, "");
+}
+
+/** What a tweak can do beyond the page, in plain words (the card's disclosure lines). */
+export function disclosures(m: TweakManifest): string[] {
+  const caps = new Set(m.capabilities ?? []);
+  const out: string[] = [];
+  const others = (m.connects ?? []).filter((c) => c !== "self").map((c) => c.replace(/^https?:\/\//, ""));
+  if (caps.has("network") && others.length) out.push(`Gets data from ${others.join(", ")}`);
+  if (m.parts?.length) out.push(`Also runs on ${partHosts(m).join(", ")}`);
+  if (caps.has("ai")) out.push("Sends page text to ChatGPT");
+  if (caps.has("clipboard")) out.push("Can copy to your clipboard");
+  if (caps.has("download")) out.push("Can save files to your computer");
+  if (caps.has("notify")) out.push("Can show notifications");
+  if (caps.has("tabs")) out.push("Can open tabs");
+  if (caps.has("schedule")) out.push("Runs in the background on a schedule");
+  if (caps.has("state")) out.push("Reads the site's internal data");
+  if (caps.has("page-hook") || caps.has("main-world-bridge")) out.push("Changes how the site's own code behaves");
+  for (const a of m.siteActions ?? []) out.push(`Can ${a.description.charAt(0).toLowerCase()}${a.description.slice(1)}`);
+  if (caps.has("full-access")) out.push("Full access to this site's pages");
+  return out;
 }
 
 export interface ValidationIssue {
@@ -163,6 +302,8 @@ export function validateManifest(input: unknown): ValidationIssue[] {
       }
     });
 
+  v2Issues(m, caps as Capability[]).forEach((i) => issues.push(i));
+
   if (!m.policy || !["auto-fix", "notify", "disable"].includes(m.policy.onBreak)) add("policy.onBreak", "invalid");
   if (!m.policy || !Number.isInteger(m.policy.maxRepairsPerDay) || m.policy.maxRepairsPerDay < 0)
     add("policy.maxRepairsPerDay", "must be an integer ≥ 0");
@@ -170,7 +311,94 @@ export function validateManifest(input: unknown): ValidationIssue[] {
   return issues;
 }
 
-export const POSTCONDITION_KINDS = ["exists", "absent", "visible", "hidden", "attr", "text", "media"] as const;
+const ORIGIN_RE = /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i;
+const SCHEDULE_MIN = 1;
+
+/** Checks for the v2 fields (parts, connects, site actions, state, schedules, settings, libs). */
+function v2Issues(m: Partial<TweakManifest>, caps: Capability[]): ValidationIssue[] {
+  const out: ValidationIssue[] = [];
+  const add = (path: string, message: string) => out.push({ path, message });
+  const need = (cap: Capability, field: string) => !caps.includes(cap) && add(field, `needs the "${cap}" capability`);
+  const ids = new Set<string>();
+  const uniqueId = (id: unknown, path: string) => {
+    if (typeof id !== "string" || !ID_RE.test(id)) return add(`${path}.id`, "invalid id");
+    if (ids.has(`${path.split("[")[0]}:${id}`)) add(`${path}.id`, `duplicate id: ${id}`);
+    ids.add(`${path.split("[")[0]}:${id}`);
+  };
+  if (m.parts !== undefined) {
+    if (!Array.isArray(m.parts)) add("parts", "must be an array");
+    else
+      m.parts.forEach((p, i) => {
+        uniqueId(p?.id, `parts[${i}]`);
+        if (!Array.isArray(p?.matches) || !p.matches.length) add(`parts[${i}].matches`, "at least one match pattern");
+        else p.matches.forEach((x, j) => isValidMatchPattern(x) || add(`parts[${i}].matches[${j}]`, `invalid match pattern: ${x}`));
+        if (typeof p?.entry !== "string" || !/^parts\/[A-Za-z0-9_-]+\.js$/.test(p.entry)) add(`parts[${i}].entry`, 'must be "parts/<name>.js"');
+      });
+  }
+  if (m.connects !== undefined) {
+    if (!Array.isArray(m.connects)) add("connects", "must be an array");
+    else m.connects.forEach((c, i) => c === "self" || ORIGIN_RE.test(String(c)) || add(`connects[${i}]`, 'must be "self" or an origin like "https://api.example.com" (no path)'));
+    if (m.connects?.length) need("network", "connects");
+  }
+  if (m.siteActions !== undefined) {
+    if (!Array.isArray(m.siteActions)) add("siteActions", "must be an array");
+    else {
+      if (m.siteActions.length) need("site-actions", "siteActions");
+      m.siteActions.forEach((a, i) => {
+        const p = `siteActions[${i}]`;
+        uniqueId(a?.id, p);
+        if (typeof a?.description !== "string" || !a.description.trim()) add(`${p}.description`, "required, in plain words");
+        if (!["POST", "PUT", "PATCH", "DELETE", "GET"].includes(a?.method)) add(`${p}.method`, "must be GET, POST, PUT, PATCH or DELETE");
+        if (typeof a?.url !== "string" || !/^https?:\/\/[^/*]+\//.test(a.url)) add(`${p}.url`, "must be an absolute URL on the site (wildcards * only after the host)");
+        if (a?.bodyKeys !== undefined && (!Array.isArray(a.bodyKeys) || a.bodyKeys.some((k) => typeof k !== "string"))) add(`${p}.bodyKeys`, "must be an array of key names");
+      });
+    }
+  }
+  if (m.state !== undefined) {
+    if (!Array.isArray(m.state)) add("state", "must be an array");
+    else {
+      if (m.state.length) need("state", "state");
+      m.state.forEach((s, i) => {
+        uniqueId(s?.id, `state[${i}]`);
+        if (!["global", "component", "redux", "json-script"].includes(s?.source)) add(`state[${i}].source`, "must be global, component, redux or json-script");
+        if (typeof s?.target !== "string" || !s.target) add(`state[${i}].target`, "required");
+      });
+    }
+  }
+  if (m.schedules !== undefined) {
+    if (!Array.isArray(m.schedules)) add("schedules", "must be an array");
+    else {
+      if (m.schedules.length) need("schedule", "schedules");
+      m.schedules.forEach((s, i) => {
+        uniqueId(s?.id, `schedules[${i}]`);
+        if (typeof s?.everyMinutes !== "number" || s.everyMinutes < SCHEDULE_MIN) add(`schedules[${i}].everyMinutes`, `must be a number ≥ ${SCHEDULE_MIN}`);
+      });
+    }
+  }
+  if (m.settings !== undefined) {
+    if (!Array.isArray(m.settings)) add("settings", "must be an array");
+    else
+      m.settings.forEach((s, i) => {
+        uniqueId(s?.id, `settings[${i}]`);
+        if (typeof s?.label !== "string" || !s.label.trim()) add(`settings[${i}].label`, "required, in plain words");
+        if (!["number", "text", "boolean", "choice", "secret"].includes(s?.type)) add(`settings[${i}].type`, "must be number, text, boolean, choice or secret");
+        if (s?.type === "choice" && (!Array.isArray(s.options) || !s.options.length)) add(`settings[${i}].options`, "a choice needs options");
+        if (s?.type === "secret") {
+          if (!ORIGIN_RE.test(String(s.origin ?? ""))) add(`settings[${i}].origin`, "a secret needs the one origin it is sent to");
+          else if (!(m.connects ?? []).includes(String(s.origin))) add(`settings[${i}].origin`, "must also be listed in connects");
+          if (typeof s.header !== "string" || !/^[A-Za-z0-9-]+$/.test(s.header)) add(`settings[${i}].header`, 'a secret needs the request header it goes in, e.g. "x-api-key"');
+        }
+      });
+  }
+  if (m.libs !== undefined) {
+    if (!Array.isArray(m.libs)) add("libs", "must be an array");
+    else m.libs.forEach((l, i) => (LIBS as readonly string[]).includes(l) || add(`libs[${i}]`, `unknown lib; available: ${LIBS.join(", ")}`));
+  }
+  if (caps.includes("full-access") && m.world === "MAIN") add("world", 'keep world "USER_SCRIPT"; full access runs main.js in the page for you');
+  return out;
+}
+
+export const POSTCONDITION_KINDS =["exists", "absent", "visible", "hidden", "attr", "text", "media"] as const;
 const MEDIA_PROPS = ["playbackRate", "paused", "muted"];
 
 /**
@@ -217,6 +445,42 @@ export function capabilityLockViolations(before: TweakManifest, after: TweakMani
   const actions = new Set((after.actions ?? []).map((a) => a.id));
   const dropped = (before.actions ?? []).filter((a) => !actions.has(a.id)).map((a) => a.id);
   if (dropped.length) out.push(`removes actions: ${dropped.join(", ")}`);
+  // v2: a repair may keep or shrink what reaches beyond the page, never add to it.
+  const addedOf = (a: string[] = [], b: string[] = []) => a.filter((x) => !b.includes(x));
+  const connects = addedOf(after.connects, before.connects);
+  if (connects.length) out.push(`adds connects: ${connects.join(", ")}`);
+  const hosts = addedOf(partHosts(after), partHosts(before));
+  if (hosts.length) out.push(`adds sites: ${hosts.join(", ")}`);
+  const siteActions = (after.siteActions ?? []).filter((a) => {
+    const prev = (before.siteActions ?? []).find((p) => p.id === a.id);
+    return !prev || prev.method !== a.method || prev.url !== a.url || addedOf(a.bodyKeys, prev.bodyKeys).length > 0;
+  });
+  if (siteActions.length) out.push(`adds or widens site actions: ${siteActions.map((a) => a.id).join(", ")}`);
+  const schedules = addedOf((after.schedules ?? []).map((s) => s.id), (before.schedules ?? []).map((s) => s.id));
+  if (schedules.length) out.push(`adds schedules: ${schedules.join(", ")}`);
+  const faster = (after.schedules ?? []).filter((s) => {
+    const prev = (before.schedules ?? []).find((p) => p.id === s.id);
+    return prev && s.everyMinutes < prev.everyMinutes;
+  });
+  if (faster.length) out.push(`runs schedules more often: ${faster.map((s) => s.id).join(", ")}`);
+  const state = (after.state ?? []).filter((s) => !(before.state ?? []).some((p) => p.id === s.id && p.source === s.source));
+  if (state.length) out.push(`adds state sources: ${state.map((s) => s.id).join(", ")}`);
+  return out;
+}
+
+/** Approval needed before install: tier 2–3, or extra sites, that the job hasn't approved yet. */
+export function approvalNeeded(m: TweakManifest, approved: Approval | undefined, previous?: TweakManifest): string[] {
+  const out: string[] = [];
+  const tier = tierOf(m);
+  const prevApproved = previous?.approval;
+  const have = Math.max(approved?.tier ?? 0, prevApproved?.tier ?? 0);
+  if (tier >= 2 && have < tier) out.push(`this tweak needs tier ${tier} (${tier === 3 ? "full access" : "the site's internal data, code or account actions"})`);
+  const sites = new Set([...(approved?.sites ?? []), ...(prevApproved?.sites ?? []), ...(previous ? partHosts(previous) : [])]);
+  const newSites = partHosts(m).filter((h) => !sites.has(h));
+  if (newSites.length) out.push(`it also runs on ${newSites.join(", ")}`);
+  const actions = new Set([...(approved?.siteActions ?? []), ...(prevApproved?.siteActions ?? [])]);
+  const newActions = (m.siteActions ?? []).filter((a) => !actions.has(a.id) && !(previous?.siteActions ?? []).some((p) => p.id === a.id && p.url === a.url && p.method === a.method));
+  if (newActions.length) out.push(`it can ${newActions.map((a) => a.description.toLowerCase()).join(", ")}`);
   return out;
 }
 
@@ -235,12 +499,27 @@ export const DEFAULT_POLICY: TweakManifest["policy"] = { onBreak: "auto-fix", ma
  * person's words: the build request, then each follow-up appended; a repair keeps it. Policy is
  * kept from the installed version (or the default).
  */
-export function ownedFields(kind: "build" | "refine" | "repair", request: string, before: TweakManifest | undefined): Pick<TweakManifest, "intent" | "policy"> {
+export function ownedFields(kind: "build" | "refine" | "repair", request: string, before: TweakManifest | undefined, approved?: Approval): Pick<TweakManifest, "intent" | "policy" | "approval"> {
   const policy = before?.policy ?? DEFAULT_POLICY;
-  if (kind === "build" || !before) return { intent: request, policy };
+  // The approval is the person's: the job's own (from request_capability) merged over the installed one.
+  const approval = mergeApproval(before?.approval, approved);
+  const withApproval = <T extends object>(o: T) => (approval ? { ...o, approval } : { ...o, approval: undefined });
+  if (kind === "build" || !before) return withApproval({ intent: request, policy });
   // A job may install more than once; append the follow-up only once.
-  if (kind === "refine") return { intent: before.intent.endsWith(`\nThen: ${request}`) ? before.intent : `${before.intent}\nThen: ${request}`, policy };
-  return { intent: before.intent, policy };
+  if (kind === "refine") return withApproval({ intent: before.intent.endsWith(`\nThen: ${request}`) ? before.intent : `${before.intent}\nThen: ${request}`, policy });
+  return withApproval({ intent: before.intent, policy });
+}
+
+export function mergeApproval(a: Approval | undefined, b: Approval | undefined): Approval | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    tier: Math.max(a.tier, b.tier),
+    sites: [...new Set([...a.sites, ...b.sites])],
+    siteActions: [...new Set([...a.siteActions, ...b.siteActions])],
+    approvedAt: Math.max(a.approvedAt, b.approvedAt),
+    summary: b.summary || a.summary,
+  };
 }
 
 /**

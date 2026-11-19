@@ -13,6 +13,8 @@ import { createTools, type PlanItem, type ToolContext } from "./tools.ts";
 import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
 
 export const BUDGET = { maxTurns: 40, maxToolCalls: 120, maxWallMs: 20 * 60 * 1000 } as const;
+/** Builds and refines can be app-sized (docs/RUNTIME_EXPANSION.md §5.3); repairs keep the tight budget. */
+export const PROJECT_BUDGET = { maxTurns: 80, maxToolCalls: 260, maxWallMs: 40 * 60 * 1000 } as const;
 
 export const riffModels = createModels();
 riffModels.setProvider(openaiProvider());
@@ -50,7 +52,8 @@ export function createRiffAgent(job: RiffJob): Agent {
   let toolCalls = 0;
   /** Time spent waiting on the person doesn't count against the wall-clock budget. */
   let waitedMs = 0;
-  const exhausted = () => turns >= BUDGET.maxTurns || toolCalls >= BUDGET.maxToolCalls || Date.now() - started - waitedMs >= BUDGET.maxWallMs;
+  const budget = job.kind === "repair" ? BUDGET : PROJECT_BUDGET;
+  const exhausted = () => turns >= budget.maxTurns || toolCalls >= budget.maxToolCalls || Date.now() - started - waitedMs >= budget.maxWallMs;
   const ask = job.ask
     ? async (question: string, options: string[]) => {
         const t0 = Date.now();
@@ -88,7 +91,7 @@ export function createRiffAgent(job: RiffJob): Agent {
       const a = (args ?? {}) as Record<string, unknown>;
       // The gate is synchronous; fetch what it needs about an input target first (SPEC §5.7).
       let described: { name?: string; nearbyText?: string } | undefined;
-      if (toolCall.name === "input" && typeof a.ref === "string") {
+      if ((toolCall.name === "input" || toolCall.name === "record") && typeof a.ref === "string") {
         const { description } = await call("page.describeRef", { jobId: job.id, ref: a.ref }).catch(() => ({ description: null }));
         // Fail closed: if we can't read the target right now, don't touch it.
         if (!description) return { block: true, reason: `couldn't read ${a.ref} on the page right now; run inspect again and use a current ref` };

@@ -2,6 +2,7 @@
  * Offscreen agent host (SPEC §3.1). Runs one job at a time with pi-agent-core.
  * Only chrome.runtime is available here; all privileged work goes through RPC.
  */
+import "./bg-host.ts";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
@@ -21,7 +22,7 @@ export interface StartJobMessage {
 }
 
 async function loadDocs(): Promise<Record<string, string>> {
-  const paths = ["runtime.d.ts", "testing.d.ts", "manifest.d.ts"];
+  const paths = ["runtime.d.ts", "testing.d.ts", "manifest.d.ts", "recipes.md"];
   const entries = await Promise.all(
     paths.map(async (p) => [`/docs/${p}`, await (await fetch(chrome.runtime.getURL(`docs/${p}`))).text()] as const),
   );
