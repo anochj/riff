@@ -67,3 +67,28 @@ test("matchesUrl follows Chrome match-pattern rules", async () => {
   expect(matchesUrl("https://example.com/*", "http://example.com/")).toBe(false);
   expect(matchesUrl("*://*/*", "ftp://x/")).toBe(false);
 });
+
+test("repairs can't drop actions; intent is not part of the lock (Riff owns it)", () => {
+  expect(capabilityLockViolations(manifest, { ...manifest, actions: [] })).toEqual(["removes actions: selectDub"]);
+  expect(capabilityLockViolations(manifest, { ...manifest, intent: "something else" })).toEqual([]);
+});
+
+test("ownedFields: intent is the person's words, policy stays", async () => {
+  const { ownedFields, DEFAULT_POLICY } = await import("../src/shared/manifest.ts");
+  expect(ownedFields("build", "hide ads", undefined)).toEqual({ intent: "hide ads", policy: DEFAULT_POLICY });
+  const before = { ...manifest, policy: { onBreak: "notify" as const, maxRepairsPerDay: 1 } };
+  expect(ownedFields("refine", "bigger", before)).toEqual({ intent: `${manifest.intent}\nThen: bigger`, policy: before.policy });
+  expect(ownedFields("repair", "couldn't find x", before)).toEqual({ intent: manifest.intent, policy: before.policy });
+});
+
+test("siteScopeIssues keeps matches on the start site", async () => {
+  const { siteScopeIssues } = await import("../src/shared/manifest.ts");
+  const start = "https://www.bbc.co.uk/news/123";
+  expect(siteScopeIssues(["*://www.bbc.co.uk/news/*", "https://*.bbc.co.uk/*"], start)).toEqual([]);
+  expect(siteScopeIssues(["*://*/*"], start)).toHaveLength(1);
+  expect(siteScopeIssues(["*://*.co.uk/*"], start)).toHaveLength(1);
+  expect(siteScopeIssues(["*://evil.test/*"], start)).toHaveLength(1);
+  expect(siteScopeIssues(["file:///*"], start)).toHaveLength(1);
+  // Patterns the installed version already had stay allowed.
+  expect(siteScopeIssues(["*://m.bbc.com/*"], start, ["*://m.bbc.com/*"])).toEqual([]);
+});

@@ -39,10 +39,10 @@ interface Action {
 interface Manifest {
   id: string; // given; don't change
   name: string; // short, plain words, for the person
-  intent: string; // the person's request
+  intent: string; // the person's request; Riff sets it on install, so any value is fine
   version: number;
   runtimeVersion: "1.0.0";
-  /** Chrome match patterns, as narrow as the request allows, e.g. "*://example.com/watch/*". */
+  /** Chrome match patterns, as narrow as the request allows, e.g. "*://example.com/watch/*". Only this site (or *.its-domain); install refuses others. */
   matches: string[];
   excludeMatches?: string[];
   runAt: "document_start" | "document_end" | "document_idle";
@@ -52,6 +52,7 @@ interface Manifest {
   anchors: Anchor[];
   /** Every state-changing click, performed with act(id). */
   actions: Action[];
+  /** Riff keeps the person's setting on install; use {"onBreak":"auto-fix","maxRepairsPerDay":3}. */
   policy: { onBreak: "auto-fix" | "notify" | "disable"; maxRepairsPerDay: number };
 }
 

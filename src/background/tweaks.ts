@@ -7,7 +7,8 @@ import { draftHash } from "../agent/vfs.ts";
 import { checkTweakCode } from "../checker/index.ts";
 import type { Fingerprint } from "../heal/fingerprint.ts";
 import { Store, type ActivityRecord, type FingerprintRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
-import { capabilityLockViolations, matchesUrl, validateManifest, type TweakManifest } from "../shared/manifest.ts";
+import { droppedAssertions } from "../checker/tests-lock.ts";
+import { capabilityLockViolations, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
 import { jobRecord } from "./jobs.ts";
 import { pageFor } from "./pages.ts";
 import { register, unregister, worldIdFor, wrapBody } from "./registry.ts";
@@ -81,22 +82,32 @@ export async function resolveToken(token: unknown): Promise<{ tweakId: string; d
  */
 export async function installDraft(jobId: string, raw: RawDraft, testedHash: string, reason: string): Promise<{ version: number; fingerprinted: string[]; notFound: string[] }> {
   if ((await draftHash(raw)) !== testedHash) throw new Error("install refused: these files are not the draft that passed run_tests");
-  const parsed = JSON.parse(raw.manifest) as TweakManifest;
+  const drafted = JSON.parse(raw.manifest) as TweakManifest;
   const job = await jobRecord(jobId);
   if (!job || job.status !== "running") throw new Error("install refused: no running job");
-  if (parsed.id !== job.tweakId) throw new Error(`install refused: this job owns tweak ${job.tweakId}, but the manifest id is ${parsed.id}`);
-  const issues = validateManifest(parsed);
+  if (drafted.id !== job.tweakId) throw new Error(`install refused: this job owns tweak ${job.tweakId}, but the manifest id is ${drafted.id}`);
+  const issues = validateManifest(drafted);
   if (issues.length) throw new Error(`install refused: manifest invalid: ${issues.map((i) => `${i.path} ${i.message}`).join("; ")}`);
-  const codeIssues = checkTweakCode(raw.code, { capabilities: parsed.capabilities });
+  const codeIssues = checkTweakCode(raw.code, { capabilities: drafted.capabilities });
   if (codeIssues.length) throw new Error(`install refused: tweak.js fails the checker: ${codeIssues.map((i) => i.message).join("; ")}`);
 
-  return withTweakLock(parsed.id, async () => {
+  return withTweakLock(drafted.id, async () => {
+    const stopped = async () => (await jobRecord(jobId))?.status !== "running";
+    if (await stopped()) throw new Error("install refused: the job was stopped");
     const s = await db();
-    const before = await s.get<TweakRecord>("tweaks", parsed.id);
-    if (job.kind === "repair" && before) {
-      const violations = capabilityLockViolations(before.manifest, parsed);
+    const before = await s.get<TweakRecord>("tweaks", drafted.id);
+    const scope = siteScopeIssues(drafted.matches, job.startUrl, before?.manifest.matches);
+    if (scope.length) throw new Error(`install refused: ${scope.join("; ")}`);
+    if (job.kind === "repair") {
+      if (!before) throw new Error("install refused: there is no installed tweak to repair");
+      const violations = capabilityLockViolations(before.manifest, drafted);
       if (violations.length) throw new Error(`install refused (capability lock): ${violations.join("; ")}`);
+      const previous = await s.get<VersionRecord>("versions", [before.id, before.version]);
+      const dropped = previous ? droppedAssertions(previous.tests, raw.tests) : [];
+      if (dropped.length) throw new Error(`install refused: a repair keeps every original assertion: ${dropped.join("; ")}`);
     }
+    // Intent and policy are Riff's, not the agent's. They don't affect the tests that passed.
+    const parsed: TweakManifest = { ...drafted, ...ownedFields(job.kind, job.request, before?.manifest) };
 
     // Golden fingerprints from the real elements in the test tab (SPEC §10.5).
     const tab = pageFor(jobId);
@@ -127,6 +138,9 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
       } else notFound.push(anchor.id);
     }
 
+    // The job may have been cancelled while this install waited for the lock or captured
+    // fingerprints (the person turned the tweak off mid-repair). Check again before committing.
+    if (await stopped()) throw new Error("install refused: the job was stopped");
     const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, reason, draftHash: testedHash, createdAt: now });
     try {
       await register(saved.manifest, raw.code, await tokenFor(parsed.id));
@@ -237,15 +251,24 @@ export async function currentVersion(id: string): Promise<{ tweak: TweakRecord; 
   return { tweak, version };
 }
 
-export function setEnabled(id: string, enabled: boolean): Promise<void> {
+/** `reload: false` leaves open tabs alone (background changes must not reload the person's page). */
+export function setEnabled(id: string, enabled: boolean, options: { reload?: boolean } = {}): Promise<void> {
   return withTweakLock(id, async () => {
     const { tweak, version } = await currentVersion(id); // fresh read inside the lock
     if (enabled) await register(version.manifest, version.code, await tokenFor(id));
     else await unregister(id);
     await (await db()).put("tweaks", { ...tweak, enabled, updatedAt: Date.now() });
     await logActivity({ tweakId: id, kind: enabled ? "enable" : "disable", message: enabled ? "turned on" : "turned off" });
-    await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id) } : undefined);
+    if (options.reload !== false) await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id) } : undefined);
   });
+}
+
+/** The version undo would go back to, if any (same walk as undo). */
+export async function previousVersionNumber(id: string): Promise<number | undefined> {
+  const { version: current } = await currentVersion(id);
+  const effective = current.restores ?? current.version;
+  const versions = (await (await db()).byTweak<VersionRecord>("versions", id)).filter((v) => v.restores === undefined && v.version < effective);
+  return versions.length ? Math.max(...versions.map((v) => v.version)) : undefined;
 }
 
 /**

@@ -103,3 +103,16 @@ test("assignments to globals are blocked", () => {
   expect(messages(`Promise = function () {};`)).toContain("cannot assign to `Promise`; declare your own variable");
   expect(messages(`let n = 0; n += 1; n++; log(n);`)).toEqual([]);
 });
+
+// Codex review: global bindings could be replaced through destructuring or for-of targets.
+test("destructuring and for-of can't assign to globals; own variables are fine", async () => {
+  const { checkTweakCode } = await import("../src/checker/index.ts");
+  const msgs = (code: string, mode: "tweak" | "tests" = "tweak") => checkTweakCode(code, { capabilities: ["dom.read"], mode }).map((i) => i.message);
+  expect(msgs("[Promise] = [1];").join(" ")).toContain("cannot assign to `Promise`");
+  expect(msgs("({ Math } = { Math: 1 });").join(" ")).toContain("cannot assign to `Math`");
+  expect(msgs("({ a: { b: JSON } } = { a: { b: 1 } });").join(" ")).toContain("cannot assign to `JSON`");
+  expect(msgs("[...Array] = [];").join(" ")).toContain("cannot assign to `Array`");
+  expect(msgs("for (Promise of [1]) {}").join(" ")).toContain("cannot assign to `Promise`");
+  expect(msgs("({ expect } = { expect: 1 });", "tests").join(" ")).toContain("cannot assign to `expect`");
+  expect(msgs("let a, b; [a, b] = [1, 2]; ({ a = 3 } = {}); for (a of [1]) {}")).toEqual([]);
+});

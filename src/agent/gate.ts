@@ -4,7 +4,8 @@
  */
 import type { BeforeToolCallResult } from "@earendil-works/pi-agent-core";
 import { checkTweakCode } from "../checker/index.ts";
-import { capabilityLockViolations, type TweakManifest } from "../shared/manifest.ts";
+import { droppedAssertions } from "../checker/tests-lock.ts";
+import { capabilityLockViolations, siteScopeIssues, type TweakManifest } from "../shared/manifest.ts";
 
 export const DESTRUCTIVE_WORDS = [
   "buy", "pay", "checkout", "check out", "order", "purchase", "send", "post", "publish", "delete", "remove",
@@ -16,8 +17,13 @@ export const DESTRUCTIVE_RE = new RegExp(`\\b(${DESTRUCTIVE_WORDS.map((w) => w.r
 export interface GateState {
   kind: "build" | "refine" | "repair";
   manifest: TweakManifest;
-  /** Manifest of the installed version a repair started from. */
+  /** Manifest of the installed version a refine or repair started from. */
   originalManifest?: TweakManifest;
+  /** tests.js of that version, and of the current draft (repairs may not drop assertions). */
+  originalTests?: string;
+  currentTests?: string;
+  /** The page the job started on: match patterns stay on its site. */
+  startUrl: string;
   /** Hash of the draft that last passed run_tests, if any. */
   passedDraftHash?: string;
   currentDraftHash: string;
@@ -55,9 +61,13 @@ export function gate(tool: string, args: Record<string, unknown>, s: GateState):
     case "install": {
       if (!s.passedDraftHash || s.passedDraftHash !== s.currentDraftHash)
         return block("install refused: the current draft has not passed run_tests. Run the tests first.");
+      const scope = siteScopeIssues(Array.isArray(s.manifest.matches) ? s.manifest.matches : [], s.startUrl, s.originalManifest?.matches);
+      if (scope.length) return block(`install refused: ${scope.join("; ")}`);
       if (s.kind === "repair" && s.originalManifest) {
         const violations = capabilityLockViolations(s.originalManifest, s.manifest);
         if (violations.length) return block(`install refused (capability lock): ${violations.join("; ")}`);
+        const dropped = s.originalTests !== undefined ? droppedAssertions(s.originalTests, s.currentTests ?? "") : [];
+        if (dropped.length) return block(`install refused: a repair keeps every original assertion (only targets and expected text may change). Keep each test as a top-level test() call with no return, and each assertion as an \`await expect(...)\` statement directly in its body: ${dropped.join("; ")}`);
       }
       return undefined;
     }

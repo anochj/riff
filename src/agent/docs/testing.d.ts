@@ -5,6 +5,9 @@
  * standard built-ins are available (the code checker enforces this); assertions poll for 5 s.
  * Tests run with the person's cookies: destructive clicks (buy, send, delete, …) are refused and
  * non-GET requests are blocked.
+ * Write each test as a top-level test() call, and each assertion as an `await expect(...)` statement
+ * directly in the test body (not inside if, loops or helpers, and no `return`). Automatic repairs
+ * must keep every assertion, and only count ones written this way.
  *
  *   test("speeds up while space is held", async ({ page, anchor }) => {
  *     await page.press("Space", { hold: 1000 });

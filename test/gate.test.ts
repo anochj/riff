@@ -16,6 +16,7 @@ const state = (over: Partial<GateState> = {}): GateState => ({
   currentDraftHash: "h1",
   passedDraftHash: "h1",
   budgetExhausted: false,
+  startUrl: "https://example.com/start",
   describeRef: (ref) => ({ e1: { name: "Episode 3" }, e2: { name: "Place order" }, e3: { name: "", nearbyText: "Delete account" } })[ref],
   isAllowedUrl: (url) => new URL(url).hostname === "example.com",
   ...over,
@@ -51,4 +52,17 @@ test("repairs cannot widen capabilities", () => {
 
 test("everything stops when the budget is spent", () => {
   expect(gate("read", {}, state({ budgetExhausted: true }))?.block).toBe(true);
+});
+
+test("install keeps matches on the job's site", () => {
+  const wide = { ...manifest, matches: ["*://*/*"] } as TweakManifest;
+  expect(gate("install", {}, state({ manifest: wide }))?.reason).toContain("reaches beyond example.com");
+});
+
+test("repairs keep every original assertion", () => {
+  const originalTests = `test("t", async ({ anchor }) => { await expect(anchor("a")).toBeVisible(); });`;
+  const ok = gate("install", {}, state({ kind: "repair", originalManifest: manifest, originalTests, currentTests: originalTests.replace('"a"', '"b"') }));
+  expect(ok).toBeUndefined();
+  const r = gate("install", {}, state({ kind: "repair", originalManifest: manifest, originalTests, currentTests: `test("t", async () => {});` }));
+  expect(r?.reason).toContain("no longer checks toBeVisible()");
 });

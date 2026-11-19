@@ -4,7 +4,7 @@
  */
 import type { TweakManifest } from "../shared/manifest.ts";
 import type { RpcHandlers } from "../shared/rpc.ts";
-import { WORLD_CSP, guardForMarker, wrapBody } from "./registry.ts";
+import { WORLD_CSP, draftKey, guardForMarker, wrapBody } from "./registry.ts";
 import { runHarnessOp } from "./harness-ops.ts";
 import { jobRecord } from "./jobs.ts";
 import { draftTokenFor } from "./tweaks.ts";
@@ -123,7 +123,7 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
     allFrames: false, // child frames don't carry the marker; they're injected after load (below)
     world: "USER_SCRIPT",
     worldId,
-    js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id)), TEST_MARKER, shortId(jobId)) }],
+    js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id), draftKey(files.manifest, files.code)), TEST_MARKER, shortId(jobId)) }],
   };
   const existing = await chrome.userScripts.getScripts({ ids: [script.id] });
   if (existing.length) await chrome.userScripts.update([script]);
@@ -142,16 +142,33 @@ export async function loadWithDraft(jobId: string, tab: TestTab, files: { manife
   await registerDraft(jobId, files, startUrl);
   tab.consoleLog.length = 0;
   await tab.navigate(markUrl(url, jobId));
+  if ((await bootedDraft(tab, files)) === "stale") {
+    // Chrome can serve the previous registration to a load that starts right after update();
+    // a second load gets the new one. Never test an older draft (M2 E2E).
+    log(jobId)("an older draft booted; reloading");
+    await tab.navigate(markUrl(url, jobId));
+    if ((await bootedDraft(tab, files)) === "stale") throw new Error("the test tab kept running an older version of the draft; run the tests again");
+  }
   await ensureDraftRunning(jobId, tab, files);
+}
+
+/** Which draft the page's world booted: this one (`current`), an older one (`stale`), or none. */
+async function bootedDraft(tab: TestTab, files: { manifest: TweakManifest; code: string }): Promise<"current" | "stale" | "none"> {
+  const tweakId = files.manifest.id;
+  const [top] = await chrome.userScripts.execute({ target: { tabId: tab.tabId }, world: "USER_SCRIPT", worldId: draftWorldId(tweakId), js: [{ code: "[globalThis.__riffBooted ?? null, globalThis.__riffBootedDraft ?? null]" }] });
+  const [id, key] = (top?.result as [string | null, string | null] | undefined) ?? [null, null];
+  if (id !== tweakId) return "none";
+  return key === draftKey(files.manifest, files.code) ? "current" : "stale";
 }
 
 /** The runtime marks its world when it boots; inject the old way anywhere it didn't. */
 async function ensureDraftRunning(jobId: string, tab: TestTab, files: { manifest: TweakManifest; code: string }): Promise<void> {
   const worldId = draftWorldId(files.manifest.id);
-  const [top] = await chrome.userScripts.execute({ target: { tabId: tab.tabId }, world: "USER_SCRIPT", worldId, js: [{ code: "globalThis.__riffBooted ?? null" }] });
+  const booted = await bootedDraft(tab, files);
   const token = draftTokenFor(jobId, files.manifest.id);
   try {
-    if (top?.result !== files.manifest.id) {
+    if (booted === "stale") throw new Error("an older version of the draft is running in the test tab");
+    if (booted === "none") {
       log(jobId)("draft wasn't registered for this URL (marker lost?); injecting after load");
       await executeInWorld(tab, worldId, files.manifest, files.code, token, files.manifest.allFrames);
       return;
@@ -174,7 +191,7 @@ async function executeInWorld(tab: TestTab, worldId: string, manifest: TweakMani
     target: frameIds ? { tabId: tab.tabId, frameIds } : { tabId: tab.tabId, allFrames },
     world: "USER_SCRIPT",
     worldId,
-    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token) }],
+    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, draftKey(manifest, body)) }],
   });
   // Mirror installation: every matching frame counts, not just the top one (M1 review).
   const failed = results.find((r) => r.error);

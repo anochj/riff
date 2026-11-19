@@ -28,6 +28,8 @@ const HEALTH_LABELS: Record<string, string> = {
   broken: "Stopped working",
 };
 
+type RepairState = { state: string; message?: string; notBefore?: number };
+
 interface FeedItem {
   kind: "you" | "riff" | "error" | "done";
   text: string;
@@ -39,6 +41,7 @@ interface JobEvent {
   kind: "status" | "say" | "tool" | "plan" | "error";
   status?: string;
   summary?: string;
+  jobKind?: string;
   text?: string;
   name?: string;
   phase?: "start" | "end";
@@ -66,6 +69,12 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
   const [site, setSite] = useState<{ origin: string; tabId: number } | undefined>();
   const [tweaks, setTweaks] = useState<TweakRecord[]>([]);
   const [health, setHealth] = useState<Record<string, { status: string; detail: string }>>({});
+  const [repairs, setRepairs] = useState<Record<string, RepairState>>({});
+  const refreshHealth = useCallback(async (ids: string[]) => {
+    const r = await call("tweaks.health", { ids }).catch(() => ({ health: {}, repairs: {} }));
+    setHealth(r.health);
+    setRepairs(r.repairs);
+  }, []);
 
   const loadTweaks = useCallback(async () => {
     const tab = await activeTab();
@@ -74,8 +83,8 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
     setSite(h && tab?.id !== undefined ? { origin: new URL(tab.url!).origin, tabId: tab.id } : undefined);
     const list = h ? (await call("tweaks.list", { url: tab!.url! }).catch(() => ({ tweaks: [] }))).tweaks : [];
     setTweaks(list);
-    if (list.length) setHealth((await call("tweaks.health", { ids: list.map((t) => t.id) }).catch(() => ({ health: {} }))).health);
-  }, []);
+    if (list.length) await refreshHealth(list.map((t) => t.id));
+  }, [refreshHealth]);
 
   // Health changes arrive from page visits the panel doesn't see; refresh while it is open.
   useEffect(() => {
@@ -83,10 +92,10 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
     const ids = tweaks.map((t) => t.id);
     const timer = setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      void call("tweaks.health", { ids }).then((r) => setHealth(r.health), () => {});
+      void refreshHealth(ids);
     }, 30_000);
     return () => clearInterval(timer);
-  }, [tweaks]);
+  }, [tweaks, refreshHealth]);
 
   useEffect(() => {
     void loadTweaks();
@@ -96,6 +105,8 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
     chrome.tabs.onUpdated.addListener(onTab);
     const onMessage = (m: JobEvent, sender: chrome.runtime.MessageSender) => {
       if (m?.type !== "riff.jobEvent" || sender.id !== chrome.runtime.id) return;
+      // Background repairs change tweak cards even when the panel isn't following them.
+      if (m.kind === "status" && m.jobId !== jobRef.current && (m.status === "done" || m.status === "failed")) void loadTweaks();
       // Only the job this panel is following (M1 review: other jobs' events cleared it).
       if (!jobRef.current || m.jobId !== jobRef.current) return;
       if (m.kind === "plan" && m.plan) setPlan(m.plan);
@@ -105,7 +116,9 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
       else if (m.kind === "status" && (m.status === "done" || m.status === "failed")) {
         setJobId(undefined);
         setActivity(undefined);
-        setFeed((f) => [...f, { kind: m.status === "done" ? "done" : "error", text: m.status === "done" ? "Done — the change is on." : `Couldn't finish: ${m.summary ?? "unknown error"}` }]);
+        const repair = m.jobKind === "repair";
+        const text = m.status === "done" ? (repair ? "Fixed — it works again." : "Done — the change is on.") : `${repair ? "Couldn't fix it this time" : "Couldn't finish"}: ${m.summary ?? "unknown error"}`;
+        setFeed((f) => [...f, { kind: m.status === "done" ? "done" : "error", text }]);
         void loadTweaks();
       }
     };
@@ -149,6 +162,8 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
   const toggle = (t: TweakRecord) =>
     void call("tweaks.setEnabled", { id: t.id, enabled: !t.enabled }).then(loadTweaks, (e: unknown) => onError(e instanceof Error ? e.message : String(e)));
   const undo = (t: TweakRecord) => void call("tweaks.undo", { id: t.id }).then(loadTweaks, (e: unknown) => onError(e instanceof Error ? e.message : String(e)));
+  const retryRepair = (t: TweakRecord) => void call("repairs.retry", { id: t.id }).then(loadTweaks, (e: unknown) => onError(e instanceof Error ? e.message : String(e)));
+  const undoRepair = (t: TweakRecord) => void call("repairs.undo", { id: t.id }).then(loadTweaks, (e: unknown) => onError(e instanceof Error ? e.message : String(e)));
 
   return (
     <>
@@ -160,15 +175,40 @@ export function Workspace({ onError }: { onError(message: string | undefined): v
               <label>
                 <input type="checkbox" checked={t.enabled} onChange={() => toggle(t)} /> {t.manifest.name}
               </label>
-              {t.enabled && HEALTH_LABELS[health[t.id]?.status ?? ""] && (
-                <span className={`badge ${health[t.id]!.status}`} title={health[t.id]!.detail || undefined}>
-                  {HEALTH_LABELS[health[t.id]!.status]}
+              {repairs[t.id] && repairs[t.id]!.state !== "failed" ? (
+                <span className="badge fixing" title={health[t.id]?.detail || "The site changed; Riff is fixing it in the background."}>
+                  {repairs[t.id]!.state === "waiting" ? "Will fix soon" : "Fixing…"}
                 </span>
+              ) : repairs[t.id]?.state === "failed" ? (
+                <span className="badge broken" title={health[t.id]?.detail || undefined}>
+                  {t.enabled ? "Stopped working" : "Couldn't fix"}
+                </span>
+              ) : (
+                t.enabled &&
+                HEALTH_LABELS[health[t.id]?.status ?? ""] && (
+                  <span className={`badge ${health[t.id]!.status}`} title={health[t.id]!.detail || undefined}>
+                    {HEALTH_LABELS[health[t.id]!.status]}
+                  </span>
+                )
               )}
-              {t.version > 1 && (
+              {t.version > 1 && repairs[t.id]?.state !== "failed" && (
                 <button className="link" onClick={() => undo(t)} title="Go back to the previous version">
                   Undo
                 </button>
+              )}
+              {repairs[t.id]?.state === "failed" && (
+                <div className="repair-failed">
+                  <p className="fine">
+                    {t.enabled ? "It stopped working after a site change." : "It stopped working after a site change and Riff couldn't fix it, so it's off for now."}
+                    {repairs[t.id]!.message ? ` (${repairs[t.id]!.message}.)` : ""}
+                  </p>
+                  <button className="link" onClick={() => retryRepair(t)}>{t.enabled ? "Fix it" : "Try again"}</button>
+                  {t.version > 1 && (
+                    <button className="link" onClick={() => undoRepair(t)} title="Go back to the previous version and turn it on">
+                      Undo
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ))}

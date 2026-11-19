@@ -4,7 +4,8 @@
  */
 import { serve, type HealthEvent } from "../shared/rpc.ts";
 import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
-import { enqueue, failOrphanedJobs, finish, recoverAfterRestart, running as runningJob, setAgentHostStarter } from "./jobs.ts";
+import { enqueue, failOrphanedJobs, finish, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook } from "./jobs.ts";
+import { IDLE_SECONDS, kick as kickRepairs, noteHealth, onJobFinished, onToggledByPerson, registerNotificationHandlers, REPAIR_ALARM, repairStatus, retryNow, undoAfterFailure, updateBadge } from "./repair.ts";
 import { recordHealth, tweakHealth } from "./health.ts";
 import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
 import { draftJobFor, fingerprintsFor, installDraft, installedHasCapability, listTweaks, reregisterAll, resolveToken, setEnabled, undo } from "./tweaks.ts";
@@ -12,6 +13,7 @@ import { WORLD_CSP } from "./registry.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
 import type { SelfTestStep } from "../shared/rpc.ts";
 import { selfTest } from "./self-test.ts";
+import type { JobCause } from "./repair-policy.ts";
 import { testTabSelfTest } from "./testtab-self-test.ts";
 import { worldsSelfTest } from "./worlds-self-test.ts";
 
@@ -60,17 +62,37 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 });
 
 setAgentHostStarter(() => ensureAgentHost());
+setJobFinishedHook(onJobFinished);
+
+// ── Auto-repair wake-ups (SPEC §11.4): alarms, idle, and the person arriving on a site ──
+registerNotificationHandlers();
+chrome.idle.setDetectionInterval(IDLE_SECONDS);
+chrome.idle.onStateChanged.addListener((state) => {
+  if (state !== "active") void kickRepairs();
+});
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === REPAIR_ALARM) void kickRepairs();
+  if (alarm.name === RESUME_ALARM) void pump().then(() => kickRepairs());
+});
+chrome.tabs.onActivated.addListener(() => void kickRepairs());
+chrome.tabs.onUpdated.addListener((_id, info) => {
+  if (info.status === "complete") void kickRepairs();
+});
 
 // Every service-worker start: windows owned by a previous instance can't be driven any more.
 void reconcileOrphanedTabs().then(failOrphanedJobs).catch((err) => console.warn("[riff] orphan cleanup failed", err));
 
-// Browser start: jobs left "running" can't resume yet (M1); let the queue move on.
-chrome.runtime.onStartup.addListener(() => void recoverAfterRestart());
+// Browser start: jobs left "running" can't resume; fail them so the queue moves and repairs reschedule.
+chrome.runtime.onStartup.addListener(() => void recoverAfterRestart().then(() => kickRepairs()));
+// Every worker start: settle repairs whose jobs ended while we were gone, and restore the badge.
+void kickRepairs().then(updateBadge).catch((err) => console.warn("[riff] repair start-up failed", err));
 
 // The agent host reports a finished job.
-chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; ok?: boolean; summary?: string }, sender) => {
+const CAUSES = new Set<string>(["usage-limit", "interrupted", "busy", "lock"]);
+chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; ok?: boolean; summary?: string; cause?: string }, sender) => {
   if (message?.type !== "riff.jobDone" || sender.id !== chrome.runtime.id || !sender.url?.endsWith(OFFSCREEN_URL)) return false;
-  void finish(String(message.jobId), Boolean(message.ok), String(message.summary ?? ""));
+  const cause = CAUSES.has(String(message.cause)) ? (message.cause as JobCause) : undefined;
+  void finish(String(message.jobId), Boolean(message.ok), String(message.summary ?? ""), cause);
   return false;
 });
 
@@ -122,6 +144,8 @@ serve({
     const url = tab?.url;
     if (!url || !/^https?:/.test(url)) throw new Error("open the website you want to change first");
     if (!(await chrome.permissions.contains({ origins: [`${new URL(url).origin}/*`] }))) throw new Error(`Riff needs access to ${new URL(url).host}`);
+    const paused = await pausedUntil();
+    if (paused) throw new Error(`ChatGPT usage limit reached. Riff can work again after ${new Date(paused).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`);
     const job = await enqueue(kind, request.trim(), url, tweakId);
     return { jobId: job.id, tweakId: job.tweakId };
   },
@@ -138,7 +162,11 @@ serve({
   "tweaks.install": async ({ jobId, raw, draftHash, reason }) => installDraft(jobId, raw, draftHash, reason),
   "tweaks.list": async ({ url }) => ({ tweaks: await listTweaks(url) }),
   "tweaks.setEnabled": async ({ id, enabled }) => {
+    // Turning off: cancel a repair first, so an install waiting on the tweak lock finds its job
+    // cancelled when it gets there (Codex review). Then setEnabled waits out any install in progress.
+    if (!enabled) await onToggledByPerson(id, false);
     await setEnabled(id, enabled);
+    if (enabled) await onToggledByPerson(id, true);
     return {};
   },
   "tweaks.undo": async ({ id }) => ({ version: await undo(id) }),
@@ -148,7 +176,15 @@ serve({
       const h = await tweakHealth(id).catch(() => undefined);
       if (h) out[id] = { status: h.status, detail: h.detail };
     }
-    return { health: out };
+    return { health: out, repairs: await repairStatus(ids.slice(0, 50)) };
+  },
+  "repairs.retry": async ({ id }) => {
+    await retryNow(id);
+    return {};
+  },
+  "repairs.undo": async ({ id }) => {
+    await undoAfterFailure(id);
+    return {};
   },
 });
 
@@ -209,6 +245,7 @@ chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendRe
     if (event.kind === "error") noteTestTabConsole(draftJob, `[tweak error] ${event.detail ?? "the draft threw"}`);
     return;
   }
-  // Repair triggers (SPEC §11.1) act on this in M3.
-  void recordHealth(event, sender).catch((err) => console.warn("[riff] health event dropped", err));
+  void recordHealth(event, sender)
+    .then((tweakId) => tweakId && noteHealth(tweakId, event)) // repair triggers (SPEC §11.1)
+    .catch((err) => console.warn("[riff] health event dropped", err));
 });

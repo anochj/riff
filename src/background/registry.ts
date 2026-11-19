@@ -15,9 +15,23 @@ export const scriptIdFor = (tweakId: string) => `riff-${tweakId}`;
  * Wrap a body so the runtime can boot it with capability-scoped globals. `token` is this tweak's
  * credential for runtime → service-worker messages; it lives only in this world's code.
  */
-export function wrapBody(manifest: TweakManifest, body: string, token: string): string {
-  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token });
+export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string): string {
+  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft });
   return `globalThis.__riff?.boot(${header}, async function (riff) {\n"use strict";\nconst { ${runtimeParamList()} } = riff;\n${body}\n});`;
+}
+
+/**
+ * Identifies one draft's exact files, so the test tab can tell the current draft from an older one
+ * of the same tweak (M2 E2E: the boot check compared only the tweak id). FNV-1a; not a security hash.
+ */
+export function draftKey(manifest: TweakManifest, code: string): string {
+  const text = `${JSON.stringify(manifest)}\u0000${code}`;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
 }
 
 /**

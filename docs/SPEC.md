@@ -60,7 +60,7 @@ The user types a follow-up ("make it a bit bigger") while the tweak is selected.
 - The tweak is broken (§10.6): Riff auto-repairs it in the background (§11). The user is notified only if the repair fails.
 
 ### 2.6 Usage limits
-On HTTP 429 `subscription_sharing_usage_limit_exceeded`, Riff pauses all agent work. It shows "ChatGPT usage limit reached" with a **Manage usage** link to `https://chatgpt.com/settings/usage`, and retries later with backoff.
+On HTTP 429 `subscription_sharing_usage_limit_exceeded`, Riff pauses all agent work. It shows "ChatGPT usage limit reached" with a **Manage usage** link to `https://chatgpt.com/settings/usage`, and retries later with backoff (15 min, doubling to 4 h; reset by a successful job). Background repairs resume on their own; the person's own request fails and can be sent again after the pause.
 
 ---
 
@@ -586,23 +586,26 @@ A tweak is **broken** when, within 24 hours, either of these happens:
 - on **2 or more distinct page loads**, a required anchor is missing or uncertain, or a postcondition fails, or the body throws; or
 - a single load shows **every** required anchor missing.
 
+After **2 clean loads in a row** (every required anchor found confidently, nothing failed), the bad loads before them no longer count: the site recovered on its own.
+
 ### 11.2 Flow
 1. The service worker enqueues a `repair` job, unless the policy says otherwise (`onBreak`: `auto-fix` by default, or `notify` / `disable`).
 2. The agent opens a test tab at the URL that failed, inspects the page, and edits the selectors, code, or tests. The original intent stays fixed.
-3. It must pass the **original tests**. Tests may only be changed to update selectors or anchors, never to remove an assertion. A rewritten `tests.js` is diffed and checked for this.
+3. It must pass the **original tests**. Tests may only be changed to update selectors or anchors, never to remove an assertion. A rewritten `tests.js` is checked for this: each test keeps every assertion's matcher chain and argument shape; only the `expect()` target and expected text may change.
 4. It calls `install`, which saves a new version and captures a new golden fingerprint.
 
 ### 11.3 Capability lock
-A repaired tweak must keep the **same or fewer** capabilities, the same `world`, and `matches` that are the same or narrower. If any of these would change, the repair counts as **failed**. Unattended repairs are when prompt injection is most dangerous, and this lock bounds the damage.
+A repaired tweak must keep the **same or fewer** capabilities, the same `world`, `matches` that are the same or narrower, and every action. If any of these would change, the repair counts as **failed**. Unattended repairs are when prompt injection is most dangerous, and this lock bounds the damage.
 
 ### 11.4 Budget
-- At most `maxRepairsPerDay` attempts per tweak (default 3), with exponential backoff (1 h → 4 h → 12 h) and `chrome.alarms` for scheduling.
+- At most `maxRepairsPerDay` attempts per tweak (default 3) in any 24 hours. The first attempt is due at once; after each failure Riff waits 1 h → 4 h → 12 h. Scheduling uses `chrome.alarms`.
+- Attempts that never really ran (usage limit, restart, busy agent) don't count.
 - A repair runs only when the browser is idle (`chrome.idle`) or the user is on that site, so it doesn't use quota out of nowhere.
 - On a 429 usage-limit response, the whole queue pauses.
 
 ### 11.5 Failure
-After the budget is used up, or on a lock violation:
-- The tweak is turned **off** (its last good version is kept).
+After the budget is used up, or on a lock violation (or at once, for policy `disable` or `notify`):
+- The tweak is turned **off** (its last good version is kept). Policy `notify` leaves it on.
 - The user gets a Chrome notification and a panel badge: "*Auto-select dubbed audio* stopped working on hianime.to and couldn't be fixed automatically." Actions: **Try again**, **Undo to v2**, **Delete**.
 
 ---
@@ -618,6 +621,8 @@ After the budget is used up, or on a lock violation:
 | Health events (rolling 7 days) | IndexedDB → `health` |
 | Activity log (rolling 30 days) | IndexedDB → `activity` |
 | Job queue and job checkpoints | IndexedDB → `jobs` |
+| Auto-repair state per tweak (§11) | IndexedDB → `repairs` |
+| Usage-limit pause `{ until, level }` (§2.6) | `chrome.storage.local` → `riff.usagePause` |
 | Per-tweak `store.*` | `chrome.storage.local` under `tweak:<id>:` |
 | Refresh token, issued client_id, install UUID | `chrome.storage.local` |
 | Access token | `chrome.storage.session` |
@@ -776,12 +781,12 @@ riff/
     - **Golden capture:** `install` fingerprinted the page after the tests had changed it (the clicked button was gone). It now captures from a clean reload without the draft, and falls back to the post-test page for anchors that only appear after interaction.
     - **Impostor acceptance and drift:** see the control-label rule in §10.4.
   - **Open after the end-to-end run:**
-    - "Stopped working" stays for 24 hours after the site recovers.
+    - ~~"Stopped working" stays for 24 hours after the site recovers.~~ Fixed in M3 (recovery after 2 clean loads).
     - "Adapted" can show while the tweak does nothing, when its own code refuses the healed element.
     - `hide()` / `addStyle()` use raw selectors and never heal.
-    - The agent sets `policy`, rewrites `intent`, and can widen `matches`.
-    - A transient "servers overloaded" error ends a job without retry.
-    - The test tab's "draft booted" check compares only the tweak id, so a test could run an older draft.
+    - ~~The agent sets `policy`, rewrites `intent`, and can widen `matches`.~~ Fixed in M3.
+    - ~~A transient "servers overloaded" error ends a job without retry.~~ Fixed in M3.
+    - ~~The test tab's "draft booted" check compares only the tweak id, so a test could run an older draft.~~ Fixed in M3.
   - **Health events:** identified by the tweak's token. Events from drafts and test tabs are ignored, and only events from the current version count. Each (kind, subject, verdict) is sent once per load. Early misses are provisional and capped at 20; confident results, final verdicts, and errors always go through. An event that fails to send is retried later.
   - **Deadline verdicts (§9.3):** a required anchor the tweak looked for but never found confidently within 8 s of a navigation is reported as a *final* miss. Only final misses count against health.
   - **Fingerprints:**
@@ -797,7 +802,38 @@ riff/
     - A truncated candidate list in the test tab is treated as unproven.
   - **Retention:** health records older than 7 days and activity older than 30 days are deleted at most once a day, through `byTime` indexes (DB v2).
   - **Panel:** health badges refresh every 30 s while the panel is visible.
-**M3 — Repair:** triggers, queue, capability lock, budget, notifications.
+**M3 — Repair:** triggers, queue, capability lock, budget, notifications. *In progress on `m3-repair`: implemented, unit-tested and reviewed by Codex CLI (two full passes, 10 findings, all fixed; a third pass was cut short by OpenAI's safety filter after surfacing one more bypass, fixed); not yet run end to end in real Chrome.*
+  - **Trigger (§11.1):** every installed tweak's health event is debounced (2 s per tweak), then the tweak is judged. `broken` acts on the tweak's `policy.onBreak`; anything else may clear a pending repair (recovery). The page a failing load was on (no hash) is where the repair's test tab starts; if the worker restarted since, the newest failing health record's origin + path is used.
+  - **Recovery:** after 2 clean loads in a row (every required anchor seen, all confidently, no failures), the bad loads before them stop counting. A waiting repair is dropped, and a notify-only alert is cleared.
+  - **Repair records:** IndexedDB `repairs` (DB v3), one per tweak: `idle | waiting | queued | running | failed`, the broken version, URL, what broke, attempt times, failures, and the earliest start. Decisions are pure functions in `repair-policy.ts`; `repair.ts` stores them and does the side effects.
+  - **Scheduling (§11.4):**
+    - The first attempt is due right away. After a failed attempt: 1 h, then 4 h, then 12 h.
+    - An attempt counts when its job is queued. More than `maxRepairsPerDay` in 24 hours gives up.
+    - Attempts that never really ran don't count: a usage limit, a worker or browser restart, or a busy agent host. They run again after the pause, or after 5 minutes.
+    - A due repair starts only when the person is signed in, Riff still has access to the site, and `chrome.idle` says idle or locked (5 minutes) or the active tab is on the tweak's sites. Wake-ups: the `riff.repair` alarm (next due time, or 15 minutes while gated), idle-state changes, tab switches and page loads, and every worker start.
+    - A waiting repair is dropped if another version was installed since it broke (refine, undo, promotion); that version is judged on its own visits.
+    - The person's own build and refine jobs go before queued repairs. A repair is only queued into an empty queue, so the idle / on-site check still holds when it runs; every finished job checks again.
+  - **Repair job (§11.2):** the prompt gives the original intent, what broke, and the page. Repairs are refused at the gate *and* in the service worker when they:
+    - add capabilities, change `world`, or add match patterns;
+    - remove an action;
+    - drop an assertion from `tests.js`. Each test, by name, must keep every assertion's matcher chain and arguments. The `expect()` target may change, and so may the expected text of `toHaveText` / `toContainText`, because sites reword labels (a string stays a string, a RegExp a RegExp). Every other argument is fixed: attribute and style names and values, action ids, numbers, booleans, object keys (`checker/tests-lock.ts`).
+    - make an assertion unreachable. In the repaired tests, only assertions that always run count: `await expect(…)` statements directly in the body of a top-level, non-generator `test()` call with no `return`. Redefining `expect` or `test`, by declaration or by assignment (destructuring included), is refused. The agent's test docs ask for this shape from the first build.
+  - **Checker:** assignments to undeclared names are now refused through destructuring (`({ expect } = …)`, `[Promise] = …`) and bare `for (x of …)` targets too, not only `x = …`. This applies to tweak code, probes and tests.
+  - **Owned fields (all jobs):** Riff sets `intent` (the build request, then each follow-up appended as "Then: …"; a repair keeps it) and `policy` (kept from the installed version; default auto-fix, 3 a day) when it installs. Match patterns must stay on the start page's host, or `*.<domain>` for a domain it is in (not a public suffix like `co.uk`). Patterns the installed version already had are allowed.
+  - **Giving up (§11.5):**
+    - Policy `disable`, or a used-up budget, or a lock violation turns the tweak off. Policy `notify` leaves it on.
+    - Riff shows a Chrome notification with **Try again** (or **Fix it**) and **Undo to vN**, a "!" on the toolbar icon, and a card in the panel with the same actions.
+    - **Try again** runs now, outside the budget and the idle rule. A successful repair installs a new version, which turns the tweak back on.
+    - **Undo** goes back to the previous version and turns it on. Turning the tweak on or off clears the alert. Turning it off cancels a queued or running repair first, then disables; install checks its job is still running once it holds the tweak lock and again just before saving, so a cancelled repair can't install and turn the tweak back on.
+    - Delete waits for M4.
+  - **Usage limits (§2.6):** a job that hits `…usage_limit_exceeded` (even after it installed) pauses the whole queue for 15 min, then 30 min, 1 h, 2 h and 4 h on later hits. A successful job resets the backoff. The person's own job fails with "ChatGPT usage limit reached…"; new requests are refused until the pause ends; repairs wait for it.
+  - **Transient model errors:** a run that ends on a retryable error (pi-ai's `isRetryableAssistantError`, e.g. "overloaded") drops the failed reply and continues, up to 3 times (5 s, 20 s, 60 s).
+  - **Jobs:** `finish` records a cause (`usage-limit`, `interrupted`, `busy`, `lock`) and runs once per job. Only a running job can finish. Jobs left running by a browser restart go through `finish`, so repairs reschedule. A repair whose job ended while the worker was gone is settled on the next wake-up, and its retry gets an alarm. `cancel` stops a job for good (install refuses it).
+  - **Draft boot check:** a draft carries a key of its exact files (`draftKey`). The test tab reloads once if an older draft booted, and fails the run if it is still old.
+  - **Icons:** placeholder PNGs (16–128) for the toolbar and notifications.
+  - **Still to do:**
+    - Run it end to end in real Chrome: break a tweak's selectors on a local page, let it repair, force a give-up, and use Try again and Undo.
+    - A job interrupted by a restart still starts over instead of resuming. Repairs reschedule; the person's own jobs fail.
 **M4 — Polish:** element picker, version history UI, export/import, onboarding, usage UI.
 
 ---

@@ -6,6 +6,7 @@ import type { TweakManifest } from "../shared/manifest.ts";
 import { closePage } from "./pages.ts";
 import { db, logActivity } from "./tweaks.ts";
 import type { TweakRecord, VersionRecord } from "../shared/db.ts";
+import type { JobCause } from "./repair-policy.ts";
 
 export type JobKind = "build" | "refine" | "repair";
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
@@ -20,6 +21,8 @@ export interface JobRecord {
   createdAt: number;
   updatedAt: number;
   summary?: string;
+  /** Why it failed, when that matters to the queue or to repairs. */
+  cause?: JobCause;
 }
 
 /** What the agent host needs to run a job (sent in `riff.startJob`). */
@@ -31,11 +34,46 @@ export interface StartJob {
   prompt: string;
   files: Record<string, string>;
   originalManifest?: TweakManifest;
+  /** tests.js of the version a refine or repair started from. */
+  originalTests?: string;
 }
 
 let ensureHost: () => Promise<void> = async () => {};
 export function setAgentHostStarter(fn: () => Promise<void>): void {
   ensureHost = fn;
+}
+
+type FinishHook = (job: JobRecord, ok: boolean, cause: JobCause | undefined) => Promise<void>;
+let onFinished: FinishHook = async () => {};
+/** Repairs (repair.ts) hear about every finished job; set by the service worker. */
+export function setJobFinishedHook(fn: FinishHook): void {
+  onFinished = fn;
+}
+
+// ── Usage-limit pause (SPEC §2.6): all agent work waits, with backoff ──────────
+
+const PAUSE_KEY = "riff.usagePause";
+export const PAUSE_STEPS_MS = [15, 30, 60, 120, 240].map((m) => m * 60 * 1000);
+export const RESUME_ALARM = "riff.resume";
+
+/** When agent work may start again (0 = not paused). */
+export async function pausedUntil(): Promise<number> {
+  const p = (await chrome.storage.local.get(PAUSE_KEY))[PAUSE_KEY] as { until: number; level: number } | undefined;
+  return p && p.until > Date.now() ? p.until : 0;
+}
+
+async function pauseForUsageLimit(): Promise<number> {
+  const prev = (await chrome.storage.local.get(PAUSE_KEY))[PAUSE_KEY] as { until: number; level: number } | undefined;
+  const level = Math.min((prev?.level ?? -1) + 1, PAUSE_STEPS_MS.length - 1);
+  const until = Date.now() + PAUSE_STEPS_MS[level]!;
+  await chrome.storage.local.set({ [PAUSE_KEY]: { until, level } });
+  await chrome.alarms.create(RESUME_ALARM, { when: until });
+  return until;
+}
+
+/** A job got through: the next limit starts the backoff over. */
+async function clearPause(): Promise<void> {
+  if ((await chrome.storage.local.get(PAUSE_KEY))[PAUSE_KEY]) await chrome.storage.local.remove(PAUSE_KEY);
 }
 
 const newTweakId = () => `twk_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -58,6 +96,20 @@ export function buildPrompt(kind: JobKind, request: string, startUrl: string, tw
     ].join("\n");
   }
   return [`Follow-up request for the tweak in ${tweakDir}/: ${request}`, ``, `Page: ${startUrl}`].join("\n");
+}
+
+/** SPEC §11.2: the repair agent gets the original intent, what broke, and the page it broke on. */
+export function repairPrompt(intent: string, problem: string, startUrl: string, tweakDir: string): string {
+  return [
+    `The tweak in ${tweakDir}/ stopped working on this page: ${startUrl}`,
+    ``,
+    `What the person asked for (this must work again, unchanged): ${intent}`,
+    `What went wrong on their visits: ${problem || "the tweak's checks failed"}`,
+    ``,
+    `Inspect the page to find what changed. Update the anchors' selectors (or the code, if it has to change) so the tweak does what the person asked again.`,
+    `The existing tests must pass. You may point their assertions at new anchors or update expected text, but don't remove or weaken any.`,
+    `Then install with reason "repair".`,
+  ].join("\n");
 }
 
 async function put(job: JobRecord): Promise<void> {
@@ -95,10 +147,20 @@ export function pump(): Promise<void> {
   return pumping;
 }
 
+/** The person's own jobs go before background repairs; otherwise first come, first served. */
+export function nextJob(jobs: JobRecord[]): JobRecord | undefined {
+  const rank = (j: JobRecord) => (j.kind === "repair" ? 1 : 0);
+  return jobs.filter((j) => j.status === "queued").sort((a, b) => rank(a) - rank(b) || a.createdAt - b.createdAt)[0];
+}
+
 async function pumpOnce(): Promise<void> {
   if (await running()) return;
-  const queued = (await (await db()).all<JobRecord>("jobs")).filter((j) => j.status === "queued").sort((a, b) => a.createdAt - b.createdAt);
-  const job = queued[0];
+  const until = await pausedUntil();
+  if (until) {
+    await chrome.alarms.create(RESUME_ALARM, { when: until });
+    return;
+  }
+  const job = nextJob(await (await db()).all<JobRecord>("jobs"));
   if (!job) return;
   await put({ ...job, status: "running" });
   try {
@@ -125,16 +187,50 @@ async function startMessage(job: JobRecord): Promise<StartJob> {
     files[`${tweakDir}/tests.js`] = version.tests;
     originalManifest = version.manifest;
   }
-  return { id: job.id, kind: job.kind, startUrl: job.startUrl, tweakDir, prompt: buildPrompt(job.kind, job.request, job.startUrl, tweakDir, job.tweakId), files, originalManifest };
+  const prompt = job.kind === "repair" && originalManifest ? repairPrompt(originalManifest.intent, job.request, job.startUrl, tweakDir) : buildPrompt(job.kind, job.request, job.startUrl, tweakDir, job.tweakId);
+  return { id: job.id, kind: job.kind, startUrl: job.startUrl, tweakDir, prompt, files, originalManifest, originalTests: files[`${tweakDir}/tests.js`] };
 }
 
-export async function finish(jobId: string, ok: boolean, summary: string): Promise<void> {
+export async function finish(jobId: string, ok: boolean, summary: string, cause?: JobCause): Promise<void> {
   const s = await db();
   const job = await s.get<JobRecord>("jobs", jobId);
-  if (job) await put({ ...job, status: ok ? "done" : "failed", summary });
+  // Only a running job can finish, and only once: a late or duplicate report changes nothing, and
+  // a queued job can't be finished under the pump, which would mark it running again.
+  if (!job || job.status !== "running") {
+    await closePage(jobId).catch(() => {});
+    return;
+  }
+  if (cause === "usage-limit") {
+    // Even after a successful install: the quota is spent, so the queue must wait (Codex review).
+    const until = await pauseForUsageLimit();
+    if (!ok) summary = `ChatGPT usage limit reached. Riff will try again after ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`;
+  } else if (ok) await clearPause();
+  const done: JobRecord = { ...job, status: ok ? "done" : "failed", summary, cause };
+  await put(done);
   await closePage(jobId).catch(() => {});
-  if (job) await logActivity({ tweakId: job.tweakId, kind: `job-${ok ? "done" : "failed"}`, message: summary.slice(0, 500) });
-  broadcast(jobId, { kind: "status", status: ok ? "done" : "failed", summary, tweakId: job?.tweakId });
+  await logActivity({ tweakId: job.tweakId, kind: `job-${ok ? "done" : "failed"}`, message: summary.slice(0, 500) });
+  broadcast(jobId, { kind: "status", status: ok ? "done" : "failed", summary, tweakId: job.tweakId, jobKind: job.kind });
+  await onFinished(done, ok, cause).catch((err) => console.warn("[riff] job-finished hook failed", err));
+  void pump();
+}
+
+/** Nothing running or waiting: a background repair may start now and won't sit behind other work. */
+export async function queueIdle(): Promise<boolean> {
+  return !(await (await db()).all<JobRecord>("jobs")).some((j) => j.status === "queued" || j.status === "running");
+}
+
+/**
+ * Stop a job for good: a queued one never starts, a running one is aborted and can no longer
+ * install (installDraft requires a running job). No finish hook runs; the caller settles its state.
+ */
+export async function cancel(jobId: string, summary: string): Promise<void> {
+  const job = await jobRecord(jobId);
+  if (!job || (job.status !== "queued" && job.status !== "running")) return;
+  await put({ ...job, status: "cancelled", summary });
+  if (job.status === "running") void chrome.runtime.sendMessage({ type: "riff.abortJob", jobId }).catch(() => {});
+  await closePage(jobId).catch(() => {});
+  await logActivity({ tweakId: job.tweakId, kind: "job-cancelled", message: summary });
+  broadcast(jobId, { kind: "status", status: "failed", summary, tweakId: job.tweakId, jobKind: job.kind });
   void pump();
 }
 
@@ -150,14 +246,14 @@ export function broadcast(jobId: string, event: Record<string, unknown>): void {
 export async function failOrphanedJobs(jobIds: string[]): Promise<void> {
   for (const id of jobIds) {
     void chrome.runtime.sendMessage({ type: "riff.abortJob", jobId: id }).catch(() => {});
-    await finish(id, false, "interrupted: Riff's background worker restarted. Please try again.");
+    await finish(id, false, "interrupted: Riff's background worker restarted. Please try again.", "interrupted");
   }
 }
 
-/** Jobs left "running" by a browser restart can't resume yet; mark them failed so the queue moves. */
+/** Jobs left "running" by a browser restart can't resume; fail them so the queue moves (repairs reschedule). */
 export async function recoverAfterRestart(): Promise<void> {
   for (const j of await (await db()).all<JobRecord>("jobs")) {
-    if (j.status === "running") await put({ ...j, status: "failed", summary: "interrupted by a browser restart" });
+    if (j.status === "running") await finish(j.id, false, "interrupted by a browser restart", "interrupted");
   }
   void pump();
 }

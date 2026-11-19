@@ -213,6 +213,63 @@ export function capabilityLockViolations(before: TweakManifest, after: TweakMani
   if (after.world !== before.world) out.push(`changes world ${before.world} → ${after.world}`);
   const newMatches = after.matches.filter((p) => !before.matches.includes(p));
   if (newMatches.length) out.push(`adds match patterns: ${newMatches.join(", ")}`);
-  if (after.intent !== before.intent) out.push("changes intent");
+  // A repair that stops doing something isn't a repair. (Intent is not compared: Riff owns it, see ownedFields.)
+  const actions = new Set((after.actions ?? []).map((a) => a.id));
+  const dropped = (before.actions ?? []).filter((a) => !actions.has(a.id)).map((a) => a.id);
+  if (dropped.length) out.push(`removes actions: ${dropped.join(", ")}`);
+  return out;
+}
+
+/** Rough: "com", "co.uk", "com.au". Enough to refuse `*.co.uk` without a suffix list. */
+function looksLikePublicSuffix(domain: string): boolean {
+  const labels = domain.split(".");
+  if (labels.length < 2) return true;
+  const [second, tld] = labels.slice(-2) as [string, string];
+  return labels.length === 2 && tld.length === 2 && ["co", "com", "net", "org", "gov", "ac", "edu", "ne", "or"].includes(second);
+}
+
+export const DEFAULT_POLICY: TweakManifest["policy"] = { onBreak: "auto-fix", maxRepairsPerDay: 3 };
+
+/**
+ * Fields Riff owns, not the agent (E2E M2: the agent set policy and rewrote intent). Intent is the
+ * person's words: the build request, then each follow-up appended; a repair keeps it. Policy is
+ * kept from the installed version (or the default).
+ */
+export function ownedFields(kind: "build" | "refine" | "repair", request: string, before: TweakManifest | undefined): Pick<TweakManifest, "intent" | "policy"> {
+  const policy = before?.policy ?? DEFAULT_POLICY;
+  if (kind === "build" || !before) return { intent: request, policy };
+  // A job may install more than once; append the follow-up only once.
+  if (kind === "refine") return { intent: before.intent.endsWith(`\nThen: ${request}`) ? before.intent : `${before.intent}\nThen: ${request}`, policy };
+  return { intent: before.intent, policy };
+}
+
+/**
+ * Match patterns stay on the site the job started from (E2E M2: the agent could widen matches).
+ * A pattern's host must be the start host, or `*.<domain>` for a domain the start host is in (not
+ * a bare public suffix). Patterns the installed version already had are allowed.
+ */
+export function siteScopeIssues(matches: string[], startUrl: string, previous: string[] = []): string[] {
+  let start: string;
+  try {
+    start = new URL(startUrl).hostname.toLowerCase();
+  } catch {
+    return ["the job has no valid start page"];
+  }
+  const out: string[] = [];
+  for (const p of matches) {
+    if (previous.includes(p)) continue;
+    const m = /^(\*|https?|file):\/\/([^/]*)\//.exec(p);
+    const host = (m?.[2] ?? "").toLowerCase().replace(/:\d+$/, "");
+    if (!m || m[1] === "file") {
+      out.push(`${p} isn't a web page pattern`);
+      continue;
+    }
+    if (host === start) continue;
+    if (host.startsWith("*.")) {
+      const base = host.slice(2);
+      if (!looksLikePublicSuffix(base) && (start === base || start.endsWith(`.${base}`))) continue;
+    }
+    out.push(`${p} reaches beyond ${start}; keep matches on the site this tweak is for`);
+  }
   return out;
 }

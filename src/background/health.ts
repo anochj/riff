@@ -17,10 +17,11 @@ const CONFIDENT = new Set(["ok", "fallback", "healed"]);
 
 const PRUNE_KEY = "riff.lastHealthPrune";
 
-export async function recordHealth(e: HealthEvent, sender: chrome.runtime.MessageSender): Promise<void> {
+/** Store one runtime health event. Returns the tweak it counted for (undefined if ignored). */
+export async function recordHealth(e: HealthEvent, sender: chrome.runtime.MessageSender): Promise<string | undefined> {
   const who = await resolveToken(e.token);
   // Drafts and Riff's own test tabs don't count towards a tweak's health.
-  if (!who || who.draft || isTestTab(sender.tab?.id)) return;
+  if (!who || who.draft || isTestTab(sender.tab?.id)) return undefined;
   const tweakId = who.tweakId;
   let page = "";
   try {
@@ -35,12 +36,13 @@ export async function recordHealth(e: HealthEvent, sender: chrome.runtime.Messag
     selectorIndex: e.selectorIndex, pageLoadId, page, at: Date.now(),
   });
   void maybePrune();
-  if (e.kind !== "anchor" || !e.subject) return;
+  if (e.kind !== "anchor" || !e.subject) return tweakId;
   if (e.fingerprint && CONFIDENT.has(e.verdict)) {
     await observeAnchor({ tweakId, anchorId: e.subject, fp: e.fingerprint, selectorIndex: e.selectorIndex ?? 0, pageLoadId, version, unique: e.unique });
   } else if (e.final) {
     await breakStreak(tweakId, e.subject); // a failed visit ends a fallback streak (M2 review)
   }
+  return tweakId;
 }
 
 /** Retention survives worker restarts: prune at most daily, tracked in storage (M2 review). */
@@ -156,17 +158,20 @@ async function promote(current: VersionRecord, anchorId: string, selectorIndex: 
 /** adapted: working via a fallback/healed match; warning: one bad load; broken: SPEC §11.1 trigger. */
 export type HealthStatus = "healthy" | "adapted" | "warning" | "broken" | "unknown";
 
-/** Pure (SPEC §11.1): judge the last 24 h of loads for the current version. */
+/** Clean loads in a row, after the last bad one, that mean the site recovered (M2 E2E: the badge stayed 24 h). */
+export const RECOVERY_LOADS = 2;
+
+/**
+ * Pure (SPEC §11.1): judge the last 24 h of loads for the current version. After RECOVERY_LOADS
+ * clean loads in a row, the bad loads before them no longer count.
+ */
 export function judgeHealth(records: HealthRecord[], requiredAnchors: Set<string>, version: number, now = Date.now()): { status: HealthStatus; badLoads: number; loads: number; detail: string } {
   const recent = records.filter((r) => r.version === version && now - r.at <= WINDOW_MS);
-  const loads = new Map<string, HealthRecord[]>();
-  for (const r of recent) loads.set(r.pageLoadId, [...(loads.get(r.pageLoadId) ?? []), r]);
+  const byLoad = new Map<string, HealthRecord[]>();
+  for (const r of recent) byLoad.set(r.pageLoadId, [...(byLoad.get(r.pageLoadId) ?? []), r]);
+  if (!byLoad.size) return { status: "unknown", badLoads: 0, loads: 0, detail: "" };
   const rank: Record<string, number> = { ok: 4, fallback: 3, healed: 2, uncertain: 1, missing: 0 };
-  let bad = 0;
-  let allMissing = false;
-  let adapted = false;
-  const problems = new Set<string>();
-  for (const events of loads.values()) {
+  const loads = [...byLoad.values()].map((events) => {
     const best = new Map<string, string>();
     for (const e of events) {
       if (e.kind !== "anchor" || !e.subject) continue;
@@ -178,21 +183,33 @@ export function judgeHealth(records: HealthRecord[], requiredAnchors: Set<string
     const failedAnchors = [...best].filter(([id, v]) => requiredAnchors.has(id) && finalMiss.has(id) && (v === "missing" || v === "uncertain")).map(([id]) => id);
     const failedPost = events.filter((e) => e.kind === "postcondition" && e.verdict === "failed").map((e) => e.subject ?? "action");
     const errors = events.some((e) => e.kind === "error");
-    if ([...best.values()].some((v) => v === "fallback" || v === "healed")) adapted = true;
-    if (failedAnchors.length || failedPost.length || errors) {
-      bad++;
-      failedAnchors.forEach((a) => problems.add(`couldn't find "${a}"`));
-      failedPost.forEach((a) => problems.add(`"${a}" didn't take effect`));
-      if (errors) problems.add("the script threw an error");
-    }
+    const problems = [...failedAnchors.map((a) => `couldn't find "${a}"`), ...failedPost.map((a) => `"${a}" didn't take effect`), ...(errors ? ["the script threw an error"] : [])];
     const seenRequired = [...best.keys()].filter((id) => requiredAnchors.has(id));
-    if (seenRequired.length && seenRequired.length === requiredAnchors.size && seenRequired.every((id) => best.get(id) === "missing" && finalMiss.has(id))) allMissing = true;
-  }
-  if (!loads.size) return { status: "unknown", badLoads: 0, loads: 0, detail: "" };
-  if (bad >= 2 || allMissing) return { status: "broken", badLoads: bad, loads: loads.size, detail: [...problems].join("; ") };
-  if (bad === 1) return { status: "warning", badLoads: bad, loads: loads.size, detail: [...problems].join("; ") };
-  if (adapted) return { status: "adapted", badLoads: 0, loads: loads.size, detail: "" };
-  return { status: "healthy", badLoads: 0, loads: loads.size, detail: "" };
+    const confident = (v: string | undefined) => v === "ok" || v === "fallback" || v === "healed";
+    return {
+      at: Math.min(...events.map((e) => e.at)),
+      problems,
+      adapted: [...best.values()].some((v) => v === "fallback" || v === "healed"),
+      allMissing: seenRequired.length > 0 && seenRequired.length === requiredAnchors.size && seenRequired.every((id) => best.get(id) === "missing" && finalMiss.has(id)),
+      // Every required anchor, confidently: a load that never saw one can't prove it recovered (Codex review).
+      clean: !problems.length && (requiredAnchors.size ? seenRequired.length === requiredAnchors.size && seenRequired.every((id) => confident(best.get(id))) : events.length > 0),
+    };
+  });
+  loads.sort((a, b) => a.at - b.at);
+  // Count from the start of the latest run of RECOVERY_LOADS clean loads: what came before is over.
+  let cutoff = 0;
+  let run = 0;
+  loads.forEach((l, i) => {
+    run = l.clean ? run + 1 : 0;
+    if (run >= RECOVERY_LOADS) cutoff = i - run + 1;
+  });
+  const counted = loads.slice(cutoff);
+  const bad = counted.filter((l) => l.problems.length);
+  const detail = [...new Set(bad.flatMap((l) => l.problems))].join("; ");
+  if (bad.length >= 2 || counted.some((l) => l.allMissing)) return { status: "broken", badLoads: bad.length, loads: counted.length, detail };
+  if (bad.length === 1) return { status: "warning", badLoads: 1, loads: counted.length, detail };
+  if (counted.some((l) => l.adapted)) return { status: "adapted", badLoads: 0, loads: counted.length, detail: "" };
+  return { status: "healthy", badLoads: 0, loads: counted.length, detail: "" };
 }
 
 export async function tweakHealth(tweakId: string): Promise<ReturnType<typeof judgeHealth>> {

@@ -4,6 +4,11 @@
   "version": "0.1.0",
   "description": "Change how websites look and behave with plain-language requests.",
   "minimum_chrome_version": "138",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
@@ -12,7 +17,11 @@
     "default_path": "sidepanel.html"
   },
   "action": {
-    "default_title": "Riff"
+    "default_title": "Riff",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
   },
   "permissions": [
     "userScripts",

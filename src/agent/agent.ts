@@ -30,8 +30,10 @@ export interface RiffJob {
   startUrl: string;
   tweakDir: string;
   vfs: Vfs;
-  /** The installed manifest a repair started from (capability lock, SPEC §11.3). */
+  /** The installed manifest a refine or repair started from (capability lock, SPEC §11.3). */
   originalManifest?: TweakManifest;
+  /** Its tests.js (repairs may not drop assertions, SPEC §11.2). */
+  originalTests?: string;
   /** Hash of the draft that last passed run_tests in this job (set by the run_tests tool). */
   passedDraftHash(): string | undefined;
   setPassedDraftHash(hash: string | undefined): void;
@@ -87,6 +89,9 @@ export function createRiffAgent(job: RiffJob): Agent {
         kind: job.kind,
         manifest,
         originalManifest: job.originalManifest,
+        originalTests: job.originalTests,
+        currentTests: toolCall.name === "install" ? (job.vfs.read(`${job.tweakDir}/tests.js`) ?? "") : undefined,
+        startUrl: job.startUrl,
         passedDraftHash: job.passedDraftHash(),
         currentDraftHash,
         describeRef: (ref) => (ref === a.ref ? described : undefined),

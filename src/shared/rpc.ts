@@ -55,7 +55,13 @@ export interface RpcMethods {
   "tweaks.setEnabled": { params: { id: string; enabled: boolean }; result: {} };
   "tweaks.undo": { params: { id: string }; result: { version: number } };
   /** SPEC §11.1 status per tweak: healthy | adapted | warning | broken | unknown. */
-  "tweaks.health": { params: { ids: string[] }; result: { health: Record<string, { status: string; detail: string }> } };
+  "tweaks.health": {
+    params: { ids: string[] };
+    result: { health: Record<string, { status: string; detail: string }>; repairs: Record<string, { state: "idle" | "waiting" | "queued" | "running" | "failed"; message?: string; notBefore?: number }> };
+  };
+  /** Auto-repair (SPEC §11.5): try again now, or undo to the previous version and turn it back on. */
+  "repairs.retry": { params: { id: string }; result: {} };
+  "repairs.undo": { params: { id: string }; result: {} };
 
   "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string }; result: { jobId: string; tweakId: string } };
   /** Deliver a mid-job message from the person to the running agent (pi steer()). */

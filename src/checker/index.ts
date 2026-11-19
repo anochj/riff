@@ -155,9 +155,17 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
       }
       case "AssignmentExpression":
       case "UpdateExpression": {
-        // Built-ins are frozen, but their global bindings could be replaced (`Promise = …`).
+        // Built-ins are frozen, but their global bindings could be replaced (`Promise = …`), also
+        // through destructuring (`({ expect } = …)`, `[Promise] = …`; Codex review).
         const target = (node.type === "AssignmentExpression" ? node.left : node.argument) as AnyNode;
-        if (target.type === "Identifier" && !declaredAt(target.name, ancestors)) at(target, `cannot assign to \`${target.name}\`; declare your own variable`);
+        for (const id of assignedIdentifiers(target)) if (!declaredAt(id.name, ancestors)) at(id, `cannot assign to \`${id.name}\`; declare your own variable`);
+        return;
+      }
+      case "ForInStatement":
+      case "ForOfStatement": {
+        // `for (x of …)` without let/const assigns to x.
+        if (node.left.type === "VariableDeclaration") return;
+        for (const id of assignedIdentifiers(node.left)) if (!declaredAt(id.name, ancestors)) at(id, `cannot assign to \`${id.name}\`; declare your own variable`);
         return;
       }
       case "Literal":
@@ -209,6 +217,19 @@ function dedupe(issues: CheckIssue[]): CheckIssue[] {
 }
 
 /** Closest known name by edit distance, as a "did you mean" hint. */
+/** Identifiers an assignment target writes to: `a`, `{ a, b: c }`, `[a, ...b]`, `{ a = 1 }`. Member targets write no binding. */
+export function assignedIdentifiers(target: AnyNode | null | undefined): AnyNode[] {
+  if (!target) return [];
+  switch (target.type) {
+    case "Identifier": return [target];
+    case "ObjectPattern": return (target.properties as AnyNode[]).flatMap((p) => assignedIdentifiers(p.type === "RestElement" ? p.argument : p.value));
+    case "ArrayPattern": return (target.elements as (AnyNode | null)[]).flatMap((e) => assignedIdentifiers(e));
+    case "RestElement": return assignedIdentifiers(target.argument);
+    case "AssignmentPattern": return assignedIdentifiers(target.left);
+    default: return [];
+  }
+}
+
 export function closest(name: string, candidates: readonly string[]): string | undefined {
   let best: string | undefined;
   let bestDistance = Math.max(2, Math.floor(name.length / 3)) + 1;

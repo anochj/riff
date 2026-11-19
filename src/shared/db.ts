@@ -7,7 +7,7 @@ import type { StoredFingerprints } from "../heal/fingerprint.ts";
 import type { TweakManifest } from "./manifest.ts";
 
 export const DB_NAME = "riff";
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export interface TweakRecord {
   id: string;
@@ -72,6 +72,32 @@ export interface ActivityRecord {
   message: string;
 }
 
+/** Auto-repair state per tweak (SPEC §11). Absent = never broken. */
+export interface RepairRecord {
+  tweakId: string;
+  /** idle: nothing to do · waiting: scheduled for `notBefore` · queued/running: a job · failed: gave up (§11.5). */
+  state: "idle" | "waiting" | "queued" | "running" | "failed";
+  /** The version that broke. */
+  version: number;
+  /** The page a failing load was on (no hash); the repair's test tab starts here. */
+  url: string;
+  /** What broke, in plain words (from judgeHealth). */
+  detail: string;
+  /** Start times of counted attempts; only the last 24 h matter for the budget (§11.4). */
+  attempts: number[];
+  /** Failed attempts for this break, for the backoff step. */
+  failures: number;
+  notBefore: number;
+  jobId?: string;
+  /** Why it gave up, for the panel and the notification. */
+  reason?: string;
+  /** The tweak was turned off when it gave up. */
+  turnedOff?: boolean;
+  /** The person asked (Try again): runs now, off-budget, even while they're active. */
+  manual?: boolean;
+  updatedAt: number;
+}
+
 export function openDb(factory: IDBFactory = indexedDB): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = factory.open(DB_NAME, DB_VERSION);
@@ -90,6 +116,10 @@ export function openDb(factory: IDBFactory = indexedDB): Promise<IDBDatabase> {
         // v2: time index so retention can delete old health/activity in one bounded pass (M2 review).
         req.transaction!.objectStore("health").createIndex("byTime", "at");
         req.transaction!.objectStore("activity").createIndex("byTime", "at");
+      }
+      if (event.oldVersion < 3) {
+        // v3: auto-repair scheduling (M3).
+        db.createObjectStore("repairs", { keyPath: "tweakId" });
       }
     };
     req.onsuccess = () => resolve(req.result);

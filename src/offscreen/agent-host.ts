@@ -3,12 +3,13 @@
  * Only chrome.runtime is available here; all privileged work goes through RPC.
  */
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
 import { modelFromListing } from "../agent/models.ts";
 import { memoryVfs } from "../agent/vfs.ts";
 import { pickChatModel, type ListedModel } from "../auth/openai.ts";
 import type { StartJob } from "../background/jobs.ts";
+import { classifyFailure, USAGE_LIMIT_RE } from "../background/repair-policy.ts";
 import { Store } from "../shared/db.ts";
 import { call } from "../shared/rpc.ts";
 import { agentSelfTest } from "./agent-self-test.ts";
@@ -51,6 +52,14 @@ chrome.runtime.onMessage.addListener((message: { type?: string }, _sender, sendR
   return true;
 });
 
+/** Waits before retrying a turn that failed with a transient model error ("servers overloaded"). */
+export const TURN_RETRY_DELAYS_MS = [5_000, 20_000, 60_000];
+
+const textOf = (result: unknown): string => {
+  const content = (result as { content?: Array<{ type?: string; text?: string }> } | undefined)?.content;
+  return Array.isArray(content) ? content.map((c) => c.text ?? "").join(" ") : String(result ?? "");
+};
+
 /** The one job this host runs. Reserved before any await, so steering during start-up isn't lost. */
 let current: { id: string; agent?: Agent; pendingSteer: string[]; aborted: boolean } | undefined;
 let store: Promise<Store> | undefined;
@@ -78,6 +87,7 @@ async function runJob(job: StartJob): Promise<void> {
   const vfs = memoryVfs({ ...(await loadDocs()), ...job.files });
   let passed: string | undefined;
   let installed = false;
+  let lockHit = false;
   let lastText = "";
   const agent = createRiffAgent({
     id: job.id,
@@ -85,6 +95,7 @@ async function runJob(job: StartJob): Promise<void> {
     startUrl: job.startUrl,
     tweakDir: job.tweakDir,
     originalManifest: job.originalManifest,
+    originalTests: job.originalTests,
     model: await resolveModel(),
     vfs,
     passedDraftHash: () => passed,
@@ -92,7 +103,10 @@ async function runJob(job: StartJob): Promise<void> {
     runTests: (files) => runTests(job.id, files, job.startUrl),
     onEvent: (event) => {
       relay(job.id, event);
-      if (event.type === "tool_execution_end" && event.toolName === "install" && !event.isError) installed = true;
+      if (event.type === "tool_execution_end" && event.toolName === "install") {
+        if (!event.isError) installed = true;
+        else if (/capability lock/.test(textOf(event.result))) lockHit = true;
+      }
       if (event.type === "message_end" && (event.message as { role?: string }).role === "assistant") {
         const t = (event.message as AssistantMessage).content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join(" ").trim();
         if (t) lastText = t;
@@ -109,10 +123,24 @@ async function runJob(job: StartJob): Promise<void> {
     const notes = slot.pendingSteer.splice(0);
     await agent.prompt(notes.length ? `${job.prompt}\n\nAlso, from the person while you were starting:\n${notes.map((n) => `- ${n}`).join("\n")}` : job.prompt);
     await agent.waitForIdle();
+    // A transient model error ("servers overloaded") ends the run; drop the failed reply and carry on.
+    for (const delay of TURN_RETRY_DELAYS_MS) {
+      const last = agent.state.messages.at(-1) as AssistantMessage | undefined;
+      if (slot.aborted || !agent.state.errorMessage || last?.role !== "assistant" || !isRetryableAssistantError(last) || USAGE_LIMIT_RE.test(last.errorMessage ?? "")) break;
+      send(job.id, { kind: "say", text: "The model is busy. Trying again in a moment…" });
+      await new Promise((r) => setTimeout(r, delay));
+      if (slot.aborted) break;
+      agent.state.messages = agent.state.messages.slice(0, -1);
+      await agent.continue();
+      await agent.waitForIdle();
+    }
     const error = agent.state.errorMessage;
-    const ok = !error && installed;
-    const summary = error ? `stopped: ${error}` : lastText || (installed ? "done" : "finished without installing a tweak");
-    await chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok, summary });
+    // Installed means live, even if a later turn (the wrap-up) failed.
+    const ok = installed;
+    const summary = installed ? lastText || "done" : error ? `stopped: ${error}` : lastText || "finished without installing a tweak";
+    // A usage limit matters even after a successful install: the queue must pause (Codex review).
+    const cause = classifyFailure(error, ok ? false : lockHit);
+    await chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok, summary, cause: ok && cause !== "usage-limit" ? undefined : cause });
   } finally {
     // `current` is released by the start handler.
   }
@@ -124,15 +152,15 @@ chrome.runtime.onMessage.addListener((message: StartJobMessage | { type?: string
     if (current) {
       // One job at a time; a duplicate start must not run a second agent on the same tab (M1 review).
       if (current.id !== job.id) {
-        void chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok: false, summary: "failed: the agent is busy with another job" }).catch(() => {});
+        void chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok: false, summary: "failed: the agent is busy with another job", cause: "busy" }).catch(() => {});
       }
       return false;
     }
     current = { id: job.id, pendingSteer: [], aborted: false };
     runJob(job)
       .catch((err: unknown) => {
-        const summary = `failed: ${err instanceof Error ? err.message : String(err)}`;
-        void chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok: false, summary }).catch(() => {});
+        const message = err instanceof Error ? err.message : String(err);
+        void chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok: false, summary: `failed: ${message}`, cause: classifyFailure(message, false) }).catch(() => {});
       })
       .finally(() => {
         if (current?.id === job.id) current = undefined;

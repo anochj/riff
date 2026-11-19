@@ -72,3 +72,23 @@ test("failed postconditions and errors count; other versions and old events don'
 test("optional anchors don't make a tweak broken", () => {
   expect(judgeHealth([fin("l1", "menu", "missing"), fin("l2", "menu", "missing")], required, 2, now).status).toBe("healthy");
 });
+
+test("two clean loads after the bad ones mean the site recovered", () => {
+  const at = (pageLoadId: string, t: number, verdict: string, final = false) => ev(pageLoadId, "toggle", verdict, { at: now - t, final });
+  const both = (pageLoadId: string, t: number) => [at(pageLoadId, t, "ok"), ev(pageLoadId, "player", "ok", { at: now - t })];
+  const broken = [at("b1", 5000, "missing", true), at("b2", 4000, "missing", true)];
+  expect(judgeHealth([...broken, ...both("g1", 3000)], required, 2, now).status).toBe("broken");
+  expect(judgeHealth([...broken, ...both("g1", 3000), ...both("g2", 2000)], required, 2, now)).toMatchObject({ status: "healthy", badLoads: 0 });
+  // A load that didn't see the required anchors doesn't count as clean.
+  expect(judgeHealth([...broken, ...both("g1", 3000), ev("g2", "other", "ok", { at: now - 2000 })], required, 2, now).status).toBe("broken");
+  // Breaking again after recovering starts the count over: one bad load is a warning.
+  expect(judgeHealth([...broken, ...both("g1", 3000), ...both("g2", 2000), at("b3", 1000, "missing", true)], required, 2, now).status).toBe("warning");
+});
+
+// Codex review: a load that saw only some required anchors doesn't prove the tweak recovered.
+test("a clean load needs every required anchor", () => {
+  const at = (pageLoadId: string, t: number, subject: string, verdict: string, final = false) => ev(pageLoadId, subject, verdict, { at: now - t, final });
+  const broken = [at("b1", 5000, "player", "missing", true), at("b2", 4000, "player", "missing", true)];
+  const onlyToggle = [at("g1", 3000, "toggle", "ok"), at("g2", 2000, "toggle", "ok")];
+  expect(judgeHealth([...broken, ...onlyToggle], required, 2, now).status).toBe("broken");
+});

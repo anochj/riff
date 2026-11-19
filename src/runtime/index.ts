@@ -18,6 +18,8 @@ interface BootInfo {
   manifest: TweakManifest;
   /** Credential for messages to the service worker (it maps the token back to this tweak). */
   token: string;
+  /** Drafts only: which exact files these are (registry.draftKey). */
+  draft?: string;
 }
 
 // Capture what we need before any tweak code runs.
@@ -245,6 +247,8 @@ async function boot(info: BootInfo, body: Body): Promise<unknown> {
   (globalThis as any).__riffBooted = info.id;
   // Lets the SW confirm which version started after a reload (E2E M2: a reload can beat registration).
   (globalThis as any).__riffBootedVersion = info.version;
+  // Lets the test tab tell this draft from an older one of the same tweak.
+  (globalThis as any).__riffBootedDraft = info.draft ?? null;
   const { manifest } = info;
   await ready(manifest.runAt);
   const caps = new Set<Capability>(manifest.capabilities);
