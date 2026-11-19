@@ -6,7 +6,8 @@ import type { ListedModel } from "../auth/openai.ts";
 import type { HarnessOp } from "../background/harness-ops.ts";
 import type { QueryResult } from "../background/test-tab.ts";
 import type { Fingerprint } from "../heal/fingerprint.ts";
-import type { TweakRecord } from "./db.ts";
+import type { JobAttachments } from "../background/jobs.ts";
+import type { MessageRecord, TrailStep, TrashRecord, TweakRecord } from "./db.ts";
 import type { TweakManifest } from "./manifest.ts";
 import { withTimeout } from "./timeout.ts";
 
@@ -54,6 +55,18 @@ export interface RpcMethods {
   "tweaks.list": { params: { url?: string }; result: { tweaks: TweakRecord[] } };
   "tweaks.setEnabled": { params: { id: string; enabled: boolean }; result: {} };
   "tweaks.undo": { params: { id: string }; result: { version: number } };
+  /** The panel's conversation for one tweak, oldest first. */
+  "tweaks.thread": { params: { id: string }; result: { messages: MessageRecord[] } };
+  "tweaks.versions": { params: { id: string }; result: { versions: { version: number; reason: string; createdAt: number; current: boolean }[] } };
+  /** Go back to an earlier version (saved as a new version, so nothing is lost). */
+  "tweaks.restore": { params: { id: string; version: number }; result: { version: number } };
+  /** Delete: stops running now, restorable for 7 days. */
+  "tweaks.delete": { params: { id: string }; result: {} };
+  "tweaks.trash": { params: {}; result: { tweaks: TrashRecord[] } };
+  "tweaks.undelete": { params: { id: string }; result: {} };
+  "tweaks.export": { params: { ids?: string[] }; result: { bundle: unknown } };
+  /** Three ideas for the tab's site from the cheapest model, cached per site (null: use the generic ones). */
+  "suggest.forSite": { params: { tabId: number; refresh?: boolean }; result: { items: string[] | null } };
   /** SPEC §11.1 status per tweak: healthy | adapted | warning | broken | unknown. */
   "tweaks.health": {
     params: { ids: string[] };
@@ -63,10 +76,17 @@ export interface RpcMethods {
   "repairs.retry": { params: { id: string }; result: {} };
   "repairs.undo": { params: { id: string }; result: {} };
 
-  "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string }; result: { jobId: string; tweakId: string } };
+  "jobs.enqueue": { params: { kind: "build" | "refine" | "repair"; tabId?: number; tweakId?: string; request?: string; attachments?: JobAttachments }; result: { jobId: string; tweakId: string } };
   /** Deliver a mid-job message from the person to the running agent (pi steer()). */
-  "jobs.steer": { params: { jobId: string; text: string }; result: {} };
-  "jobs.current": { params: {}; result: { job: { id: string; kind: string; request: string; tweakId: string } | null } };
+  "jobs.steer": { params: { jobId: string; text: string; attachments?: JobAttachments }; result: {} };
+  /** The person's answer to Riff's question (the `ask` tool). */
+  "jobs.answer": { params: { jobId: string; text: string }; result: {} };
+  /** Stop a job: nothing it was building goes live. */
+  "jobs.cancel": { params: { jobId: string }; result: {} };
+  "jobs.current": {
+    params: {};
+    result: { job: { id: string; kind: string; request: string; tweakId: string; startedAt?: number; trail: TrailStep[]; ask?: { question: string; options: string[] } } | null };
+  };
 }
 
 export interface SelfTestStep {

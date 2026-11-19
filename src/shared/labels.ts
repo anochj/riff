@@ -1,0 +1,49 @@
+import type { TrailStep } from "./db.ts";
+
+/**
+ * Plain-language names for the agent's tools, shared by the service worker (which records a job's
+ * trail) and the side panel (which shows the live status). Tools not listed here stay out of sight.
+ */
+export const TOOL_LABELS: Record<string, { now: string; done: string }> = {
+  inspect: { now: "Looking at the page", done: "Looked at the page" },
+  query: { now: "Finding what to change", done: "Found what to change" },
+  eval_in_page: { now: "Checking the page", done: "Checked the page" },
+  input: { now: "Trying it out", done: "Tried it out" },
+  screenshot: { now: "Taking a look", done: "Took a look" },
+  console: { now: "Checking for errors", done: "Checked for errors" },
+  reload: { now: "Reloading the page", done: "Reloaded the page" },
+  run_tests: { now: "Testing it", done: "Tested it in a background tab" },
+  install: { now: "Turning it on", done: "Turned it on" },
+  read: { now: "Reading", done: "Read the current version" },
+  write: { now: "Writing the change", done: "Wrote the change" },
+  apply_patch: { now: "Writing the change", done: "Wrote the change" },
+  ask: { now: "Waiting for your answer", done: "Asked you a question" },
+};
+
+/**
+ * Add one agent event to a job's trail. Tool starts become plain steps (consecutive repeats fold
+ * into one); Riff's progress notes are kept as they are. Pure, for tests.
+ */
+export function extendTrail(trail: TrailStep[], event: { kind?: string; name?: string; phase?: string; text?: string }): TrailStep[] {
+  if (event.kind === "tool" && event.phase === "start" && event.name) {
+    const label = TOOL_LABELS[event.name];
+    if (!label || event.name === "ask") return trail;
+    if (trail.at(-1)?.label === label.done) return trail;
+    return [...trail, { label: label.done }];
+  }
+  if (event.kind === "say" && event.text?.trim()) {
+    return [...trail, { label: event.text.trim().slice(0, 400) }];
+  }
+  return trail;
+}
+
+/** Labels for how a version came to exist (VersionRecord.reason). */
+export function versionReason(reason: string): string {
+  if (reason === "build") return "The first version";
+  if (reason === "refine") return "After your follow-up";
+  if (reason === "repair") return "Fixed by Riff after a site change";
+  if (reason === "promotion") return "Adjusted by Riff to match the site";
+  const back = /^(?:undo|restore) to v(\d+)$/.exec(reason);
+  if (back) return `Went back to version ${back[1]}`;
+  return "Updated";
+}

@@ -6,7 +6,7 @@
 import { draftHash } from "../agent/vfs.ts";
 import { checkTweakCode } from "../checker/index.ts";
 import type { Fingerprint } from "../heal/fingerprint.ts";
-import { Store, type ActivityRecord, type FingerprintRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
+import { Store, type ActivityRecord, type FingerprintRecord, type TrashRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
 import { droppedAssertions } from "../checker/tests-lock.ts";
 import { capabilityLockViolations, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
 import { jobRecord } from "./jobs.ts";
@@ -277,19 +277,117 @@ export async function previousVersionNumber(id: string): Promise<number | undefi
  */
 export function undo(id: string): Promise<number> {
   return withTweakLock(id, async () => {
-    const s = await db();
-    const { tweak, version: current } = await currentVersion(id);
+    const { version: current } = await currentVersion(id);
     const effective = current.restores ?? current.version;
-    const versions = (await s.byTweak<VersionRecord>("versions", id)).filter((v) => v.restores === undefined).sort((a, b) => b.version - a.version);
+    const versions = (await (await db()).byTweak<VersionRecord>("versions", id)).filter((v) => v.restores === undefined).sort((a, b) => b.version - a.version);
     const previous = versions.find((v) => v.version < effective);
     if (!previous) throw new Error("there is no earlier version to go back to");
-    const { version: _old, ...rest } = previous;
-    const saved = await s.appendVersion({ ...rest, reason: `undo to v${previous.version}`, restores: previous.version, createdAt: Date.now() }, tweak.enabled);
-    if (tweak.enabled) await register(saved.manifest, previous.code, await tokenFor(id));
-    await logActivity({ tweakId: id, kind: "undo", message: `back to v${previous.version} (now v${saved.version})` });
-    await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: previous.code, token: await tokenFor(id) } : undefined);
-    return saved.version;
+    return restoreLocked(id, previous, "undo");
   });
+}
+
+/**
+ * Go back to any earlier version (the panel's Earlier versions). Like undo, the restore is itself a
+ * new version, so nothing is lost and the person can switch back.
+ */
+export function restoreVersion(id: string, version: number): Promise<number> {
+  return withTweakLock(id, async () => {
+    const target = await (await db()).get<VersionRecord>("versions", [id, version]);
+    if (!target) throw new Error(`there is no version ${version}`);
+    // Restoring a restore means restoring what it restored.
+    const source = target.restores !== undefined ? await (await db()).get<VersionRecord>("versions", [id, target.restores]) : target;
+    if (!source) throw new Error(`there is no version ${target.restores}`);
+    return restoreLocked(id, source, "restore");
+  });
+}
+
+async function restoreLocked(id: string, source: VersionRecord, verb: "undo" | "restore"): Promise<number> {
+  const s = await db();
+  const { tweak } = await currentVersion(id);
+  const { version: _old, ...rest } = source;
+  const saved = await s.appendVersion({ ...rest, reason: `${verb} to v${source.version}`, restores: source.version, createdAt: Date.now() }, tweak.enabled);
+  if (tweak.enabled) await register(saved.manifest, source.code, await tokenFor(id));
+  await logActivity({ tweakId: id, kind: verb, message: `back to v${source.version} (now v${saved.version})` });
+  await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: source.code, token: await tokenFor(id) } : undefined);
+  return saved.version;
+}
+
+/** A tweak's versions, newest first, for the panel. */
+export async function versionsOf(id: string): Promise<{ version: number; reason: string; createdAt: number; current: boolean }[]> {
+  const s = await db();
+  const tweak = await s.get<TweakRecord>("tweaks", id);
+  const versions = await s.byTweak<VersionRecord>("versions", id);
+  return versions.sort((a, b) => b.version - a.version).map((v) => ({ version: v.version, reason: v.reason, createdAt: v.createdAt, current: v.version === tweak?.version }));
+}
+
+// ── Delete, kept for 7 days (SPEC §2.4) ───────────────────────────────────────
+
+export const TRASH_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Delete a tweak: it stops running now and moves to the trash, where it can be restored for 7 days. */
+export function deleteTweak(id: string): Promise<void> {
+  return withTweakLock(id, async () => {
+    const s = await db();
+    const tweak = await s.get<TweakRecord>("tweaks", id);
+    if (!tweak) return;
+    if (tweak.enabled) {
+      await unregister(id);
+      const { version } = await currentVersion(id);
+      await applyToOpenTab(undefined, version.manifest, undefined);
+    }
+    await s.put<TrashRecord>("trash", { ...tweak, deletedAt: Date.now() });
+    await s.delete("tweaks", id);
+    await s.delete("repairs", id).catch(() => {});
+    await logActivity({ tweakId: id, kind: "delete", message: "deleted (kept for 7 days)" });
+  });
+}
+
+export async function trashed(): Promise<TrashRecord[]> {
+  const now = Date.now();
+  return (await (await db()).all<TrashRecord>("trash")).filter((t) => now - t.deletedAt < TRASH_KEEP_MS).sort((a, b) => b.deletedAt - a.deletedAt);
+}
+
+/** Bring a deleted tweak back as it was, running again if it was on. */
+export function restoreTweak(id: string): Promise<void> {
+  return withTweakLock(id, async () => {
+    const s = await db();
+    const t = await s.get<TrashRecord>("trash", id);
+    if (!t) throw new Error("that tweak can no longer be restored");
+    const { deletedAt: _d, ...tweak } = t;
+    await s.put<TweakRecord>("tweaks", { ...tweak, updatedAt: Date.now() });
+    await s.delete("trash", id);
+    if (tweak.enabled) {
+      const { version } = await currentVersion(id);
+      await register(version.manifest, version.code, await tokenFor(id));
+      await applyToOpenTab(undefined, version.manifest, { code: version.code, token: await tokenFor(id) });
+    }
+    await logActivity({ tweakId: id, kind: "restore", message: "restored from the trash" });
+  });
+}
+
+/** Forget tweaks deleted more than 7 days ago, with their history. */
+export async function purgeTrash(now = Date.now()): Promise<number> {
+  const s = await db();
+  let n = 0;
+  for (const t of await s.all<TrashRecord>("trash")) {
+    if (now - t.deletedAt < TRASH_KEEP_MS) continue;
+    for (const store of ["versions", "fingerprints", "health", "activity", "messages"] as const) await s.deleteByTweak(store, t.id);
+    await s.delete("trash", t.id);
+    n++;
+  }
+  return n;
+}
+
+/** A file with each tweak's current manifest, code and tests (fingerprints are re-captured on import). */
+export async function exportBundle(ids?: string[]): Promise<{ format: "riff/1"; exportedAt: string; tweaks: { manifest: TweakManifest; code: string; tests: string }[] }> {
+  const all = await listTweaks();
+  const chosen = ids?.length ? all.filter((t) => ids.includes(t.id)) : all;
+  const tweaks = [];
+  for (const t of chosen) {
+    const { version } = await currentVersion(t.id);
+    tweaks.push({ manifest: version.manifest, code: version.code, tests: version.tests });
+  }
+  return { format: "riff/1", exportedAt: new Date().toISOString(), tweaks };
 }
 
 /** Registered user scripts are cleared on extension update (SPEC §6.4). */

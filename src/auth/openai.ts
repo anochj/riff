@@ -106,6 +106,45 @@ export function pickChatModel(models: ListedModel[]): ListedModel | undefined {
   return models.find((m) => /^(gpt-|o\d|chat-)/i.test(m.id) && !NON_CHAT.test(m.id)) ?? models.find((m) => !NON_CHAT.test(m.id));
 }
 
+/**
+ * The cheapest chat model in the listing, for small side tasks (the panel's ideas): a "nano",
+ * then a "mini", then anything small; otherwise the usual chat model. Ties keep listing order.
+ */
+export function pickCheapModel(models: ListedModel[]): ListedModel | undefined {
+  const rank = (id: string) => (/nano/i.test(id) ? 0 : /mini/i.test(id) ? 1 : /lite|flash|small/i.test(id) ? 2 : 9);
+  const best = models
+    .map((m, i) => ({ m, i, r: rank(m.id) }))
+    .filter(({ m }) => /^(gpt-|o\d|chat-)/i.test(m.id) && !NON_CHAT.test(m.id))
+    .sort((a, b) => a.r - b.r || a.i - b.i)[0];
+  return best && best.r < 9 ? best.m : pickChatModel(models);
+}
+
+/** The lightest reasoning effort a model accepts, if it reasons at all. */
+export function lightestEffort(m: ListedModel): string | undefined {
+  const raw = Array.isArray(m.supported_reasoning_levels) ? (m.supported_reasoning_levels as unknown[]) : [];
+  const levels = raw.map((l) => (typeof l === "string" ? l : typeof l === "object" && l && "effort" in l ? String((l as { effort: unknown }).effort) : "")).filter(Boolean);
+  return ["none", "minimal", "low"].find((l) => levels.includes(l));
+}
+
+/** One short streaming Responses call (SIWC requires stream=true and store=false). */
+export async function quickResponse(token: string, model: ListedModel, instructions: string, input: string, fetchFn: typeof fetch = fetch): Promise<string> {
+  const effort = lightestEffort(model);
+  const res = await fetchFn(`${API_BASE}/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "text/event-stream" },
+    body: JSON.stringify({
+      model: model.id,
+      instructions,
+      input: [{ role: "user", content: [{ type: "input_text", text: input }] }],
+      store: false,
+      stream: true,
+      ...(effort ? { reasoning: { effort } } : {}),
+    }),
+  });
+  if (!res.ok || !res.body) throw await apiError(res);
+  return (await parseResponseStream(res.body)).text;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,

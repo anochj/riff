@@ -7,7 +7,7 @@ import type { StoredFingerprints } from "../heal/fingerprint.ts";
 import type { TweakManifest } from "./manifest.ts";
 
 export const DB_NAME = "riff";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 export interface TweakRecord {
   id: string;
@@ -72,6 +72,49 @@ export interface ActivityRecord {
   message: string;
 }
 
+/** One step of a job's trail: what Riff did, in plain words, plus the technical detail. */
+export interface TrailStep {
+  label: string;
+  detail?: string;
+}
+
+/** Something attached to a message: a photo (with a small thumbnail) or an element picked on the page. */
+export interface MessageAttachment {
+  kind: "image" | "pick";
+  label: string;
+  /** Small JPEG data URL for images, shown in the conversation. */
+  thumb?: string;
+}
+
+/**
+ * A tweak's conversation (the side panel's thread view). Written only by the service worker.
+ * you: the person's request or note · riff: Riff's reply · work: one job's trail, folded ·
+ * event: something that happened to the tweak · ask/answer: Riff's question and the reply.
+ */
+export interface MessageRecord {
+  id?: number;
+  tweakId: string;
+  jobId?: string;
+  at: number;
+  kind: "you" | "riff" | "work" | "event" | "ask" | "answer";
+  text?: string;
+  /** Events: the short bold opening ("Fixed on its own.") and its tone. */
+  lead?: string;
+  tone?: "ok" | "warn" | "bad" | "muted";
+  atts?: MessageAttachment[];
+  /** Work: what happened, and how long it took. */
+  steps?: TrailStep[];
+  seconds?: number;
+  ok?: boolean;
+  /** Events after a change Riff made on its own: the version "go back" restores. */
+  undoTo?: number;
+}
+
+/** A deleted tweak, kept for 7 days so it can be restored. */
+export interface TrashRecord extends TweakRecord {
+  deletedAt: number;
+}
+
 /** Auto-repair state per tweak (SPEC §11). Absent = never broken. */
 export interface RepairRecord {
   tweakId: string;
@@ -120,6 +163,11 @@ export function openDb(factory: IDBFactory = indexedDB): Promise<IDBDatabase> {
       if (event.oldVersion < 3) {
         // v3: auto-repair scheduling (M3).
         db.createObjectStore("repairs", { keyPath: "tweakId" });
+      }
+      if (event.oldVersion < 4) {
+        // v4: conversations per tweak, and deleted tweaks kept for 7 days (side panel redesign).
+        db.createObjectStore("messages", { autoIncrement: true, keyPath: "id" }).createIndex("byTweak", "tweakId");
+        db.createObjectStore("trash", { keyPath: "id" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -174,7 +222,7 @@ export class Store {
     return done(this.db.transaction(store).objectStore(store).getAll()) as Promise<T[]>;
   }
 
-  async byTweak<T>(store: "versions" | "fingerprints" | "health" | "activity", tweakId: string): Promise<T[]> {
+  async byTweak<T>(store: "versions" | "fingerprints" | "health" | "activity" | "messages", tweakId: string): Promise<T[]> {
     return done(this.db.transaction(store).objectStore(store).index("byTweak").getAll(tweakId)) as Promise<T[]>;
   }
 
@@ -230,6 +278,19 @@ export class Store {
     };
     await complete(tx);
     return n;
+  }
+
+  /** Remove every record of a tweak from stores indexed by tweak (purging a deleted tweak). */
+  async deleteByTweak(store: "versions" | "fingerprints" | "health" | "activity" | "messages", tweakId: string): Promise<void> {
+    const tx = this.db.transaction(store, "readwrite");
+    const req = tx.objectStore(store).index("byTweak").openKeyCursor(tweakId);
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      tx.objectStore(store).delete(cursor.primaryKey);
+      cursor.continue();
+    };
+    await complete(tx);
   }
 
   async latestVersionNumber(tweakId: string): Promise<number> {

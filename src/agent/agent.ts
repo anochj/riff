@@ -40,13 +40,27 @@ export interface RiffJob {
   runTests: ToolContext["runTests"];
   onEvent(event: AgentEvent): void;
   onPlan(plan: PlanItem[]): void;
+  /** Ask the person (build and refine jobs only; repairs run unattended). */
+  ask?(question: string, options: string[]): Promise<string>;
 }
 
 export function createRiffAgent(job: RiffJob): Agent {
   const started = Date.now();
   let turns = 0;
   let toolCalls = 0;
-  const exhausted = () => turns >= BUDGET.maxTurns || toolCalls >= BUDGET.maxToolCalls || Date.now() - started >= BUDGET.maxWallMs;
+  /** Time spent waiting on the person doesn't count against the wall-clock budget. */
+  let waitedMs = 0;
+  const exhausted = () => turns >= BUDGET.maxTurns || toolCalls >= BUDGET.maxToolCalls || Date.now() - started - waitedMs >= BUDGET.maxWallMs;
+  const ask = job.ask
+    ? async (question: string, options: string[]) => {
+        const t0 = Date.now();
+        try {
+          return await job.ask!(question, options);
+        } finally {
+          waitedMs += Date.now() - t0;
+        }
+      }
+    : undefined;
 
   const agent = new Agent({
     initialState: {
@@ -61,6 +75,7 @@ export function createRiffAgent(job: RiffJob): Agent {
         onPlan: job.onPlan,
         runTests: job.runTests,
         setPassedDraftHash: job.setPassedDraftHash,
+        ask,
       }),
     },
     streamFn: riffStream,

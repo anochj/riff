@@ -57,6 +57,8 @@ export interface ToolContext {
   /** Runs tests.js in the sandboxed harness against the job's test tab (offscreen harness-host). */
   runTests(files: TweakFiles): Promise<{ results: { name: string; ok: boolean; ms: number; error?: string }[]; loadError?: string }>;
   setPassedDraftHash(hash: string | undefined): void;
+  /** Ask the person a question and wait for the answer (absent in jobs nobody watches). */
+  ask?(question: string, options: string[]): Promise<string>;
 }
 
 /** Parse the draft manifest from the VFS (page probes need its anchors and capabilities). */
@@ -101,7 +103,29 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
     opened = undefined;
     throw err;
   }));
+  const askTool: AgentTool<any>[] = ctx.ask
+    ? [
+        {
+          name: "ask",
+          label: "Ask the person",
+          description:
+            "Ask the person ONE short question when their request could mean very different things and guessing wrong would waste their time. Offer 2 or 3 short answers, the one you recommend first. Waits for their reply. Use at most once per job.",
+          parameters: obj(
+            {
+              question: str("One short, plain question, no jargon"),
+              options: { type: "array", items: { type: "string" }, description: "2 or 3 short answers, recommended first" },
+            },
+            ["question", "options"],
+          ),
+          async execute(_id, { question, options }: { question: string; options: string[] }) {
+            const answer = await ctx.ask!(String(question).slice(0, 300), (Array.isArray(options) ? options : []).map(String).slice(0, 3));
+            return text(answer);
+          },
+        },
+      ]
+    : [];
   return [
+    ...askTool,
     {
       name: "read",
       label: "Read file",

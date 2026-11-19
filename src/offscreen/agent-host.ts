@@ -61,7 +61,10 @@ const textOf = (result: unknown): string => {
 };
 
 /** The one job this host runs. Reserved before any await, so steering during start-up isn't lost. */
-let current: { id: string; agent?: Agent; pendingSteer: string[]; aborted: boolean } | undefined;
+let current: { id: string; agent?: Agent; pendingSteer: string[]; aborted: boolean; answer?: (text: string) => void } | undefined;
+
+/** How long Riff waits on an unanswered question before using its own judgment. */
+export const ASK_TIMEOUT_MS = 10 * 60 * 1000;
 let store: Promise<Store> | undefined;
 const db = () => (store ??= Store.open());
 
@@ -80,6 +83,21 @@ function relay(jobId: string, event: AgentEvent): void {
   } else if (event.type === "tool_execution_end") {
     send(jobId, { kind: "tool", name: event.toolName, phase: "end", isError: event.isError });
   }
+}
+
+/** Show the person Riff's question and wait for the reply (or a note, which counts as one). */
+function askPerson(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[]): Promise<string> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => settle("The person didn't answer within 10 minutes. Use your best judgment, and say which you chose."), ASK_TIMEOUT_MS);
+    function settle(text: string) {
+      clearTimeout(timer);
+      if (slot.answer === reply) slot.answer = undefined;
+      resolve(text);
+    }
+    const reply = (text: string) => settle(`The person answered: ${text}`);
+    slot.answer = reply;
+    send(jobId, { kind: "ask", question, options });
+  });
 }
 
 async function runJob(job: StartJob): Promise<void> {
@@ -115,13 +133,16 @@ async function runJob(job: StartJob): Promise<void> {
       if (event.type === "turn_end") void db().then((s) => s.put("vfs", { jobId: job.id, files: Object.fromEntries(vfs.list().map((p) => [p, vfs.read(p) ?? ""])), savedAt: Date.now() }));
     },
     onPlan: (plan) => send(job.id, { kind: "plan", plan }),
+    // Repairs run with nobody watching, so they never ask.
+    ask: job.kind === "repair" ? undefined : (question, options) => askPerson(slot, job.id, question, options),
   });
   slot.agent = agent;
   try {
     if (slot.aborted) throw new Error("cancelled");
     // Notes the person sent while the job was starting go in with the first prompt.
     const notes = slot.pendingSteer.splice(0);
-    await agent.prompt(notes.length ? `${job.prompt}\n\nAlso, from the person while you were starting:\n${notes.map((n) => `- ${n}`).join("\n")}` : job.prompt);
+    const text = notes.length ? `${job.prompt}\n\nAlso, from the person while you were starting:\n${notes.map((n) => `- ${n}`).join("\n")}` : job.prompt;
+    await agent.prompt(text, job.images?.map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType })));
     await agent.waitForIdle();
     // A transient model error ("servers overloaded") ends the run; drop the failed reply and carry on.
     for (const delay of TURN_RETRY_DELAYS_MS) {
@@ -168,10 +189,19 @@ chrome.runtime.onMessage.addListener((message: StartJobMessage | { type?: string
   } else if (message?.type === "riff.steer" && current && (message as { jobId?: string }).jobId === current.id) {
     const text = String((message as { text?: string }).text ?? "");
     if (!text) return false;
-    if (current.agent) current.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    if (current.answer) {
+      current.answer(text);
+      return false;
+    }
+    const images = ((message as { images?: { data: string; mimeType: string }[] }).images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType }));
+    if (current.agent) current.agent.steer({ role: "user", content: [{ type: "text", text }, ...images], timestamp: Date.now() });
     else current.pendingSteer.push(text);
+  } else if (message?.type === "riff.answer" && current && (message as { jobId?: string }).jobId === current.id) {
+    const text = String((message as { text?: string }).text ?? "");
+    if (text && current.answer) current.answer(text);
   } else if (message?.type === "riff.abortJob" && current && (message as { jobId?: string }).jobId === current.id) {
     current.aborted = true;
+    current.answer?.("The person stopped the job.");
     current.agent?.abort();
   }
   return false;

@@ -9,6 +9,7 @@ import { matchesUrl, type TweakManifest } from "../shared/manifest.ts";
 import { isSignedIn } from "./auth.ts";
 import { tweakHealth } from "./health.ts";
 import { cancel, enqueue, jobRecord, pausedUntil, queueIdle, type JobRecord } from "./jobs.ts";
+import { addMessage } from "./conversation.ts";
 import { mayStartNow, onAttemptEnd, onAttemptStart, onBreak, onRecovered, onRetryRequested, type JobCause } from "./repair-policy.ts";
 import { db, logActivity, previousVersionNumber, setEnabled, undo } from "./tweaks.ts";
 
@@ -251,6 +252,7 @@ async function giveUp(rec: RepairRecord, tweak: TweakRecord): Promise<void> {
   // Off for future loads only: reloading the person's tab out of nowhere would be worse than a broken tweak.
   if (rec.turnedOff && tweak.enabled) await setEnabled(tweak.id, false, { reload: false }).catch((err) => console.warn("[riff] couldn't turn off a broken tweak", err));
   await logActivity({ tweakId: tweak.id, kind: "repair-gave-up", message: `stopped working${rec.turnedOff ? " and was turned off" : ""}: ${rec.reason ?? "couldn't be fixed"}` });
+  await addMessage({ tweakId: tweak.id, kind: "event", tone: "bad", lead: "Stopped working.", text: `The site changed and Riff couldn't fix it on its own${rec.turnedOff ? ", so it's off for now" : ""}.` }).catch(() => {});
   await notifyFailure(rec, tweak);
   await updateBadge();
 }

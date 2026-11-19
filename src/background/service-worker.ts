@@ -4,11 +4,13 @@
  */
 import { serve, type HealthEvent } from "../shared/rpc.ts";
 import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
-import { enqueue, failOrphanedJobs, finish, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook } from "./jobs.ts";
+import { cancel as cancelJob, enqueue, failOrphanedJobs, finish, jobRecord, noteAnswer, noteJobEvent, noteSteer, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook } from "./jobs.ts";
+import { addMessage, threadFor } from "./conversation.ts";
+import { suggestionsFor } from "./suggest.ts";
 import { IDLE_SECONDS, kick as kickRepairs, noteHealth, onJobFinished, onToggledByPerson, registerNotificationHandlers, REPAIR_ALARM, repairStatus, retryNow, undoAfterFailure, updateBadge } from "./repair.ts";
 import { recordHealth, tweakHealth } from "./health.ts";
 import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
-import { draftJobFor, fingerprintsFor, installDraft, installedHasCapability, listTweaks, reregisterAll, resolveToken, setEnabled, undo } from "./tweaks.ts";
+import { deleteTweak, draftJobFor, exportBundle, fingerprintsFor, installDraft, installedHasCapability, listTweaks, purgeTrash, reregisterAll, resolveToken, restoreTweak, restoreVersion, setEnabled, trashed, undo, versionsOf } from "./tweaks.ts";
 import { WORLD_CSP } from "./registry.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
 import type { SelfTestStep } from "../shared/rpc.ts";
@@ -96,6 +98,38 @@ chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; 
   return false;
 });
 
+// The agent host's progress events: kept as the job's trail and pending question, so a reopened
+// panel picks up where it left off and the conversation keeps a summary afterwards.
+chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[] }, sender) => {
+  if (message?.type !== "riff.jobEvent" || sender.id !== chrome.runtime.id || !sender.url?.endsWith(OFFSCREEN_URL)) return false;
+  void noteJobEvent(String(message.jobId), message).catch((err) => console.warn("[riff] job event dropped", err));
+  return false;
+});
+
+// Remember the icon of each site that has tweaks, so the panel can show it for other sites too.
+const FAVICONS_KEY = "riff.favicons";
+chrome.tabs.onUpdated.addListener((_id, info, tab) => {
+  if (!info.favIconUrl || !tab.url || !/^https?:/.test(tab.url) || !/^(https?:|data:image\/)/.test(info.favIconUrl)) return;
+  const icon = info.favIconUrl;
+  const url = tab.url;
+  void (async () => {
+    if (!(await listTweaks(url)).length) return;
+    const key = new URL(url).hostname.replace(/^www\./, "");
+    const map = ((await chrome.storage.local.get(FAVICONS_KEY))[FAVICONS_KEY] ?? {}) as Record<string, string>;
+    if (map[key] === icon || icon.length > 20_000) return;
+    await chrome.storage.local.set({ [FAVICONS_KEY]: { ...map, [key]: icon } });
+  })().catch(() => {});
+});
+
+// Deleted tweaks are kept for 7 days.
+void purgeTrash().catch((err) => console.warn("[riff] trash purge failed", err));
+
+/** Picked elements, appended to a note the person sends mid-job. */
+function picksNote(picks: { label: string; selector: string; text: string }[] = []): string {
+  if (!picks.length) return "";
+  return `\n\n(They pointed at: ${picks.map((p) => `${p.label} — ${p.selector}`).join("; ")}.)`;
+}
+
 async function ensureAgentHost(): Promise<void> {
   const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT] });
   if (contexts.length) return;
@@ -138,7 +172,7 @@ serve({
   },
   "auth.accessToken": async () => ({ token: await accessToken() }),
 
-  "jobs.enqueue": async ({ kind, tabId, tweakId, request }) => {
+  "jobs.enqueue": async ({ kind, tabId, tweakId, request, attachments }) => {
     if (!request?.trim()) throw new Error("describe the change you want");
     const tab = tabId !== undefined ? await chrome.tabs.get(tabId) : undefined;
     const url = tab?.url;
@@ -146,16 +180,34 @@ serve({
     if (!(await chrome.permissions.contains({ origins: [`${new URL(url).origin}/*`] }))) throw new Error(`Riff needs access to ${new URL(url).host}`);
     const paused = await pausedUntil();
     if (paused) throw new Error(`ChatGPT usage limit reached. Riff can work again after ${new Date(paused).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`);
-    const job = await enqueue(kind, request.trim(), url, tweakId);
+    const job = await enqueue(kind, request.trim(), url, tweakId, attachments);
     return { jobId: job.id, tweakId: job.tweakId };
   },
-  "jobs.steer": async ({ jobId, text }) => {
-    await chrome.runtime.sendMessage({ type: "riff.steer", jobId, text });
+  "jobs.steer": async ({ jobId, text, attachments }) => {
+    const job = await jobRecord(jobId);
+    // A note sent while Riff waits on its question is the answer.
+    if (job?.ask) {
+      await noteAnswer(jobId, text);
+      await chrome.runtime.sendMessage({ type: "riff.answer", jobId, text });
+      return {};
+    }
+    await noteSteer(jobId, text, attachments);
+    const images = attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
+    await chrome.runtime.sendMessage({ type: "riff.steer", jobId, text: text + picksNote(attachments?.picks), images });
+    return {};
+  },
+  "jobs.answer": async ({ jobId, text }) => {
+    await noteAnswer(jobId, text);
+    await chrome.runtime.sendMessage({ type: "riff.answer", jobId, text });
+    return {};
+  },
+  "jobs.cancel": async ({ jobId }) => {
+    await cancelJob(jobId, "stopped: you stopped it");
     return {};
   },
   "jobs.current": async () => {
     const j = await runningJob();
-    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId } : null };
+    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, trail: j.trail ?? [], ask: j.ask } : null };
   },
 
   ...pageHandlers,
@@ -169,7 +221,32 @@ serve({
     if (enabled) await onToggledByPerson(id, true);
     return {};
   },
-  "tweaks.undo": async ({ id }) => ({ version: await undo(id) }),
+  "tweaks.undo": async ({ id }) => {
+    const version = await undo(id);
+    await addMessage({ tweakId: id, kind: "event", tone: "muted", lead: "Went back.", text: "The earlier version is running again. The newer one is still saved." });
+    return { version };
+  },
+  "tweaks.thread": async ({ id }) => ({ messages: await threadFor(id) }),
+  "tweaks.versions": async ({ id }) => ({ versions: await versionsOf(id) }),
+  "tweaks.restore": async ({ id, version }) => {
+    const saved = await restoreVersion(id, version);
+    await addMessage({ tweakId: id, kind: "event", tone: "muted", lead: "Went back.", text: `Version ${version} is running again. Every newer version is still saved.` });
+    return { version: saved };
+  },
+  "tweaks.delete": async ({ id }) => {
+    const job = await runningJob();
+    if (job?.tweakId === id) await cancelJob(job.id, "stopped: you deleted the tweak");
+    await onToggledByPerson(id, false);
+    await deleteTweak(id);
+    return {};
+  },
+  "tweaks.trash": async () => ({ tweaks: await trashed() }),
+  "tweaks.undelete": async ({ id }) => {
+    await restoreTweak(id);
+    return {};
+  },
+  "tweaks.export": async ({ ids }) => ({ bundle: await exportBundle(ids) }),
+  "suggest.forSite": async ({ tabId, refresh }) => ({ items: await suggestionsFor(await chrome.tabs.get(tabId), { refresh }) }),
   "tweaks.health": async ({ ids }) => {
     const out: Record<string, { status: string; detail: string }> = {};
     for (const id of ids.slice(0, 50)) {
