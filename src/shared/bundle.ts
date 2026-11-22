@@ -1,9 +1,11 @@
 /**
  * Multi-file tweaks (docs/RUNTIME_EXPANSION.md §3.1): tweak.js (and parts, background.js) may import
- * from ./lib/<name>.js and riff:<lib>. This turns an entry plus its modules into one body the
- * runtime evaluates in the compartment. Modules run once each, in dependency order.
+ * from ./lib/<name>.js, riff:<lib> and pkg:<package>. This turns an entry plus its modules into one
+ * body the runtime evaluates in the compartment. Modules run once each, in dependency order.
  */
 import { parse, type Node } from "acorn";
+import { full } from "acorn-walk";
+import { WITH_TWEAK, exportProblem, packageHint, packageInfo, packageProblem } from "./packages.ts";
 
 type AnyNode = Node & Record<string, any>;
 
@@ -21,7 +23,8 @@ interface Rewritten {
   imports: string[];
 }
 
-function rewrite(file: string, source: string, isEntry: boolean): Rewritten {
+/** `onPageLoad`: this code starts on every page visit, so large packages must be loaded on demand. */
+function rewrite(file: string, source: string, isEntry: boolean, onPageLoad: boolean): Rewritten {
   let ast: AnyNode;
   try {
     ast = parse(source, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }) as AnyNode;
@@ -43,11 +46,43 @@ function rewrite(file: string, source: string, isEntry: boolean): Rewritten {
   const noMutable = (name: string) => {
     if (mutable.has(name)) throw new BundleError(file, `\`${name}\` is exported but declared with let/var; export a const (or a function that returns the current value)`);
   };
-  const modRef = (src: string) => (src.startsWith("riff:") ? `libs[${JSON.stringify(src.slice(5))}]` : `__mods[${JSON.stringify(src)}]`);
+  const modRef = (src: string) =>
+    src.startsWith("pkg:")
+      ? `(await loadPackage(${JSON.stringify(src.slice(4))}, ${WITH_TWEAK}))`
+      : src.startsWith("riff:")
+        ? `libs[${JSON.stringify(src.slice(5))}]`
+        : `__mods[${JSON.stringify(src)}]`;
+  const known = (name: string) => {
+    const problem = packageProblem(name);
+    if (problem) throw new BundleError(file, problem);
+  };
+  // import("pkg:x") is the natural way to write a lazy load; SES refuses import(), so it becomes loadPackage.
+  full(ast, (node) => {
+    const n = node as AnyNode;
+    if (n.type !== "ImportExpression") return;
+    const spec = n.source.type === "Literal" && typeof n.source.value === "string" ? (n.source.value as string) : undefined;
+    if (!spec?.startsWith("pkg:")) throw new BundleError(file, `import() only loads packages, written out: await import("pkg:<name>")${spec ? `. ${packageHint(spec) ?? `For ${spec}, use a top-level import`}` : ""}`);
+    known(spec.slice(4));
+    edits.push({ start: n.start, end: n.end, text: `loadPackage(${JSON.stringify(spec.slice(4))})` });
+  });
   for (const node of ast.body as AnyNode[]) {
     if (node.type === "ImportDeclaration") {
       const src = String(node.source.value);
-      if (!src.startsWith("riff:")) imports.push(src);
+      if (src.startsWith("pkg:")) {
+        const name = src.slice(4);
+        known(name);
+        const info = packageInfo(name)!;
+        if (onPageLoad && info.load === "demand") throw new BundleError(file, `"pkg:${name}" is large (${Math.round(info.bytes / 1024)} KB), so it can't load on every page visit. Load it where it's needed: const x = await loadPackage("${name}")`);
+        for (const s of node.specifiers as AnyNode[]) {
+          if (s.type === "ImportNamespaceSpecifier") continue;
+          const problem = exportProblem(name, s.type === "ImportDefaultSpecifier" ? "default" : String(s.imported.name ?? s.imported.value));
+          if (problem) throw new BundleError(file, problem);
+        }
+      } else if (!src.startsWith("riff:")) {
+        const hint = src.startsWith(".") ? undefined : packageHint(src);
+        if (hint) throw new BundleError(file, hint);
+        imports.push(src);
+      }
       const parts: string[] = [];
       for (const s of node.specifiers as AnyNode[]) {
         if (s.type === "ImportNamespaceSpecifier") parts.push(`const ${s.local.name} = ${modRef(src)};`);
@@ -117,6 +152,7 @@ export function bundle(entry: string, files: Record<string, string>): string {
   const source = files[entry];
   if (source === undefined) throw new BundleError(entry, "missing");
   if (!/\b(import|export)\b/.test(source)) return source;
+  const onPageLoad = entry === "tweak.js" || entry.startsWith("parts/");
   const order: string[] = [];
   const done = new Map<string, Rewritten>();
   const visiting = new Set<string>();
@@ -127,15 +163,16 @@ export function bundle(entry: string, files: Record<string, string>): string {
     const src = files[name];
     if (src === undefined) throw new BundleError(from, `cannot find ${spec} (write it as ${name})`);
     visiting.add(name);
-    const r = rewrite(name, src, false);
+    const r = rewrite(name, src, false, onPageLoad);
     for (const dep of r.imports) visit(dep, name);
     visiting.delete(name);
     done.set(name, r);
     order.push(name);
   };
-  const main = rewrite(entry, source, true);
+  const main = rewrite(entry, source, true, onPageLoad);
   for (const dep of main.imports) visit(dep, entry);
   if (!order.length && main.code === source) return source;
+  if (!order.length) return main.code;
   // Modules may use top-level await (Codex review): each runs as an async function, awaited in
   // dependency order. The runtime evaluates the whole bundle inside an async function body.
   const modules = order.map((name) => `__mods[${JSON.stringify(`./${name}`)}] = await (async () => {\n${done.get(name)!.code}\n})();`).join("\n");

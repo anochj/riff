@@ -233,7 +233,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
     {
       name: "eval_in_page",
       label: "Probe page",
-      description: "Run a read-only probe in the test tab, in a locked user-script world with the draft manifest's anchors. The read SDK is available: find, findAll, $, $$, page (reads), url, parse, libs, wait, log and handle reads (text, attrs, rect, children, closest…); writes and input refuse. Return a JSON-serializable value.",
+      description: "Run a read-only probe in the test tab, in a locked user-script world with the draft manifest's anchors. The read SDK is available: find, findAll, $, $$, page (reads), url, parse, libs, loadPackage, wait, log and handle reads (text, attrs, rect, children, closest…); writes and input refuse. Return a JSON-serializable value.",
       parameters: obj({ code: str("Probe body, e.g. const h = find('player'); return h && h.text();") }, ["code"]),
       async execute(_id, { code }: { code: string }) {
         await page();

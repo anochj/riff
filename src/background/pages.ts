@@ -9,9 +9,10 @@ import { capabilityLockViolations, hostOfPattern, matchesUrl, partHosts, tierOf 
 import { draftAskInstructions, versionSinks } from "../checker/draft.ts";
 import type { TweakRecord } from "../shared/db.ts";
 import { primaryApplies, tweakApplies } from "../shared/sites.ts";
-import { WORLD_CSP, draftKey, guardForMarker, hooksChannel, worldCsp, wrapBody, wrapHooksBridge, wrapMain } from "./registry.ts";
+import { WORLD_CSP, draftKey, guardForMarker, hooksChannel, worldCsp, wrapBody, wrapHooksBridge, wrapMain, scriptPackages } from "./registry.ts";
 import { clearJobDoubles, setDraftManifest } from "./tweak-ops.ts";
 import { runHarnessOp } from "./harness-ops.ts";
+import { withTweak } from "./packages.ts";
 import { jobRecord } from "./jobs.ts";
 import { currentVersion, db, draftTokenFor } from "./tweaks.ts";
 import { TestTab } from "./test-tab.ts";
@@ -185,6 +186,8 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
   const caps = files.manifest.capabilities ?? [];
   const hooks = files.extras?.hooks?.trim() && (caps.includes("page-hook") || caps.includes("main-world-bridge")) ? { source: files.extras.hooks, channel: hooksChannel() } : undefined;
   await registerDraftMain(jobId, files, startUrl, hooks?.channel);
+  // Drafts run the builds this Riff ships: the ones installing would pin.
+  const packages = await scriptPackages(files.code, files.extras);
   const script: chrome.userScripts.RegisteredUserScript = {
     id: draftScriptId(jobId),
     // The primary body runs on its own site only: when the job starts on a part's site, that part's
@@ -197,7 +200,7 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
     allFrames: false, // child frames don't carry the marker; they're injected after load (below)
     world: "USER_SCRIPT",
     worldId,
-    js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), undefined, hooks), TEST_MARKER, shortId(jobId)) }],
+    js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), undefined, hooks, undefined, packages.tweak), TEST_MARKER, shortId(jobId)) }],
   };
   const scripts = [
     script,
@@ -210,7 +213,7 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
         allFrames: false,
         world: "USER_SCRIPT",
         worldId,
-        js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody({ ...files.manifest, runAt: p.runAt ?? files.manifest.runAt }, files.extras!.parts![p.id]!, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), p.id, hooks), TEST_MARKER, shortId(jobId)) }],
+        js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody({ ...files.manifest, runAt: p.runAt ?? files.manifest.runAt }, files.extras!.parts![p.id]!, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), p.id, hooks, undefined, packages.parts[p.id]), TEST_MARKER, shortId(jobId)) }],
       }),
     ),
   ];
@@ -329,7 +332,7 @@ async function executeInWorld(tab: TestTab, worldId: string, manifest: TweakMani
     target: frameIds ? { tabId: tab.tabId, frameIds } : { tabId: tab.tabId, allFrames },
     world: "USER_SCRIPT",
     worldId,
-    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, key ?? draftKey(manifest, body), undefined, hooks, probe) }],
+    js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, key ?? draftKey(manifest, body), undefined, hooks, probe, await withTweak(body)) }],
   });
   // Mirror installation: every matching frame counts, not just the top one (M1 review).
   const failed = results.find((r) => r.error);

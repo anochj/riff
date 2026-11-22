@@ -1,7 +1,9 @@
+import { PACKAGE_NAMES, packageIndex } from "../../shared/packages.ts";
 import { runtimeIndex } from "../../shared/runtime-api.ts";
 import explore from "../docs/skills/explore.md" with { type: "text" };
 import lifecycle from "../docs/skills/lifecycle.md" with { type: "text" };
 import nativeDesign from "../docs/skills/native-design.md" with { type: "text" };
+import packages from "../docs/skills/packages.md" with { type: "text" };
 import repairs from "../docs/skills/repairs.md" with { type: "text" };
 import testing from "../docs/skills/testing.md" with { type: "text" };
 import themes from "../docs/skills/themes.md" with { type: "text" };
@@ -22,10 +24,13 @@ export function parseSkill(text: string): Skill {
   return { name: m[1]!.trim(), description: m[2]!.trim(), body: text.slice(m[0].length).trim() };
 }
 
-export const SKILLS: Skill[] = [explore, lifecycle, testing, nativeDesign, themes, repairs].map(parseSkill);
+export const SKILLS: Skill[] = [explore, lifecycle, testing, nativeDesign, themes, packages, repairs].map(parseSkill);
 
 /** Paths under docs/ that the agent host loads into the VFS (/docs/skills/<name>.md). */
 export const SKILL_DOCS = SKILLS.map((s) => `skills/${s.name}.md`);
+
+/** One page per package, loaded into the VFS the same way. */
+export const PACKAGE_DOCS = PACKAGE_NAMES.map((name) => `packages/${name}.md`);
 
 const REPAIR_SKILL = "repairs";
 
@@ -46,7 +51,7 @@ const JOB_PREAMBLE: Record<JobKind, string> = {
 };
 
 export function systemPrompt(kind: JobKind): string {
-  const base = template.replace("{{RUNTIME_INDEX}}", runtimeIndex()).replace("{{SKILLS_INDEX}}", skillsIndex());
+  const base = template.replace("{{RUNTIME_INDEX}}", runtimeIndex()).replace("{{SKILLS_INDEX}}", skillsIndex()).replace("{{PACKAGES_INDEX}}", packageIndex());
   const repair = kind === "repair" ? `\n\n${SKILLS.find((s) => s.name === REPAIR_SKILL)!.body}` : "";
   return `${base}\n\n# This job\n${JOB_PREAMBLE[kind]}${repair}`;
 }

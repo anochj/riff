@@ -37,7 +37,7 @@ async function run(tweakId: string, scheduleId: string): Promise<void> {
       if (e.source !== frame.contentWindow) return;
       const m = e.data as { type?: string; secret?: string; id?: number; op?: string; args?: Record<string, unknown>; error?: string };
       if (m?.type === "riff.bgReady") {
-        frame.contentWindow!.postMessage({ type: "riff.bgStart", secret, code: files.code, manifest: files.manifest, settings: files.settings, scheduleId }, "*");
+        frame.contentWindow!.postMessage({ type: "riff.bgStart", secret, code: files.code, packages: files.packages, manifest: files.manifest, settings: files.settings, scheduleId }, "*");
         return;
       }
       if (m?.secret !== secret) return;

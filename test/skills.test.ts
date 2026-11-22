@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { parseSkill, SKILL_DOCS, SKILLS, systemPrompt } from "../src/agent/prompt/index.ts";
 
 test("every skill has a name matching its file and a one-line description", () => {
-  expect(SKILLS.map((s) => s.name).sort()).toEqual(["explore", "lifecycle", "native-design", "repairs", "testing", "themes"]);
+  expect(SKILLS.map((s) => s.name).sort()).toEqual(["explore", "lifecycle", "native-design", "packages", "repairs", "testing", "themes"]);
   for (const s of SKILLS) {
     expect(s.description.length).toBeGreaterThan(40);
     expect(s.description.length).toBeLessThan(400);

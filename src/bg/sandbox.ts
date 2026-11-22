@@ -9,20 +9,21 @@ import { normalizeCapabilities } from "../shared/runtime-api.ts";
 import { makeOutward, makeTimers } from "../runtime/api.ts";
 import { postMessageTransport } from "../runtime/client.ts";
 import { parse, type RuntimeContext } from "../runtime/dom.ts";
+import { makeLoadPackage } from "../runtime/packages.ts";
 import { evaluateBody, safeWebGlobals } from "../runtime/sandbox.ts";
 
 let started = false;
 window.addEventListener("message", (e) => {
-  const m = e.data as { type?: string; secret?: string; code?: string; manifest?: TweakManifest; settings?: Record<string, unknown>; scheduleId?: string };
+  const m = e.data as { type?: string; secret?: string; code?: string; packages?: Record<string, string>; manifest?: TweakManifest; settings?: Record<string, unknown>; scheduleId?: string };
   if (e.source !== parent) return;
   if (m?.type === "riff.bgStart" && !started && m.secret && m.manifest && typeof m.code === "string") {
     started = true;
-    void start(m.secret, m.manifest, m.code, m.settings ?? {}, String(m.scheduleId));
+    void start(m.secret, m.manifest, m.code, m.packages ?? {}, m.settings ?? {}, String(m.scheduleId));
   }
 });
 parent.postMessage({ type: "riff.bgReady" }, "*");
 
-async function start(secret: string, manifest: TweakManifest, code: string, settings: Record<string, unknown>, scheduleId: string): Promise<void> {
+async function start(secret: string, manifest: TweakManifest, code: string, packages: Record<string, string>, settings: Record<string, unknown>, scheduleId: string): Promise<void> {
   const transport = postMessageTransport(parent, secret);
   window.addEventListener("message", (e) => e.source === parent && transport.deliver(e.data));
   const disposers: (() => void)[] = [];
@@ -48,6 +49,7 @@ async function start(secret: string, manifest: TweakManifest, code: string, sett
     log,
     console: Object.freeze({ log, info: log, warn: log, error: log, debug: log }),
     libs: LIBS_GLOBAL,
+    loadPackage: makeLoadPackage({ withTweak: packages, fetch: (name) => transport.call("package.load", { name, version: manifest.version }), timers, log }),
     parse: (html: string) => parse(ctx, html),
     settings: o.settings,
     wait: timers.wait,

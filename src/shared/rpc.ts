@@ -48,8 +48,8 @@ export interface RpcMethods {
   "tweaks.saveSettings": { params: { id: string; values: Record<string, unknown> }; result: {} };
   /** From the panel (user gesture): grant host access for the tweak's connects origins. */
   "tweaks.allowOrigins": { params: { id: string }; result: { granted: boolean } };
-  "bg.load": { params: { tweakId: string }; result: { manifest: TweakManifest; code: string; token: string; settings: Record<string, unknown> } };
-  "tweakpage.load": { params: { tweakId: string }; result: { manifest: TweakManifest; code: string; settings: Record<string, unknown> } };
+  "bg.load": { params: { tweakId: string }; result: { manifest: TweakManifest; code: string; packages: Record<string, string>; token: string; settings: Record<string, unknown> } };
+  "tweakpage.load": { params: { tweakId: string }; result: { manifest: TweakManifest; code: string; packages: Record<string, string>; settings: Record<string, unknown> } };
   "tweakpage.call": { params: { tweakId: string; op: string; args?: Record<string, unknown> }; result: { value: unknown } };
   /** Open a tweak's page (page/index.js) in a new tab. */
   "tweaks.openPage": { params: { id: string }; result: {} };

@@ -141,7 +141,7 @@ async function promote(current: VersionRecord, anchorId: string, selectorIndex: 
   if (!before?.enabled) return; // never re-enable a disabled tweak (M2 review)
   const saved = await s.appendVersion({ ...rest, manifest, reason: "promotion", draftHash: `${current.draftHash}+promote`, createdAt: Date.now() }, before.enabled);
   try {
-    await register(saved.manifest, current.code, await tokenFor(current.id), current.extras);
+    await register(saved.manifest, current.code, await tokenFor(current.id), current.extras, current.packages);
   } catch (err) {
     // Keep storage and Chrome in agreement, like install does.
     await s.put("tweaks", before);

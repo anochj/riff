@@ -327,3 +327,25 @@ test("press('Space') sends code Space", async () => {
   await run(["input"], `$(".post").press("Space");`);
   expect((globalThis as any).__code).toBe("Space");
 });
+
+test("MathML (KaTeX output) is created as MathML, and its risky parts are dropped", async () => {
+  await run(["dom.write"], `$(".post").insert("append", html('<span class="katex"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mfrac><mn>1</mn><mi onclick="x()">x</mi></mfrac></mrow><annotation encoding="application/x-tex">1/x</annotation></semantics><annotation-xml encoding="text/html"><b>no</b></annotation-xml><maction href="https://evil.example/">no</maction></math></span>'));`);
+  const math = document.querySelector(".post math")!;
+  const MATHML = "http://www.w3.org/1998/Math/MathML";
+  expect([math, ...math.querySelectorAll("*")].every((e) => e.namespaceURI === MATHML)).toBe(true);
+  expect(math.getAttribute("display")).toBe("block");
+  expect(math.querySelector("mfrac")!.children.length).toBe(2);
+  expect(math.querySelector("mi")!.hasAttribute("onclick")).toBe(false);
+  expect(math.querySelector("annotation-xml, maction, b")).toBeNull();
+  await run(["dom.write"], `$(".post").insert("append", el("math", null, el("mi", null, "y")));`);
+  expect([...document.querySelectorAll("mi")].at(-1)!.namespaceURI).toBe(MATHML);
+  await expect(run(["dom.write"], `el("annotation-xml");`)).rejects.toThrow("not allowed");
+});
+
+test("loadPackage: what came with the tweak runs without asking; the rest asks, and failures can be retried", async () => {
+  const sourceOf = (value: unknown) => `(()=>Object.freeze({value:${JSON.stringify(value)}}))()`;
+  const boot = (body: string, packages?: Record<string, string>) => riff.boot({ id: "twk_rt", version: 3, manifest: manifest([]), token: "t", packages }, body);
+  expect(await boot(`return (await loadPackage("shipped", 1)).value;`, { shipped: sourceOf(5) })).toBe(5);
+  // No service worker in this test: a clear error, not a hang.
+  expect(await boot(`try { await loadPackage("other"); } catch (e) { return e.message; }`)).toMatch(/no response|unreachable/);
+});

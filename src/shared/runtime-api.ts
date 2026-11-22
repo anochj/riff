@@ -30,6 +30,7 @@ export const RUNTIME_FUNCTIONS = {
   page: { capability: null, probe: true, summary: "page — Handle for <html> + title, icon, visible, focused, scroll, selection(), on(event)" },
   url: { capability: null, probe: true, summary: "url() → { href, path, query, hash }" },
   libs: { capability: null, probe: true, summary: 'libs.markdown(md) / libs.csv.parse|stringify / libs.dates.ago|format / libs.fuzzy(query, items) / libs.diff(a, b) — or import from "riff:<lib>"' },
+  loadPackage: { capability: null, probe: true, summary: 'loadPackage("name") → Promise<exports> — load a package only when it is needed (same as await import("pkg:name"))' },
   parse: { capability: null, probe: true, summary: "parse(html) → read-only Handle tree (fetched pages)" },
   settings: { capability: null, probe: false, summary: "settings.get(id) — the person's values for manifest.settings" },
   wait: { capability: null, probe: true, summary: "wait(ms) → Promise<void>" },

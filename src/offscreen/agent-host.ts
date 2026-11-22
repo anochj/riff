@@ -7,7 +7,7 @@ import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
 import { modelFromListing } from "../agent/models.ts";
-import { SKILL_DOCS } from "../agent/prompt/index.ts";
+import { PACKAGE_DOCS, SKILL_DOCS } from "../agent/prompt/index.ts";
 import { memoryVfs } from "../agent/vfs.ts";
 import { pickChatModel, type ListedModel } from "../auth/openai.ts";
 import type { StartJob } from "../background/jobs.ts";
@@ -23,7 +23,7 @@ export interface StartJobMessage {
 }
 
 async function loadDocs(): Promise<Record<string, string>> {
-  const paths = ["runtime.d.ts", "testing.d.ts", "manifest.d.ts", "recipes.md", ...SKILL_DOCS];
+  const paths = ["runtime.d.ts", "testing.d.ts", "manifest.d.ts", "recipes.md", ...SKILL_DOCS, ...PACKAGE_DOCS];
   const entries = await Promise.all(
     paths.map(async (p) => [`/docs/${p}`, await (await fetch(chrome.runtime.getURL(`docs/${p}`))).text()] as const),
   );

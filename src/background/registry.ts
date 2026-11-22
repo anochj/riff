@@ -7,7 +7,9 @@
  *   riff-<id>-main         main.js in the page's world (full-access)
  */
 import type { TweakManifest } from "../shared/manifest.ts";
+import type { PackagePins } from "../shared/packages.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
+import { withTweak } from "./packages.ts";
 
 /**
  * SPEC §7.3 layer 3, v2: 'unsafe-eval' lets the SES Compartment evaluate the body; the world still
@@ -36,9 +38,10 @@ const mainScriptId = (tweakId: string) => `riff-${tweakId}-main`;
 /**
  * Wrap a body so the runtime can boot it in its compartment. `token` is this tweak's credential for
  * runtime → service-worker messages; it lives only in the runtime's closure, never in tweak code.
+ * `packages`: sources of the packages the body imports at the top.
  */
-export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string, part?: string, hooks?: { source: string; channel: string }, probe?: boolean): string {
-  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft, part, hooks, ...(probe ? { probe: true } : {}) });
+export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string, part?: string, hooks?: { source: string; channel: string }, probe?: boolean, packages?: Record<string, string>): string {
+  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft, part, hooks, ...(probe ? { probe: true } : {}), ...(packages && Object.keys(packages).length ? { packages } : {}) });
   return `globalThis.__riff?.boot(${header}, ${JSON.stringify(body)});`;
 }
 
@@ -101,8 +104,20 @@ export async function userScriptsAvailable(): Promise<boolean> {
   }
 }
 
+/** Sources of the packages each script imports at the top. */
+export interface ScriptPackages {
+  tweak: Record<string, string>;
+  parts: Record<string, Record<string, string>>;
+}
+
+export async function scriptPackages(body: string, extras: TweakExtras | undefined, pins?: PackagePins): Promise<ScriptPackages> {
+  const parts: ScriptPackages["parts"] = {};
+  for (const [id, code] of Object.entries(extras?.parts ?? {})) parts[id] = await withTweak(code, pins);
+  return { tweak: await withTweak(body, pins), parts };
+}
+
 /** Every script a tweak (version) needs. */
-export function scriptsFor(manifest: TweakManifest, body: string, token: string, extras: TweakExtras = {}): chrome.userScripts.RegisteredUserScript[] {
+export function scriptsFor(manifest: TweakManifest, body: string, token: string, extras: TweakExtras = {}, packages?: ScriptPackages): chrome.userScripts.RegisteredUserScript[] {
   const worldId = worldIdFor(manifest.id);
   const caps = new Set(manifest.capabilities ?? []);
   const channel = hooksChannel();
@@ -118,7 +133,7 @@ export function scriptsFor(manifest: TweakManifest, body: string, token: string,
       runAt: "document_start",
       world: "USER_SCRIPT",
       worldId,
-      js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, undefined, undefined, hooks) }],
+      js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, undefined, undefined, hooks, undefined, packages?.tweak) }],
     },
   ];
   for (const part of manifest.parts ?? []) {
@@ -132,7 +147,7 @@ export function scriptsFor(manifest: TweakManifest, body: string, token: string,
       runAt: "document_start",
       world: "USER_SCRIPT",
       worldId,
-      js: [{ file: "runtime.js" }, { code: wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id, hooks) }],
+      js: [{ file: "runtime.js" }, { code: wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id, hooks, undefined, packages?.parts[part.id]) }],
     });
   }
   const everywhere = [...manifest.matches, ...(manifest.parts ?? []).flatMap((p) => p.matches)];
@@ -153,15 +168,16 @@ const ownScript = (tweakId: string) => (id: string) => id === scriptIdFor(tweakI
  * Register every script of a version. All-or-nothing (Codex review): if any step fails, the scripts
  * and world CSP that were there before are put back, so rejected code never keeps running.
  */
-export async function register(manifest: TweakManifest, body: string, token: string, extras?: TweakExtras): Promise<void> {
+export async function register(manifest: TweakManifest, body: string, token: string, extras?: TweakExtras, pins?: PackagePins): Promise<void> {
   const worldId = worldIdFor(manifest.id);
   const mine = ownScript(manifest.id);
   const before = (await chrome.userScripts.getScripts()).filter((s) => mine(s.id));
   const prevCsp = ((await chrome.storage.local.get(cspKey(manifest.id)))[cspKey(manifest.id)] as string | undefined) ?? WORLD_CSP;
   const csp = worldCsp(manifest);
+  const packages = await scriptPackages(body, extras, pins);
   try {
     await chrome.userScripts.configureWorld({ worldId, csp, messaging: true });
-    const scripts = scriptsFor(manifest, body, token, extras);
+    const scripts = scriptsFor(manifest, body, token, extras, packages);
     const existing = new Set(before.map((s) => s.id));
     const stale = [...existing].filter((id) => !scripts.some((s) => s.id === id));
     if (stale.length) await chrome.userScripts.unregister({ ids: stale });

@@ -13,6 +13,7 @@ import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrph
 import { deleteTweak, draftJobFor, exportBundle, fingerprintsFor, installDraft, installedHasCapability, listTweaks, purgeTrash, reregisterAll, resolveToken, restoreTweak, restoreVersion, setEnabled, trashed, undo, versionsOf } from "./tweaks.ts";
 import { WORLD_CSP } from "./registry.ts";
 import { acceptBackgroundPort, acceptPort, acceptTweakPagePort, callerFor, clearTabBlockRules, clearTabMenus, handleCall, onMenuClicked, onNotificationClicked, settingsFor } from "./tweak-ops.ts";
+import { loadForTweak } from "./packages.ts";
 import { v2Handlers } from "./v2-rpc.ts";
 import { onScheduleAlarm, syncSchedules } from "./schedules.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
@@ -325,6 +326,10 @@ chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendRe
     // v2 runtime calls (src/background/tweak-ops.ts). Drafts only from their own test tab.
     const m = message as { token?: string; op?: string; args?: Record<string, unknown> };
     void (async () => {
+      // Probes may load a package before any draft has run, when there is no draft manifest yet.
+      const probing = m.op === "package.load" ? await resolveToken(m.token) : undefined;
+      const job = probing?.draft ? draftJobFor(m.token) : undefined;
+      if (probing && job && isTestTabOf(job, sender.tab?.id)) return loadForTweak(probing, String(m.args?.name), m.args?.version);
       const c = await callerFor(m.token, sender);
       if (!c) throw new Error("unknown tweak");
       if (c.draft && (!c.jobId || !isTestTabOf(c.jobId, sender.tab?.id))) throw new Error("drafts run only in their test tab");

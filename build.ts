@@ -56,6 +56,8 @@ async function build(): Promise<boolean> {
 
   await cp("static", outdir, { recursive: true });
   await cp("src/agent/docs", `${outdir}/docs`, { recursive: true });
+  // Packages tweaks can import, already built and checked in (bun run packages).
+  await cp("src/packages/built", `${outdir}/packages`, { recursive: true });
   // The panel's typeface ships with the extension (no font CDN; SIL OFL, see the package licence).
   await mkdir(`${outdir}/fonts`, { recursive: true });
   for (const weight of [400, 500, 700]) {

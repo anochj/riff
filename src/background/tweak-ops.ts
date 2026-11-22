@@ -18,6 +18,7 @@ import { onTweakSites } from "../shared/sites.ts";
 export { readLimited };
 import { stateProbeSource, type StateRequest } from "../shared/state-probe.ts";
 import { accessToken } from "./auth.ts";
+import { loadForTweak } from "./packages.ts";
 import { currentVersion, db, draftJobFor, resolveToken } from "./tweaks.ts";
 
 // ── Who is calling ──────────────────────────────────────────────────────────
@@ -684,7 +685,7 @@ async function siteCall(c: Caller, a: { actionId: string; params?: { url?: strin
 // ── The dispatcher ──────────────────────────────────────────────────────────
 
 /** Ops the background host (no page) may use. */
-const BACKGROUND_OPS = new Set(["store.get", "store.set", "store.remove", "store.keys", "store.watch", "db.put", "db.get", "db.delete", "db.query", "db.clear", "channel.send", "net", "notify", "ask", "tabs.open", "image.fetch", "spy"]);
+const BACKGROUND_OPS = new Set(["package.load", "store.get", "store.set", "store.remove", "store.keys", "store.watch", "db.put", "db.get", "db.delete", "db.query", "db.clear", "channel.send", "net", "notify", "ask", "tabs.open", "image.fetch", "spy"]);
 /** A tweak's own page also saves files and watches keys (it has a push port, unlike background.js). */
 const TWEAKPAGE_OPS = new Set([...BACKGROUND_OPS, "download", "store.watch"]);
 
@@ -695,6 +696,8 @@ export async function handleCall(c: Caller, op: string, a: Record<string, any>, 
   if (context === "background" && !BACKGROUND_OPS.has(op)) throw new Error(`${op} isn't available in background.js`);
   if (context === "tweakpage" && !TWEAKPAGE_OPS.has(op)) throw new Error(`${op} isn't available on a tweak's page`);
   switch (op) {
+    case "package.load":
+      return loadForTweak(c, String(a.name), a.version);
     case "spy":
       if (!c.draft) throw new Error("spy is for drafts");
       spy(c, String(a.api), a.args);

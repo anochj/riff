@@ -88,7 +88,8 @@ export function draftFiles(job: { vfs: Vfs; tweakDir: string }): RawDraftFiles {
   if (files["hooks.js"] !== undefined) extras.hooks = files["hooks.js"];
   if (files["main.js"] !== undefined) extras.main = files["main.js"];
   const sources = Object.fromEntries(Object.entries(files).filter(([k]) => k !== "manifest.json" && k !== "tests.js"));
-  const isV1 = Object.keys(sources).every((k) => k === "tweak.js");
+  // Bundled imports are no longer the source: keep it, so a later refine edits what was written.
+  const isV1 = Object.keys(sources).every((k) => k === "tweak.js") && out.code === (files["tweak.js"] ?? "");
   if (!isV1) {
     extras.sources = sources;
     out.extras = JSON.stringify(extras);

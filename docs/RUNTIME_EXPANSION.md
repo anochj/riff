@@ -186,6 +186,7 @@ ui.button / toggle / badge / select / input / toast   // conveniences built on e
 - **`libs`:** curated, vendored modules, imported with `import { marked } from "riff:markdown"`:
   - `markdown`, `charts` (uPlot), `dates`, `csv`, `fuzzy` (Fuse), `diff`, `zip`, `sanitize`
   - only these: there is no arbitrary npm
+  - shipped as `riff:markdown|csv|dates|fuzzy|diff`; the rest came as a curated set of npm packages, `pkg:<name>` ([PACKAGES.md](PACKAGES.md))
 
 ### 4.7 Outward, bounded (tier 1)
 ```ts

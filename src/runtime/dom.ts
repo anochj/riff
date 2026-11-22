@@ -154,7 +154,7 @@ export function cssAllowed(ctx: Pick<RuntimeContext, "connects">, css: string): 
 
 /** style is blocked too: its text could @import or url() outside the URL policy (use addStyle, which checks it). */
 const BLOCKED_TAGS = new Set([
-  "script", "style", "iframe", "frame", "frameset", "object", "embed", "base", "meta", "link", "form", "noscript", "template", "portal", "applet", "param", "foreignobject",
+  "script", "style", "iframe", "frame", "frameset", "object", "embed", "base", "meta", "link", "form", "noscript", "template", "portal", "applet", "param", "foreignobject", "annotation-xml", "maction", "mglyph",
   // SVG animation can rewrite href/src after the checks ran.
   "animate", "set", "animatemotion", "animatetransform", "discard",
 ]);
@@ -167,6 +167,17 @@ const BLOCKED_TAGS = new Set([
 const NO_ATTR_WRITES = new Set(["script", "style", "base", "meta", "link", "object", "embed", "portal", "applet", "param", "frame", "frameset", "template", "noscript", "animate", "set", "animatemotion", "animatetransform"]);
 const SVG_NS = "http://www.w3.org/2000/svg";
 const SVG_TAGS = new Set(["svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect", "text", "tspan", "defs", "lineargradient", "radialgradient", "stop", "clippath", "mask", "pattern", "symbol", "use", "title", "desc", "image", "marker", "filter", "fegaussianblur", "feoffset", "feblend", "fecolormatrix"]);
+
+/**
+ * MathML Core (KaTeX's output): shown as maths only when created in its own namespace. <annotation-xml>
+ * (can hold HTML), <maction> and <mglyph> are left out.
+ */
+const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+const MATHML_TAGS = new Set(["math", "mrow", "mi", "mn", "mo", "ms", "mtext", "mspace", "mfrac", "msqrt", "mroot", "mstyle", "merror", "mpadded", "mphantom", "menclose", "msub", "msup", "msubsup", "munder", "mover", "munderover", "mmultiscripts", "mprescripts", "mtable", "mtr", "mlabeledtr", "mtd", "semantics", "annotation"]);
+
+/** Create an element for inserted or built markup, in the namespace its tag belongs to. */
+const createFor = (tag: string, svgName: string): Element =>
+  SVG_TAGS.has(tag) ? document.createElementNS(SVG_NS, svgName) : MATHML_TAGS.has(tag) ? document.createElementNS(MATHML_NS, tag) : document.createElement(tag);
 
 /** SVG element names are case-sensitive in createElementNS (Codex review: filters didn't render). */
 const SVG_CANONICAL: Record<string, string> = {
@@ -194,8 +205,7 @@ function sanitizeInto(ctx: RuntimeContext, source: Node, target: Node, dropped: 
         dropped.push(`<${tag}>`);
         continue;
       }
-      const isSvg = e.namespaceURI === SVG_NS || SVG_TAGS.has(tag);
-      const copy = isSvg ? document.createElementNS(SVG_NS, e.localName) : document.createElement(tag);
+      const copy = e.namespaceURI === SVG_NS ? document.createElementNS(SVG_NS, e.localName) : createFor(tag, e.localName);
       for (const a of [...e.attributes]) {
         const problem = checkAttr(ctx, tag, a.name, a.value);
         if (problem) dropped.push(problem);
@@ -873,7 +883,7 @@ export function el(ctx: RuntimeContext, tag: string, props: ElProps | null = {},
   const t = String(tag).toLowerCase();
   if (BLOCKED_TAGS.has(t)) throw new Error(`el("${t}") is not allowed`);
   if (!/^[a-z][a-z0-9-]*$/.test(t)) throw new Error(`el(): invalid tag ${JSON.stringify(tag)}`);
-  const node = SVG_TAGS.has(t) ? document.createElementNS(SVG_NS, SVG_CANONICAL[t] ?? t) : document.createElement(t);
+  const node = createFor(t, SVG_CANONICAL[t] ?? t);
   const p = props ?? {};
   if (p.class) node.setAttribute("class", String(p.class));
   for (const [k, v] of Object.entries(p.attrs ?? {})) {

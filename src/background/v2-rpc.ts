@@ -4,13 +4,14 @@
  * background host's calls.
  */
 import { DESTRUCTIVE_RE } from "../shared/destructive.ts";
-import type { TweakRecord } from "../shared/db.ts";
+import type { TweakRecord, VersionRecord } from "../shared/db.ts";
 import { disclosures } from "../shared/manifest.ts";
 import type { RpcHandlers } from "../shared/rpc.ts";
 import { stateProbeSource, type StateRequest } from "../shared/state-probe.ts";
 import { approveForJob, jobRecord } from "./jobs.ts";
 import { pageFor, refreshPartAccess } from "./pages.ts";
 import { callerFor, handleCall, readLimited, saveSettings, settingsFor } from "./tweak-ops.ts";
+import { withTweak } from "./packages.ts";
 import { db, tokenFor } from "./tweaks.ts";
 
 const MAX_FETCH = 400_000;
@@ -177,9 +178,9 @@ export const v2Handlers: Pick<
     const s = await db();
     const t = await s.get<TweakRecord>("tweaks", tweakId);
     if (!t?.enabled) throw new Error("this tweak is off or was deleted");
-    const v = await s.get<{ extras?: { page?: string } }>("versions", [tweakId, t.version]);
+    const v = await s.get<VersionRecord>("versions", [tweakId, t.version]);
     if (!v?.extras?.page) throw new Error("this tweak has no page");
-    return { manifest: t.manifest, code: v.extras.page, settings: await settingsFor(tweakId, t.manifest.settings) };
+    return { manifest: t.manifest, code: v.extras.page, packages: await withTweak(v.extras.page, v.packages), settings: await settingsFor(tweakId, t.manifest.settings) };
   },
   "tweakpage.call": async ({ tweakId, op, args }, sender) => {
     const page = chrome.runtime.getURL("tweakpage.html");
@@ -199,9 +200,9 @@ export const v2Handlers: Pick<
     const s = await db();
     const t = await s.get<TweakRecord>("tweaks", tweakId);
     if (!t?.enabled) throw new Error("tweak is off or missing");
-    const v = await s.get<{ extras?: { background?: string } }>("versions", [tweakId, t.version]);
+    const v = await s.get<VersionRecord>("versions", [tweakId, t.version]);
     if (!v?.extras?.background) throw new Error("this tweak has no background.js");
-    return { manifest: t.manifest, code: v.extras.background, token: await tokenFor(tweakId), settings: await settingsFor(tweakId, t.manifest.settings) };
+    return { manifest: t.manifest, code: v.extras.background, packages: await withTweak(v.extras.background, v.packages), token: await tokenFor(tweakId), settings: await settingsFor(tweakId, t.manifest.settings) };
   },
   "bg.call": async ({ token, op, args }, sender) => {
     if (sender.url !== chrome.runtime.getURL("offscreen.html")) throw new Error("background calls come from Riff's background host only");

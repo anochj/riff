@@ -15,6 +15,7 @@ import { userScriptTransport } from "./client.ts";
 import { closeLayer, cssAllowed, each, el, guardNavigation, handleFor, riffEditableFocused, withSanctioned, html, isTextField, layer, makePage, makeUi, parse, select, unwrap, view, type ElProps, type Handle, type RuntimeContext } from "./dom.ts";
 import { bootHooks } from "./hooks-sandbox.ts";
 import { makeImage } from "./image.ts";
+import { makeLoadPackage } from "./packages.ts";
 import { querySelectorAllRiff } from "./query.ts";
 import { evaluateBody, safeWebGlobals } from "./sandbox.ts";
 
@@ -29,6 +30,8 @@ interface BootInfo {
   draft?: string;
   /** eval_in_page: read-only, nothing that outlives the probe. */
   probe?: boolean;
+  /** Sources of the packages the body imports at the top. */
+  packages?: Record<string, string>;
   /** page-hook tweaks: hooks.js and the channel its page-world bridge listens on. */
   hooks?: { source: string; channel: string };
 }
@@ -420,6 +423,13 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
     url: () => Object.freeze({ href: location.href, path: location.pathname, query: Object.freeze(Object.fromEntries(new URLSearchParams(location.search))), hash: location.hash }),
     parse: (markup: string) => parse(ctx, markup),
     libs: LIBS_GLOBAL,
+    loadPackage: makeLoadPackage({
+      withTweak: info.packages,
+      fetch: (name) => transport.call("package.load", { name, version: info.version }),
+      timers,
+      log,
+      allowWithoutSes: Boolean((globalThis as any).__riffAllowNoSes),
+    }),
     settings: outward.settings,
     wait: timers.wait,
     every: timers.every,

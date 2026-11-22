@@ -19,7 +19,9 @@ export function ensureLockdown(): void {
     (globalThis as any).lockdown({
       errorTaming: "unsafe", // keep real stacks so the agent can debug its own errors
       consoleTaming: "unsafe",
-      overrideTaming: "moderate",
+      // Assigning e.g. `proto.constructor = …` must work like in ordinary JS: packages written before
+      // classes do it (d3). No measurable cost over "moderate" (docs/PACKAGES.md).
+      overrideTaming: "severe",
       stackFiltering: "verbose",
       localeTaming: "unsafe",
     });
@@ -107,4 +109,20 @@ export async function evaluateBody(source: string, globals: Record<string, unkno
   // eslint-disable-next-line no-new-func
   const fn = new Function(...names, `"use strict"; return ${wrapped.replace(/\n\/\/# sourceURL=.*$/, "")};`);
   return fn(...names.map((n) => globals[n]));
+}
+
+/**
+ * Evaluate a package (one expression, built by src/packages/build.ts) with exactly `globals` in
+ * scope, and return its value: the package's exports.
+ */
+export function evaluatePackage(source: string, globals: Record<string, unknown>, options: EvaluateOptions = {}): Record<string, unknown> {
+  if (sesAvailable()) {
+    ensureLockdown();
+    const C = (globalThis as any).Compartment;
+    return new C({ globals, __options__: true }).evaluate(`${source}\n//# sourceURL=riff-pkg-${(options.name ?? "package").replace(/[^\w.-]/g, "_")}.js`) as Record<string, unknown>;
+  }
+  if (!options.allowWithoutSes) throw new Error("the Riff sandbox (SES) did not load");
+  const names = Object.keys(globals);
+  // eslint-disable-next-line no-new-func
+  return new Function(...names, `return ${source};`)(...names.map((n) => globals[n])) as Record<string, unknown>;
 }

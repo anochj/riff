@@ -82,7 +82,7 @@ interface Manifest {
   /** Values the person can change in the panel; read with settings.get(id). A "secret" (API key) is never visible to code:
    *  Riff adds it as `header` to net requests to `origin` (which must also be in connects). */
   settings?: { id: string; label: string; type: "number" | "text" | "boolean" | "choice" | "secret"; default?: string | number | boolean; options?: string[]; origin?: string; header?: string }[];
-  /** Libraries used via import "riff:<name>": markdown, csv, dates, fuzzy, diff. */
+  /** Libraries used via import "riff:<name>": markdown, csv, dates, fuzzy, diff. Packages (pkg:<name>) aren't listed here. */
   libs?: string[];
 }
 

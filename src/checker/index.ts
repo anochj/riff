@@ -9,6 +9,7 @@
 import { parse, type Node } from "acorn";
 import { fullAncestor } from "acorn-walk";
 import { LIBS, type Capability } from "../shared/manifest.ts";
+import { exportProblem, packageInfo, packageProblem } from "../shared/packages.ts";
 import {
   ALLOWED_BUILTINS,
   BANNED_PROPERTIES,
@@ -46,7 +47,7 @@ const HOOKS_GLOBALS = ["hook", "emit", "log", "console"] as const;
  * No anchors, page, input on a site, media, hooks or state.
  */
 const PAGE_RUNTIME = new Set([
-  "$", "$$", "each", "el", "html", "layer", "ui", "view", "parse", "libs", "settings", "log", "console",
+  "$", "$$", "each", "el", "html", "layer", "ui", "view", "parse", "libs", "loadPackage", "settings", "log", "console",
   "wait", "every", "debounce", "throttle", "at", "idle", "setTimeout", "setInterval", "clearTimeout", "clearInterval",
   "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask", "store", "db", "channel", "net", "notify", "ask", "tabs", "clipboard", "download",
 ]);
@@ -150,6 +151,30 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
     }
   });
   const declaredAt = (name: string, ancestors: AnyNode[]) => ancestors.some((a) => scopes.get(a)?.has(name));
+  // Variables holding a whole package (`const v = await loadPackage("valibot")`, also what the
+  // bundler makes of `import * as v`), so a misspelt or made-up export is caught before it runs.
+  const packageVars = new Map<AnyNode, Map<string, string>>();
+  fullAncestor(ast, (node: AnyNode, _state: unknown, ancestors: AnyNode[]) => {
+    if (node.type !== "VariableDeclarator" || !node.init) return;
+    const name = loadedPackage(node.init);
+    if (!name) return;
+    const declaration = ancestors[ancestors.length - 2]!;
+    if (node.id.type === "ObjectPattern") {
+      for (const prop of node.id.properties as AnyNode[]) {
+        if (prop.type !== "Property" || prop.computed) continue;
+        const problem = exportProblem(name, String(prop.key.name ?? prop.key.value));
+        if (problem) at(prop, problem);
+      }
+    } else if (node.id.type === "Identifier" && declaration.kind === "const") {
+      const scope = nearest(ancestors, isBlock);
+      packageVars.set(scope, (packageVars.get(scope) ?? new Map<string, string>()).set(node.id.name, name));
+    }
+  });
+  /** The package a name refers to here, unless something nearer shadows it. */
+  const packageOf = (name: string, ancestors: AnyNode[]) => {
+    for (let i = ancestors.length - 1; i >= 0; i--) if (scopes.get(ancestors[i]!)?.has(name)) return packageVars.get(ancestors[i]!)?.get(name);
+    return undefined;
+  };
   const allDeclared = new Set([...scopes.values()].flatMap((s) => [...s]));
 
   // 2. Names the code may use.
@@ -177,6 +202,8 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         if (parent?.type === "FunctionExpression" && parent.id === node && node.name === "__riffBody") return;
         const name = node.name as string;
         const local = declaredAt(name, ancestors);
+        // Which packages a tweak uses must be readable from its code: installing pins those builds.
+        if (name === "loadPackage" && mode !== "tests" && mode !== "hooks" && !(parent?.type === "CallExpression" && parent.callee === node)) return at(node, 'call loadPackage("<name>") directly');
         if (local && (mode === "tests" || !runtimeDenied.has(name))) return;
         if (runtimeAllowed.has(name) || builtins.has(name) || local) return;
         const denied = runtimeDenied.get(name);
@@ -185,7 +212,14 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         return at(node, `\`${name}\` is not available in tweaks`, closest(name, known));
       }
       case "MemberExpression": {
-        if (!strict) return;
+        if (!strict) {
+          const object = node.object as AnyNode;
+          const wanted = node.computed ? (node.property.type === "Literal" ? node.property.value : undefined) : node.property.name;
+          const from = object.type === "Identifier" ? packageOf(object.name, ancestors) : loadedPackage(object);
+          const problem = from && typeof wanted === "string" ? exportProblem(from, wanted) : undefined;
+          if (problem) at(node.property, problem);
+          return;
+        }
         const prop = node.property as AnyNode;
         if (!node.computed) {
           if (BANNED.has(prop.name)) at(prop, `property \`${prop.name}\` is not allowed`);
@@ -228,7 +262,12 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
       case "ImportDeclaration": {
         const src = String(node.source.value);
         if (mode !== "tweak" && mode !== "page") return at(node, "imports are only allowed in tweak files");
-        if (!/^\.\/lib\/[A-Za-z0-9_-]+\.js$/.test(src) && !src.startsWith("riff:")) at(node.source, `import from "./lib/<name>.js" or "riff:<lib>", not ${JSON.stringify(src)}`);
+        if (src.startsWith("pkg:")) {
+          const problem = packageProblem(src.slice(4));
+          if (problem) at(node.source, problem);
+          return;
+        }
+        if (!/^\.\/lib\/[A-Za-z0-9_-]+\.js$/.test(src) && !src.startsWith("riff:")) at(node.source, `import from "./lib/<name>.js", "riff:<lib>" or "pkg:<package>", not ${JSON.stringify(src)}`);
         if (src.startsWith("riff:") && !(LIBS as readonly string[]).includes(src.slice(5))) at(node.source, `unknown lib ${src}; available: ${LIBS.map((l) => `riff:${l}`).join(", ")}`);
         return;
       }
@@ -240,6 +279,14 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
           const first = node.arguments[0] as AnyNode | undefined;
           const literal = first && ((first.type === "Literal" && typeof first.value === "string") || (first.type === "TemplateLiteral" && first.expressions.length === 0));
           if (!literal) at(node, "ask()'s instruction must be a string literal; pass page data as the second argument");
+        }
+        if (node.callee.type === "Identifier" && node.callee.name === "loadPackage" && mode !== "tests" && mode !== "hooks") {
+          const first = node.arguments[0] as AnyNode | undefined;
+          if (first?.type !== "Literal" || typeof first.value !== "string") at(node, 'loadPackage takes a package name written out: loadPackage("pdf-lib")');
+          else {
+            const problem = packageProblem(first.value.replace(/^pkg:/, "")) ?? (first.value.startsWith("pkg:") ? `write loadPackage("${first.value.slice(4)}")` : undefined);
+            if (problem) at(first, problem);
+          }
         }
         return;
       }
@@ -290,6 +337,28 @@ export function stringLiterals(code: string): string[] {
     }
   });
   return [...out];
+}
+
+/** Does main.js use module syntax or packages? It runs as a plain function body in the page. */
+export function hasImports(code: string): boolean {
+  let found = false;
+  try {
+    const ast = parse(code, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }) as AnyNode;
+    fullAncestor(ast, (node: AnyNode) => {
+      if (/^(Import|Export\w+)Declaration$/.test(node.type)) found = true;
+      if (node.type === "ImportExpression" && String(node.source.value ?? "").startsWith("pkg:")) found = true;
+      if (node.type === "CallExpression" && node.callee.name === "loadPackage") found = true;
+    });
+  } catch {}
+  return found;
+}
+
+/** The package in `await loadPackage("x")` (or without await, which gives a promise: not one). */
+function loadedPackage(node: AnyNode): string | undefined {
+  if (node.type !== "AwaitExpression") return undefined;
+  const call = node.argument as AnyNode;
+  const name = call.type === "CallExpression" && call.callee.type === "Identifier" && call.callee.name === "loadPackage" ? call.arguments[0]?.value : undefined;
+  return typeof name === "string" && packageInfo(name) ? name : undefined;
 }
 
 // ── Sinks (docs/RUNTIME_EXPANSION.md §9.3) ──────────────────────────────────

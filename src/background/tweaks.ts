@@ -9,9 +9,11 @@ import type { Fingerprint } from "../heal/fingerprint.ts";
 import { Store, type ActivityRecord, type FingerprintRecord, type TrashRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
 import { droppedAssertions } from "../checker/tests-lock.ts";
 import { approvalNeeded, capabilityLockViolations, secretSettingChanges, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
+import type { PackagePins } from "../shared/packages.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
 import { primaryApplies, tweakApplies } from "../shared/sites.ts";
 import { jobRecord } from "./jobs.ts";
+import { collectPackages, pinsFor, recordsFor, withTweak } from "./packages.ts";
 import { pageFor } from "./pages.ts";
 import { hooksChannel, register, unregister, worldIdFor, wrapBody, wrapHooksBridge, wrapMain } from "./registry.ts";
 import { syncSchedules } from "./schedules.ts";
@@ -180,9 +182,15 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     // fingerprints (the person turned the tweak off mid-repair). Check again before committing.
     if (await stopped()) throw new Error("install refused: the job was stopped");
     const askInstructions = parsed.capabilities.includes("ai") ? draftAskInstructions(raw.code, extras) : undefined;
-    const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, ...(extras ? { extras } : {}), ...(askInstructions ? { askInstructions } : {}), reason, draftHash: testedHash, createdAt: now });
+    // The builds the tests just ran with, kept with the version. Nothing is committed if one can't be read.
+    const packages = pinsFor(raw.code, extras);
+    const saved = await s.appendVersion(
+      { id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, ...(extras ? { extras } : {}), ...(askInstructions ? { askInstructions } : {}), ...(Object.keys(packages).length ? { packages } : {}), reason, draftHash: testedHash, createdAt: now },
+      true,
+      await recordsFor(packages),
+    );
     try {
-      await register(saved.manifest, raw.code, await tokenFor(parsed.id), extras);
+      await register(saved.manifest, raw.code, await tokenFor(parsed.id), extras, packages);
     } catch (err) {
       // Keep storage and Chrome in agreement: roll the pointer back if registration fails.
       if (before) await s.put("tweaks", before);
@@ -194,7 +202,7 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     await logActivity({ tweakId: parsed.id, kind: "install", message: `v${saved.version} installed (${reason})${notFound.length ? `; no golden fingerprint yet for ${notFound.join(", ")}` : ""}` });
     // Old-state cleanup before the reload, so it can't remove what the new version registers on boot.
     await lifecycleChanged(parsed.id);
-    await applyToOpenTab(job.startUrl, saved.manifest, { code: raw.code, token: await tokenFor(parsed.id), extras });
+    await applyToOpenTab(job.startUrl, saved.manifest, { code: raw.code, token: await tokenFor(parsed.id), extras, packages });
     return { version: saved.version, fingerprinted, notFound };
   });
 }
@@ -227,11 +235,19 @@ async function cleanCapture(
   return best;
 }
 
+/** What a version runs, for starting it in a page directly. */
+interface LiveCode {
+  code: string;
+  token: string;
+  extras?: TweakExtras;
+  packages?: PackagePins;
+}
+
 /**
  * Registration only affects future page loads. Reload the person's tab that started the job (or
  * the active tab) when it matches, so the change shows up right away (SPEC §2.2 step 5).
  */
-async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, live?: { code: string; token: string; extras?: TweakExtras }): Promise<void> {
+async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, live?: LiveCode): Promise<void> {
   const candidates = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
   for (const t of candidates) {
     if (t.id === undefined || !t.url) continue;
@@ -251,7 +267,7 @@ async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, 
  * booted once the page has loaded: start it directly if nothing booted, reload again if an older
  * version did.
  */
-async function ensureBooted(tabId: number, manifest: TweakManifest, live: { code: string; token: string; extras?: TweakExtras }, retried = false): Promise<void> {
+async function ensureBooted(tabId: number, manifest: TweakManifest, live: LiveCode, retried = false): Promise<void> {
   if (!(await waitForComplete(tabId, 15_000))) return;
   const worldId = worldIdFor(manifest.id);
   const [top] = await chrome.userScripts.execute({ target: { tabId }, world: "USER_SCRIPT", worldId, js: [{ code: "[globalThis.__riffBooted ?? null, globalThis.__riffBootedVersion ?? null]" }] });
@@ -268,11 +284,12 @@ async function ensureBooted(tabId: number, manifest: TweakManifest, live: { code
   const caps = manifest.capabilities ?? [];
   const hooks = live.extras?.hooks?.trim() && (caps.includes("page-hook") || caps.includes("main-world-bridge")) ? { source: live.extras.hooks, channel: hooksChannel() } : undefined;
   const frames = ((await chrome.webNavigation.getAllFrames({ tabId })) ?? []).filter((f) => (f.frameId === 0 || manifest.allFrames) && primaryApplies(manifest, f.url));
+  const packages = await withTweak(live.code, live.packages);
   for (const f of frames) {
     const target = { tabId, frameIds: [f.frameId] };
     if (hooks) await chrome.userScripts.execute({ target, world: "MAIN", js: [{ file: "hooks-runtime.js" }, { code: wrapHooksBridge(manifest.id, hooks.channel) }] });
     if (caps.includes("full-access") && live.extras?.main?.trim()) await chrome.userScripts.execute({ target, world: "MAIN", js: [{ code: wrapMain(manifest.id, live.extras.main) }] });
-    await chrome.userScripts.execute({ target, world: "USER_SCRIPT", worldId, js: [{ file: "runtime.js" }, { code: wrapBody(manifest, live.code, live.token, undefined, undefined, hooks) }] });
+    await chrome.userScripts.execute({ target, world: "USER_SCRIPT", worldId, js: [{ file: "runtime.js" }, { code: wrapBody(manifest, live.code, live.token, undefined, undefined, hooks, undefined, packages) }] });
   }
   await logActivity({ tweakId: manifest.id, kind: "late-start", message: "the page reloaded before Chrome picked up the change; started it directly" });
 }
@@ -311,12 +328,12 @@ export async function currentVersion(id: string): Promise<{ tweak: TweakRecord; 
 export function setEnabled(id: string, enabled: boolean, options: { reload?: boolean } = {}): Promise<void> {
   return withTweakLock(id, async () => {
     const { tweak, version } = await currentVersion(id); // fresh read inside the lock
-    if (enabled) await register(version.manifest, version.code, await tokenFor(id), version.extras);
+    if (enabled) await register(version.manifest, version.code, await tokenFor(id), version.extras, version.packages);
     else await unregister(id);
     await (await db()).put("tweaks", { ...tweak, enabled, updatedAt: Date.now() });
     await logActivity({ tweakId: id, kind: enabled ? "enable" : "disable", message: enabled ? "turned on" : "turned off" });
     await lifecycleChanged(id, enabled);
-    if (options.reload !== false) await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id), extras: version.extras } : undefined);
+    if (options.reload !== false) await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id), extras: version.extras, packages: version.packages } : undefined);
   });
 }
 
@@ -363,10 +380,10 @@ async function restoreLocked(id: string, source: VersionRecord, verb: "undo" | "
   const { tweak } = await currentVersion(id);
   const { version: _old, ...rest } = source;
   const saved = await s.appendVersion({ ...rest, reason: `${verb} to v${source.version}`, restores: source.version, createdAt: Date.now() }, tweak.enabled);
-  if (tweak.enabled) await register(saved.manifest, source.code, await tokenFor(id), source.extras);
+  if (tweak.enabled) await register(saved.manifest, source.code, await tokenFor(id), source.extras, source.packages);
   await logActivity({ tweakId: id, kind: verb, message: `back to v${source.version} (now v${saved.version})` });
   await lifecycleChanged(id);
-  await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: source.code, token: await tokenFor(id), extras: source.extras } : undefined);
+  await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: source.code, token: await tokenFor(id), extras: source.extras, packages: source.packages } : undefined);
   return saved.version;
 }
 
@@ -418,8 +435,8 @@ export function restoreTweak(id: string): Promise<void> {
     await lifecycleChanged(id, tweak.enabled);
     if (tweak.enabled) {
       const { version } = await currentVersion(id);
-      await register(version.manifest, version.code, await tokenFor(id), version.extras);
-      await applyToOpenTab(undefined, version.manifest, { code: version.code, token: await tokenFor(id), extras: version.extras });
+      await register(version.manifest, version.code, await tokenFor(id), version.extras, version.packages);
+      await applyToOpenTab(undefined, version.manifest, { code: version.code, token: await tokenFor(id), extras: version.extras, packages: version.packages });
     }
     await logActivity({ tweakId: id, kind: "restore", message: "restored from the trash" });
   });
@@ -437,17 +454,18 @@ export async function purgeTrash(now = Date.now()): Promise<number> {
     await s.delete("trash", t.id);
     n++;
   }
+  if (n) await collectPackages().catch((err) => console.warn("[riff] package cleanup failed", err));
   return n;
 }
 
 /** A file with each tweak's current manifest, code and tests (fingerprints are re-captured on import). */
-export async function exportBundle(ids?: string[]): Promise<{ format: "riff/1"; exportedAt: string; tweaks: { manifest: TweakManifest; code: string; tests: string; extras?: TweakExtras }[] }> {
+export async function exportBundle(ids?: string[]): Promise<{ format: "riff/1"; exportedAt: string; tweaks: { manifest: TweakManifest; code: string; tests: string; extras?: TweakExtras; packages?: PackagePins }[] }> {
   const all = await listTweaks();
   const chosen = ids?.length ? all.filter((t) => ids.includes(t.id)) : all;
   const tweaks = [];
   for (const t of chosen) {
     const { version } = await currentVersion(t.id);
-    tweaks.push({ manifest: version.manifest, code: version.code, tests: version.tests, ...(version.extras ? { extras: version.extras } : {}) });
+    tweaks.push({ manifest: version.manifest, code: version.code, tests: version.tests, ...(version.extras ? { extras: version.extras } : {}), ...(version.packages ? { packages: version.packages } : {}) });
   }
   return { format: "riff/1", exportedAt: new Date().toISOString(), tweaks };
 }
@@ -458,7 +476,7 @@ export async function reregisterAll(): Promise<number> {
   for (const t of await listTweaks()) {
     if (!t.enabled) continue;
     const { version } = await currentVersion(t.id);
-    await register(version.manifest, version.code, await tokenFor(t.id), version.extras);
+    await register(version.manifest, version.code, await tokenFor(t.id), version.extras, version.packages);
     n++;
   }
   return n;

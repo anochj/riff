@@ -45,6 +45,7 @@ bun run typecheck
 | `src/offscreen/` | Agent host. Runs the agent in an offscreen document so it keeps working when the panel is closed |
 | `src/agent/` | Pi agent wiring, tools, safety gate, system prompt, agent-facing docs |
 | `src/runtime/` | Standard library injected into each tweak's own user-script world |
+| `src/packages/` | npm packages tweaks can import, built and pinned ([docs/PACKAGES.md](docs/PACKAGES.md)) |
 | `src/heal/` | Fingerprints, similarity scoring, match decisions, selector rules (Scrapling-inspired) |
 | `src/checker/` | Acorn-based checker for tweak code |
 | `src/auth/` | Sign in with ChatGPT (PKCE, callback parsing, token exchange and refresh) |
@@ -58,4 +59,4 @@ bun run typecheck
 
 ## License
 
-MIT
+MIT. The npm packages shipped for tweaks keep their own licences, in `src/packages/built/LICENSES.txt`.

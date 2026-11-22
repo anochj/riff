@@ -7,7 +7,7 @@ import type { StoredFingerprints } from "../heal/fingerprint.ts";
 import type { TweakManifest } from "./manifest.ts";
 
 export const DB_NAME = "riff";
-export const DB_VERSION = 4;
+export const DB_VERSION = 5;
 
 export interface TweakRecord {
   id: string;
@@ -29,6 +29,8 @@ export interface VersionRecord {
   extras?: import("./rpc.ts").TweakExtras;
   /** ask() instructions this version's code may use (its string literals). */
   askInstructions?: string[];
+  /** The package builds this version was tested with, by package name. */
+  packages?: import("./packages.ts").PackagePins;
   /** Why this version exists: "build", "refine", "repair", "promotion", "undo". */
   reason: string;
   /** For undo versions: the version whose files this one restores (undo walks back from there). */
@@ -114,6 +116,14 @@ export interface MessageRecord {
   undoTo?: number;
 }
 
+/** One build of a package that some tweak version uses (docs/PACKAGES.md). */
+export interface PackageRecord {
+  hash: string;
+  name: string;
+  version: string;
+  source: string;
+}
+
 /** A deleted tweak, kept for 7 days so it can be restored. */
 export interface TrashRecord extends TweakRecord {
   deletedAt: number;
@@ -172,6 +182,10 @@ export function openDb(factory: IDBFactory = indexedDB): Promise<IDBDatabase> {
         // v4: conversations per tweak, and deleted tweaks kept for 7 days (side panel redesign).
         db.createObjectStore("messages", { autoIncrement: true, keyPath: "id" }).createIndex("byTweak", "tweakId");
         db.createObjectStore("trash", { keyPath: "id" });
+      }
+      if (event.oldVersion < 5) {
+        // v5: package builds used by tweak versions.
+        db.createObjectStore("packages", { keyPath: "hash" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -253,8 +267,10 @@ export class Store {
    * Allocate the next version number and save it in ONE transaction, so concurrent installs can't
    * both claim the same number (M1 review: two installs both got v2 and one overwrote the other).
    */
-  async appendVersion(v: Omit<VersionRecord, "version"> & { manifest: VersionRecord["manifest"] }, enabled = true): Promise<TweakRecord> {
-    const tx = this.db.transaction(["tweaks", "versions"], "readwrite");
+  async appendVersion(v: Omit<VersionRecord, "version"> & { manifest: VersionRecord["manifest"] }, enabled = true, packages: PackageRecord[] = []): Promise<TweakRecord> {
+    // Packages in the same transaction, so cleaning up unused ones can't run in between.
+    const tx = this.db.transaction(packages.length ? ["tweaks", "versions", "packages"] : ["tweaks", "versions"], "readwrite");
+    for (const p of packages) tx.objectStore("packages").put(p);
     const versions = tx.objectStore("versions");
     const tweaks = tx.objectStore("tweaks");
     const existingVersions = (await done(versions.index("byTweak").getAll(v.id))) as VersionRecord[];
@@ -295,6 +311,35 @@ export class Store {
       cursor.continue();
     };
     await complete(tx);
+  }
+
+  /** Delete package builds that no stored version uses, in one transaction. */
+  async deleteUnusedPackages(): Promise<number> {
+    const tx = this.db.transaction(["versions", "packages"], "readwrite");
+    const used = new Set<string>();
+    let n = 0;
+    const versions = tx.objectStore("versions").openCursor();
+    versions.onsuccess = () => {
+      const cursor = versions.result;
+      if (cursor) {
+        for (const p of Object.values((cursor.value as VersionRecord).packages ?? {})) used.add(p.hash);
+        cursor.continue();
+        return;
+      }
+      const packages = tx.objectStore("packages");
+      const keys = packages.openKeyCursor();
+      keys.onsuccess = () => {
+        const key = keys.result;
+        if (!key) return;
+        if (!used.has(String(key.primaryKey))) {
+          packages.delete(key.primaryKey);
+          n++;
+        }
+        key.continue();
+      };
+    };
+    await complete(tx);
+    return n;
   }
 
   async latestVersionNumber(tweakId: string): Promise<number> {

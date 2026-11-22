@@ -278,6 +278,14 @@ declare const libs: {
   fuzzy<T>(query: string, items: T[], key?: (item: T) => string): T[];
   diff(a: string, b: string): { op: "same" | "add" | "del"; line: string }[];
 };
+/**
+ * A package's exports, loaded the first time it's asked for (the system prompt lists the packages,
+ * /docs/packages/<name>.md documents each). The name is written out, not computed. `await import("pkg:<name>")`
+ * is the same. Small packages may also be imported at the top: import * as v from "pkg:valibot".
+ * A package sees only what you pass it: no page, network, storage or runtime functions. Give it text, data and bytes.
+ *   const { PDFDocument } = await loadPackage("pdf-lib");
+ */
+declare function loadPackage(name: string): Promise<any>;
 
 // ── Outward (tier 1) ────────────────────────────────────────────────────────
 

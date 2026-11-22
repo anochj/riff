@@ -55,7 +55,7 @@ async function start(): Promise<void> {
     if (e.source !== frame.contentWindow || handedOver || revoked) return;
     if ((e.data as { type?: string })?.type !== "riff.pageReady") return;
     handedOver = true;
-    frame.contentWindow!.postMessage({ type: "riff.pageStart", code: files.code, manifest: files.manifest, settings: files.settings }, "*", [channel.port2]);
+    frame.contentWindow!.postMessage({ type: "riff.pageStart", code: files.code, packages: files.packages, manifest: files.manifest, settings: files.settings }, "*", [channel.port2]);
   });
   document.body.append(frame);
 

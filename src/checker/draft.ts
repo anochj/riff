@@ -1,7 +1,7 @@
 /** Whole-draft checks shared by the agent (run_tests) and the service worker (install). */
 import type { TweakManifest } from "../shared/manifest.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
-import { checkTweakCode, extractSinks, stringLiterals } from "./index.ts";
+import { checkTweakCode, extractSinks, hasImports, stringLiterals } from "./index.ts";
 
 /** The ask() instructions a draft's code may use: the string literals of every file that runs sandboxed. */
 export function draftAskInstructions(code: string, extras: TweakExtras | undefined): string[] {
@@ -24,6 +24,7 @@ export function draftCodeIssues(manifest: TweakManifest, code: string, extras: T
   if (extras?.main !== undefined) {
     if (!caps.includes("full-access")) out.push('main.js needs the "full-access" capability');
     else if (extractSinks(extras.main).includes("unparseable")) out.push("main.js: syntax error");
+    else if (hasImports(extras.main)) out.push("main.js runs in the page itself, so it can't import anything; use packages in tweak.js");
   }
   if ((manifest.schedules?.length ?? 0) > 0 && extras?.background === undefined) out.push("manifest.schedules needs a background.js that calls schedule(id, fn)");
   return out;

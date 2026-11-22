@@ -174,4 +174,21 @@ export function score(post) { return parseInt(post.$(".score")?.text() ?? "0", 1
 // tweak.js
 import { score } from "./lib/score.js";
 import { ago } from "riff:dates";
+import * as v from "pkg:valibot";
 ```
+
+## Load a package when it's needed (export to Excel, PDF, zip)
+Capabilities: `dom.write`, `download`. Large packages load on the click, so page visits cost nothing. Show that it's working, and say so when it fails.
+```js
+onAppear("toolbar", (bar) => bar.insert("append", ui.button({ label: "Export to Excel", onClick: async () => {
+  try {
+    const { default: writeExcelFile } = await loadPackage("write-excel-file");
+    const rows = $$("table tr").map((tr) => tr.$$("th, td").map((c) => c.text().trim() || null));
+    await download("table.xlsx", await writeExcelFile(rows).toBlob());
+  } catch (e) {
+    log("export failed", e.message);
+    ui.toast("Couldn't make the file");
+  }
+} })));
+```
+Test: click the button, then `await expect(tweak).toHaveCalled("download", { filename: "table.xlsx" });`

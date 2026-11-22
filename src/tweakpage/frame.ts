@@ -10,21 +10,22 @@ import { normalizeCapabilities } from "../shared/runtime-api.ts";
 import { makeOutward, makeTimers } from "../runtime/api.ts";
 import { postMessageTransport } from "../runtime/client.ts";
 import { closeLayer, each, el, handleFor, html, layer, makeUi, parse, select, unwrap, view, type RuntimeContext } from "../runtime/dom.ts";
+import { makeLoadPackage } from "../runtime/packages.ts";
 import { evaluateBody, safeWebGlobals } from "../runtime/sandbox.ts";
 
 let started = false;
 window.addEventListener("message", (e) => {
   if (e.source !== parent) return;
-  const m = e.data as { type?: string; code?: string; manifest?: TweakManifest; settings?: Record<string, unknown> };
+  const m = e.data as { type?: string; code?: string; packages?: Record<string, string>; manifest?: TweakManifest; settings?: Record<string, unknown> };
   const port = e.ports[0];
   if (m?.type === "riff.pageStart" && !started && port && m.manifest && typeof m.code === "string") {
     started = true;
-    void start(port, m.manifest, m.code, m.settings ?? {});
+    void start(port, m.manifest, m.code, m.packages ?? {}, m.settings ?? {});
   }
 });
 parent.postMessage({ type: "riff.pageReady" }, "*");
 
-async function start(port: MessagePort, manifest: TweakManifest, code: string, settings: Record<string, unknown>): Promise<void> {
+async function start(port: MessagePort, manifest: TweakManifest, code: string, packages: Record<string, string>, settings: Record<string, unknown>): Promise<void> {
   // Everything goes over the port this document was given (not window.postMessage).
   const secret = "port";
   const transport = postMessageTransport({ postMessage: (m) => port.postMessage({ ...(m as object), secret }) }, secret);
@@ -73,6 +74,7 @@ async function start(port: MessagePort, manifest: TweakManifest, code: string, s
     parse: (markup: string) => parse(ctx, markup),
     setTitle: (t: string) => port.postMessage({ type: "riff.pageTitle", title: String(t) }),
     libs: LIBS_GLOBAL,
+    loadPackage: makeLoadPackage({ withTweak: packages, fetch: (name) => transport.call("package.load", { name, version: manifest.version }), timers, log }),
     settings: o.settings,
     log,
     console: Object.freeze({ log, info: log, warn: log, error: log, debug: log }),
