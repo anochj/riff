@@ -15,6 +15,18 @@ import type { TweakExtras } from "../shared/rpc.ts";
  */
 export const WORLD_CSP = "default-src 'none'; connect-src 'none'; script-src 'self' 'unsafe-eval'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'";
 
+/**
+ * The world CSP for one tweak: images and media may also load from its declared connects origins,
+ * which the runtime's URL policy already allows (Codex review). Still no connect-src: requests go
+ * through the service worker.
+ */
+export function worldCsp(manifest: Pick<TweakManifest, "connects">): string {
+  const origins = (manifest.connects ?? []).filter((c) => /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(c));
+  if (!origins.length) return WORLD_CSP;
+  const extra = origins.join(" ");
+  return `default-src 'none'; connect-src 'none'; script-src 'self' 'unsafe-eval'; img-src 'self' data: blob: ${extra}; media-src 'self' data: blob: ${extra}; style-src 'unsafe-inline'`;
+}
+
 export const worldIdFor = (tweakId: string) => `riff-${tweakId}`;
 export const scriptIdFor = (tweakId: string) => `riff-${tweakId}`;
 const partScriptId = (tweakId: string, part: string) => `riff-${tweakId}-part-${part}`;
@@ -25,19 +37,35 @@ const mainScriptId = (tweakId: string) => `riff-${tweakId}-main`;
  * Wrap a body so the runtime can boot it in its compartment. `token` is this tweak's credential for
  * runtime → service-worker messages; it lives only in the runtime's closure, never in tweak code.
  */
-export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string, part?: string): string {
-  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft, part });
+export function wrapBody(manifest: TweakManifest, body: string, token: string, draft?: string, part?: string, hooks?: { source: string; channel: string }, probe?: boolean): string {
+  const header = JSON.stringify({ id: manifest.id, version: manifest.version, manifest, token, draft, part, hooks, ...(probe ? { probe: true } : {}) });
   return `globalThis.__riff?.boot(${header}, ${JSON.stringify(body)});`;
 }
 
-/** hooks.js runs in the page's world with only hook, emit and log (src/runtime/hooks-main.ts). */
-export function wrapHooks(tweakId: string, source: string): string {
-  return `globalThis.__riffHooks?.install(${JSON.stringify({ id: tweakId, channel: `riff-hook:${tweakId}` })}, function (hook, emit, log) {\n"use strict";\n${source}\n});`;
+/**
+ * The page-world half of page-hook (src/runtime/hooks-main.ts): a fixed bridge with no tweak code.
+ * hooks.js itself runs sandboxed in the tweak's world (wrapBody's `hooks`), on the same channel.
+ */
+export function wrapHooksBridge(tweakId: string, channel: string): string {
+  return `globalThis.__riffHooks?.install(${JSON.stringify({ id: tweakId, channel })});`;
 }
 
+/** A fresh channel name per registration, so a page can't guess it ahead of time. */
+export const hooksChannel = () => `riff-hooks-${crypto.randomUUID()}`;
+
+const usesHooks = (manifest: TweakManifest, extras: TweakExtras = {}) =>
+  Boolean(extras.hooks?.trim()) && (manifest.capabilities.includes("page-hook") || manifest.capabilities.includes("main-world-bridge"));
+
 /** main.js (full access) runs in the page's world as-is; errors stay inside it. */
-export function wrapMain(tweakId: string, source: string): string {
-  return `(() => { try {\n${source}\n} catch (e) { console.debug(${JSON.stringify(`[riff ${tweakId} main]`)}, e); } })();`;
+/** Installed copies stand down in Riff's test tabs (drafts carry riff-test, clean captures riff-clean). */
+export const STAND_DOWN_RE = "[?&]riff-(test|clean)=";
+
+export function wrapMain(tweakId: string, source: string, installed = true): string {
+  // Async, like every other tweak file, so top-level await works (Codex review). In tests (drafts)
+  // an error is rethrown as uncaught, so toHaveNoErrors() sees it; installed copies only log it.
+  const onError = installed ? `console.debug(${JSON.stringify(`[riff ${tweakId} main]`)}, e);` : "setTimeout(() => { throw e; });";
+  const run = `(async () => { try {\n${source}\n} catch (e) { ${onError} } })();`;
+  return installed ? `if (!new RegExp(${JSON.stringify(STAND_DOWN_RE)}).test(location.search)) ${run}` : run;
 }
 
 /**
@@ -77,6 +105,8 @@ export async function userScriptsAvailable(): Promise<boolean> {
 export function scriptsFor(manifest: TweakManifest, body: string, token: string, extras: TweakExtras = {}): chrome.userScripts.RegisteredUserScript[] {
   const worldId = worldIdFor(manifest.id);
   const caps = new Set(manifest.capabilities ?? []);
+  const channel = hooksChannel();
+  const hooks = usesHooks(manifest, extras) ? { source: extras.hooks!, channel } : undefined;
   const scripts: chrome.userScripts.RegisteredUserScript[] = [
     {
       id: scriptIdFor(manifest.id),
@@ -88,7 +118,7 @@ export function scriptsFor(manifest: TweakManifest, body: string, token: string,
       runAt: "document_start",
       world: "USER_SCRIPT",
       worldId,
-      js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token) }],
+      js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, undefined, undefined, hooks) }],
     },
   ];
   for (const part of manifest.parts ?? []) {
@@ -102,30 +132,55 @@ export function scriptsFor(manifest: TweakManifest, body: string, token: string,
       runAt: "document_start",
       world: "USER_SCRIPT",
       worldId,
-      js: [{ file: "runtime.js" }, { code: wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id) }],
+      js: [{ file: "runtime.js" }, { code: wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id, hooks) }],
     });
   }
   const everywhere = [...manifest.matches, ...(manifest.parts ?? []).flatMap((p) => p.matches)];
-  if ((caps.has("page-hook") || caps.has("main-world-bridge")) && extras.hooks?.trim()) {
-    scripts.push({ id: hooksScriptId(manifest.id), matches: everywhere, allFrames: manifest.allFrames, runAt: "document_start", world: "MAIN", js: [{ file: "hooks-runtime.js" }, { code: wrapHooks(manifest.id, extras.hooks) }] });
+  if (hooks) {
+    const excludes = [...(manifest.excludeMatches ?? []), ...(manifest.parts ?? []).flatMap((p) => p.excludeMatches ?? [])];
+    scripts.push({ id: hooksScriptId(manifest.id), matches: everywhere, ...(excludes.length ? { excludeMatches: excludes } : {}), allFrames: manifest.allFrames, runAt: "document_start", world: "MAIN", js: [{ file: "hooks-runtime.js" }, { code: wrapHooksBridge(manifest.id, channel) }] });
   }
   if (caps.has("full-access") && extras.main?.trim()) {
-    scripts.push({ id: mainScriptId(manifest.id), matches: manifest.matches, allFrames: manifest.allFrames, runAt: manifest.runAt, world: "MAIN", js: [{ code: wrapMain(manifest.id, extras.main) }] });
+    scripts.push({ id: mainScriptId(manifest.id), matches: manifest.matches, excludeMatches: manifest.excludeMatches, allFrames: manifest.allFrames, runAt: manifest.runAt, world: "MAIN", js: [{ code: wrapMain(manifest.id, extras.main) }] });
   }
   return scripts;
 }
 
+const cspKey = (tweakId: string) => `riff.worldCsp:${tweakId}`;
+const ownScript = (tweakId: string) => (id: string) => id === scriptIdFor(tweakId) || id.startsWith(`${scriptIdFor(tweakId)}-`);
+
+/**
+ * Register every script of a version. All-or-nothing (Codex review): if any step fails, the scripts
+ * and world CSP that were there before are put back, so rejected code never keeps running.
+ */
 export async function register(manifest: TweakManifest, body: string, token: string, extras?: TweakExtras): Promise<void> {
   const worldId = worldIdFor(manifest.id);
-  await chrome.userScripts.configureWorld({ worldId, csp: WORLD_CSP, messaging: true });
-  const scripts = scriptsFor(manifest, body, token, extras);
-  const existing = new Set((await chrome.userScripts.getScripts()).map((s) => s.id).filter((id) => id === scriptIdFor(manifest.id) || id.startsWith(`${scriptIdFor(manifest.id)}-`)));
-  const stale = [...existing].filter((id) => !scripts.some((s) => s.id === id));
-  if (stale.length) await chrome.userScripts.unregister({ ids: stale });
-  const update = scripts.filter((s) => existing.has(s.id));
-  const add = scripts.filter((s) => !existing.has(s.id));
-  if (update.length) await chrome.userScripts.update(update);
-  if (add.length) await chrome.userScripts.register(add);
+  const mine = ownScript(manifest.id);
+  const before = (await chrome.userScripts.getScripts()).filter((s) => mine(s.id));
+  const prevCsp = ((await chrome.storage.local.get(cspKey(manifest.id)))[cspKey(manifest.id)] as string | undefined) ?? WORLD_CSP;
+  const csp = worldCsp(manifest);
+  try {
+    await chrome.userScripts.configureWorld({ worldId, csp, messaging: true });
+    const scripts = scriptsFor(manifest, body, token, extras);
+    const existing = new Set(before.map((s) => s.id));
+    const stale = [...existing].filter((id) => !scripts.some((s) => s.id === id));
+    if (stale.length) await chrome.userScripts.unregister({ ids: stale });
+    const update = scripts.filter((s) => existing.has(s.id));
+    const add = scripts.filter((s) => !existing.has(s.id));
+    if (update.length) await chrome.userScripts.update(update);
+    if (add.length) await chrome.userScripts.register(add);
+    await chrome.storage.local.set({ [cspKey(manifest.id)]: csp });
+  } catch (err) {
+    try {
+      const now = (await chrome.userScripts.getScripts()).map((s) => s.id).filter(mine);
+      if (now.length) await chrome.userScripts.unregister({ ids: now });
+      if (before.length) await chrome.userScripts.register(before);
+      await chrome.userScripts.configureWorld({ worldId, csp: prevCsp, messaging: true });
+    } catch (restoreErr) {
+      console.warn("[riff] could not restore the previous registration", restoreErr);
+    }
+    throw err;
+  }
 }
 
 export async function unregister(tweakId: string): Promise<void> {

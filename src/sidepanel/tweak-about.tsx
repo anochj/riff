@@ -18,8 +18,9 @@ export function TweakAbout({ id, onError, onClose }: { id: string; onError(messa
     void call("tweaks.settings", { id }).then(
       async (r) => {
         setInfo(r);
-        setValues(Object.fromEntries(r.specs.map((s) => [s.id, s.type === "secret" ? "" : r.values[s.id]])));
-        if (r.origins.length) setAccess(await chrome.permissions.contains({ origins: r.origins.map((o) => `${o}/*`) }));
+        // A choice without a saved value or default shows its first option, so it saves as that.
+        setValues(Object.fromEntries(r.specs.map((s) => [s.id, s.type === "secret" ? "" : s.type === "choice" && (r.values[s.id] === null || r.values[s.id] === undefined) ? (s.options?.[0] ?? "") : r.values[s.id]])));
+        if (r.origins.length) setAccess(await chrome.permissions.contains({ origins: r.origins }));
       },
       (e: unknown) => onError(plainError(e)),
     );
@@ -39,7 +40,7 @@ export function TweakAbout({ id, onError, onClose }: { id: string; onError(messa
   };
   const allow = async () => {
     // A user gesture in the panel: Chrome only grants host access from here.
-    setAccess(await chrome.permissions.request({ origins: info.origins.map((o) => `${o}/*`) }));
+    setAccess(await chrome.permissions.request({ origins: info.origins }));
   };
 
   return (
@@ -59,7 +60,7 @@ export function TweakAbout({ id, onError, onClose }: { id: string; onError(messa
       )}
       {info.origins.length > 0 && access === false && (
         <p className="about-muted">
-          It needs access to {info.origins.map((o) => o.replace(/^https?:\/\//, "")).join(", ")}.{" "}
+          It needs access to {[...new Set(info.origins.map((o) => o.replace(/^(\*|https?):\/\//, "").replace(/\/.*$/, "")))].join(", ")}.{" "}
           <button className="link koi" onClick={() => void allow()}>Allow</button>
         </p>
       )}

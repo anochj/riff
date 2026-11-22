@@ -10,6 +10,7 @@
  *  - trusted input (Input.dispatch*), screenshots, evaluation
  * Lives in the service worker; the agent host reaches it through RPC.
  */
+import { redactBody } from "../agent/redact.ts";
 import { attributesFromDomSnapshot, compactSnapshot, type AXNode } from "../agent/snapshot.ts";
 import { decide, familySelector, hasIdentity, relocate, type Fingerprint, type StoredFingerprints } from "../heal/fingerprint.ts";
 import { withTimeout } from "../shared/timeout.ts";
@@ -85,6 +86,8 @@ export interface NetworkEntry {
   requestBody?: string;
   /** Captured for fetch/XHR JSON and text responses (bounded). */
   responseBody?: string;
+  /** The body was cut down to a preview (too old): not usable as a fixture. */
+  partial?: boolean;
   blocked?: boolean;
 }
 
@@ -367,7 +370,7 @@ export class TestTab {
     if (method === "Network.requestWillBeSent") {
       const r = (p.request ?? {}) as { method?: string; url?: string; postData?: string };
       if (!r.url || r.url.startsWith("data:")) return;
-      this.networkLog.push({ seq: ++this.networkSeq, requestId: id, method: r.method ?? "GET", url: r.url, type: String(p.type ?? ""), requestBody: r.postData?.slice(0, 4000) });
+      this.networkLog.push({ seq: ++this.networkSeq, requestId: id, method: r.method ?? "GET", url: r.url, type: String(p.type ?? ""), requestBody: r.postData === undefined ? undefined : redactBody(r.postData).slice(0, 4000) });
       if (this.networkLog.length > 500) this.networkLog.splice(0, this.networkLog.length - 500);
       return;
     }
@@ -383,8 +386,26 @@ export class TestTab {
       const textual = /json|text|javascript|xml/i.test(entry.mimeType ?? "");
       if ((entry.type === "Fetch" || entry.type === "XHR") && textual) {
         void this.send<{ body: string; base64Encoded: boolean }>("Network.getResponseBody", { requestId: id }, 5_000)
-          .then((b) => (entry.responseBody = b.base64Encoded ? "<binary>" : b.body.slice(0, 20_000)))
+          // Redact the whole body first: cutting JSON short would defeat field-wise redaction (Codex review).
+          // Too-large bodies come back as a size note, never as cut-off (unredactable) JSON.
+          // Whole (redacted, ≤500k) so fixtures stay valid JSON; only recent entries keep full bodies.
+          .then((b) => {
+            entry.responseBody = b.base64Encoded ? "<binary>" : redactBody(b.body);
+            this.trimOldBodies();
+          })
           .catch(() => {});
+      }
+    }
+  }
+
+  /** Keep full bodies for the last 40 requests; older ones keep a preview and are marked partial. */
+  private trimOldBodies(): void {
+    const keep = this.networkLog.length - 40;
+    for (let i = 0; i < keep; i++) {
+      const e = this.networkLog[i]!;
+      if (e.responseBody && e.responseBody.length > 20_000 && !e.partial) {
+        e.responseBody = e.responseBody.slice(0, 20_000);
+        e.partial = true;
       }
     }
   }

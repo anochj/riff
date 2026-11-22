@@ -9,7 +9,7 @@ import { normalizeCapabilities } from "../shared/runtime-api.ts";
 import { makeOutward, makeTimers } from "../runtime/api.ts";
 import { postMessageTransport } from "../runtime/client.ts";
 import { parse, type RuntimeContext } from "../runtime/dom.ts";
-import { evaluateBody } from "../runtime/sandbox.ts";
+import { evaluateBody, safeWebGlobals } from "../runtime/sandbox.ts";
 
 let started = false;
 window.addEventListener("message", (e) => {
@@ -53,14 +53,7 @@ async function start(secret: string, manifest: TweakManifest, code: string, sett
     wait: timers.wait,
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
-    Date,
-    Math,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    structuredClone,
-    crypto: Object.freeze({ randomUUID: () => crypto.randomUUID() }),
+    ...safeWebGlobals(),
   };
   if (caps.has("storage")) Object.assign(globals, { store: o.store, db: o.db, channel: o.channel });
   if (caps.has("network")) globals.net = o.net;

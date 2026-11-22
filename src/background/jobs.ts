@@ -49,7 +49,7 @@ export interface JobRecord {
   /** What Riff did so far, in plain words (the panel's Details, and the folded summary afterwards). */
   trail?: TrailStep[];
   /** A question Riff is waiting on (the `ask` tool). */
-  ask?: { question: string; options: string[] };
+  ask?: { question: string; options: string[]; origins?: string[] };
   /** What the person approved in this job (request_capability): tier, extra sites, site actions. */
   approval?: Approval;
 }
@@ -195,10 +195,10 @@ function updateJob(jobId: string, fn: (job: JobRecord) => JobRecord | undefined)
 }
 
 /** An event from the agent host (tool starts, progress notes, questions). */
-export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[] }): Promise<void> {
+export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; origins?: string[] }): Promise<void> {
   return updateJob(jobId, (job) => {
     if (job.status !== "running") return undefined;
-    if (event.kind === "ask" && event.question) return { ...job, ask: { question: event.question, options: (event.options ?? []).slice(0, 3) } };
+    if (event.kind === "ask" && event.question) return { ...job, ask: { question: event.question, options: (event.options ?? []).slice(0, 3), ...(event.origins?.length ? { origins: event.origins.slice(0, 20) } : {}) } };
     const trail = extendTrail(job.trail ?? [], event);
     return trail === job.trail ? undefined : { ...job, trail };
   });
@@ -225,7 +225,14 @@ export async function approveForJob(jobId: string, approval: Approval): Promise<
   const job = await jobRecord(jobId);
   if (!job || job.status !== "running") throw new Error("no running job with that id");
   if (job.kind === "repair") throw new Error("repairs run unattended and can't gain approvals");
-  await put({ ...job, approval: mergeApproval(job.approval, approval) });
+  // Through the per-job queue, so a concurrent event write can't drop the approval (Codex review).
+  let saved = false;
+  await updateJob(jobId, (j) => {
+    if (j.status !== "running") return undefined;
+    saved = true;
+    return { ...j, approval: mergeApproval(j.approval, approval) };
+  });
+  if (!saved) throw new Error("the job stopped before the approval was saved");
 }
 
 export async function jobRecord(jobId: string): Promise<JobRecord | undefined> {

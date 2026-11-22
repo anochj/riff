@@ -12,10 +12,11 @@ import { LIBS_GLOBAL } from "../shared/libs.ts";
 import { FULL_ACCESS_GLOBALS, RUNTIME_FUNCTIONS, normalizeCapabilities, type RuntimeFunctionName } from "../shared/runtime-api.ts";
 import { makeMedia, makeOutward, makeTimers, type ApiEnv } from "./api.ts";
 import { userScriptTransport } from "./client.ts";
-import { closeLayer, cssAllowed, each, el, handleFor, html, isTextField, layer, makePage, makeUi, parse, select, unwrap, view, type ElProps, type Handle, type RuntimeContext } from "./dom.ts";
+import { closeLayer, cssAllowed, each, el, guardNavigation, handleFor, riffEditableFocused, withSanctioned, html, isTextField, layer, makePage, makeUi, parse, select, unwrap, view, type ElProps, type Handle, type RuntimeContext } from "./dom.ts";
+import { bootHooks } from "./hooks-sandbox.ts";
 import { makeImage } from "./image.ts";
 import { querySelectorAllRiff } from "./query.ts";
-import { evaluateBody } from "./sandbox.ts";
+import { evaluateBody, safeWebGlobals } from "./sandbox.ts";
 
 type Body = (riff: Record<string, unknown>) => Promise<unknown>;
 interface BootInfo {
@@ -26,6 +27,10 @@ interface BootInfo {
   token: string;
   /** Drafts only: which exact files these are (registry.draftKey). */
   draft?: string;
+  /** eval_in_page: read-only, nothing that outlives the probe. */
+  probe?: boolean;
+  /** page-hook tweaks: hooks.js and the channel its page-world bridge listens on. */
+  hooks?: { source: string; channel: string };
 }
 
 // Capture what we need before any tweak code runs.
@@ -128,7 +133,7 @@ function safely(fn: ((e: KeyEvent) => void) | undefined, e: KeyEvent): void {
  * delivered to exactly the hooks its keydown activated, whatever the modifiers are by then.
  */
 function dispatchKey(ev: KeyboardEvent): void {
-  const inTextField = isTextField(ev.target);
+  const inTextField = isTextField(ev.target) || riffEditableFocused();
   const state = pressed.get(ev.code);
   if (ev.type === "keypress") {
     if (state?.suppressed) {
@@ -211,6 +216,16 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
   // Lets the test tab tell this draft from an older one of the same tweak.
   (globalThis as any).__riffBootedDraft = info.draft ?? null;
   const { manifest } = info;
+  // Installed copies stand down in Riff's test tabs right away, before hooks.js could start
+  // (Codex review): drafts are marked riff-test, clean fingerprint captures riff-clean.
+  if (!info.draft && /[?&]riff-(test|clean)=/.test(location.search)) return undefined;
+  // hooks.js starts right away (document_start), in its own compartment, before the page's scripts
+  // make the requests and calls it hooks. The body below waits for its runAt as usual.
+  if (info.hooks?.source.trim() && normalizeCapabilities(manifest.capabilities).has("page-hook")) {
+    bootHooks({ id: info.id, channel: info.hooks.channel, allowWithoutSes: Boolean((globalThis as any).__riffAllowNoSes) }, info.hooks.source, safeWebGlobals()).catch((err) =>
+      health(info, { kind: "error", verdict: "failed", detail: `hooks.js: ${String((err as Error)?.message ?? err).slice(0, 280)}` }),
+    );
+  }
   await ready(manifest.runAt);
   const caps = normalizeCapabilities(manifest.capabilities);
   const anchors = new Map(manifest.anchors.map((a) => [a.id, a]));
@@ -315,6 +330,7 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
 
   let errors = 0;
   const ctx: RuntimeContext = {
+    readOnly: Boolean(info.probe),
     caps,
     connects: (manifest.connects ?? []).filter((c) => c !== "self"),
     track,
@@ -336,10 +352,12 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
 
   const hidden = new Map<string, () => void>();
   const addStyleImpl = (css: string) => {
-    if (!cssAllowed(ctx, String(css))) throw new Error("addStyle(): url() outside the URL policy, or @import");
+    // Coerce once: a value whose toString() changes between check and write must not slip through.
+    const text = String(css);
+    if (!cssAllowed(ctx, text)) throw new Error("addStyle(): url() outside the URL policy, or @import");
     const style = document.createElement("style");
     style.dataset.riff = info.id;
-    style.textContent = String(css);
+    style.textContent = text;
     (document.head ?? document.documentElement).append(style);
     return track(() => style.remove());
   };
@@ -425,7 +443,9 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
       const hit = resolveEls(anchor(action.anchor))[0];
       if (!hit) return false; // uncertain or missing: do not act
       // A declared action is the one sanctioned way past the destructive-word gate.
-      await (fn ? fn(handleFor(ctx, hit.el, hit.matchedBy, hit.score)) : (hit.el as HTMLElement).click());
+      // Inside the callback, input on the declared target (and its contents) is sanctioned too.
+      if (!fn) guardNavigation(ctx, hit.el, `act("${actionId}")`);
+      await (fn ? withSanctioned(hit.el, () => fn(handleFor(ctx, hit.el, hit.matchedBy, hit.score))) : (hit.el as HTMLElement).click());
       const ok = await checkPostcondition(action.postcondition);
       health(info, { kind: "postcondition", subject: actionId, verdict: ok ? "ok" : "failed" });
       return ok;
@@ -526,23 +546,6 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
   }
 }
 
-function safeWebGlobals(): Record<string, unknown> {
-  const g = globalThis as any;
-  return {
-    Date: g.Date,
-    Math: g.Math,
-    URL: g.URL,
-    URLSearchParams: g.URLSearchParams,
-    TextEncoder: g.TextEncoder,
-    TextDecoder: g.TextDecoder,
-    structuredClone: g.structuredClone,
-    Blob: g.Blob,
-    AbortController: g.AbortController,
-    atob: g.atob,
-    btoa: g.btoa,
-    crypto: Object.freeze({ randomUUID: () => g.crypto.randomUUID(), getRandomValues: <T extends ArrayBufferView>(a: T) => g.crypto.getRandomValues(a) }),
-  };
-}
 
 (globalThis as any).__riff = Object.freeze({ boot, dispose: () => disposers.splice(0).reverse().forEach((d) => {
   try {

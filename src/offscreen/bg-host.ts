@@ -20,11 +20,16 @@ async function run(tweakId: string, scheduleId: string): Promise<void> {
   frame.src = chrome.runtime.getURL("bghost.html");
   frame.style.display = "none";
   const secret = crypto.randomUUID();
+  // Pushes (channel, store.watch) from pages reach the run while it lasts (Codex review).
+  const port = chrome.runtime.connect({ name: "riff.bgpush" });
+  port.postMessage({ type: "hello", token: files.token });
+  port.onMessage.addListener((push: unknown) => frame.contentWindow?.postMessage({ type: "riff.hostPush", secret, push }, "*"));
   await new Promise<void>((resolve) => {
     const timer = setTimeout(done, RUN_MS);
     function done() {
       clearTimeout(timer);
       window.removeEventListener("message", onMessage);
+      port.disconnect();
       frame.remove();
       resolve();
     }

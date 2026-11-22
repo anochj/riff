@@ -13,9 +13,12 @@ import { conform, parseReply, schemaIssues, type AskSchema } from "../shared/ask
 import { hostOfPattern, matchesUrl, type Capability, type SettingSpec, type TweakManifest } from "../shared/manifest.ts";
 import { normalizeCapabilities } from "../shared/runtime-api.ts";
 import type { TweakRecord } from "../shared/db.ts";
+import { readLimited } from "../shared/read-limited.ts";
+import { onTweakSites } from "../shared/sites.ts";
+export { readLimited };
 import { stateProbeSource, type StateRequest } from "../shared/state-probe.ts";
 import { accessToken } from "./auth.ts";
-import { db, draftJobFor, resolveToken } from "./tweaks.ts";
+import { currentVersion, db, draftJobFor, resolveToken } from "./tweaks.ts";
 
 // ── Who is calling ──────────────────────────────────────────────────────────
 
@@ -26,14 +29,19 @@ export interface Caller {
   manifest: TweakManifest;
   tabId?: number;
   frameId?: number;
-  /** The page's URL (absent for the background host). */
+  /** The page's URL (absent for the background host and tweak pages). */
   url?: string;
+  /** Which endpoint is calling: "tab:<tab>:<frame>", "tweakpage:<tab>" or "background". */
+  endpoint?: string;
 }
 
 /** Draft manifests by job (set when a draft is registered for the job's test tab). */
 const draftManifests = new Map<string, TweakManifest>();
-export function setDraftManifest(jobId: string, manifest: TweakManifest): void {
+/** The ask() instructions each job's current draft may use. */
+const draftAsk = new Map<string, Set<string>>();
+export function setDraftManifest(jobId: string, manifest: TweakManifest, askInstructions?: string[]): void {
   draftManifests.set(jobId, manifest);
+  if (askInstructions) draftAsk.set(jobId, new Set(askInstructions));
 }
 
 export async function callerFor(token: unknown, sender: { tab?: { id?: number }; frameId?: number; url?: string } | undefined): Promise<Caller | undefined> {
@@ -44,9 +52,14 @@ export async function callerFor(token: unknown, sender: { tab?: { id?: number };
   if (who.draft) {
     jobId = draftJobFor(token);
     manifest = jobId ? draftManifests.get(jobId) : undefined;
-  } else manifest = (await (await db()).get<TweakRecord>("tweaks", who.tweakId))?.manifest;
+  } else {
+    // A tweak that is off has no powers, even from a tweak page that's still open (Codex review).
+    const record = await (await db()).get<TweakRecord>("tweaks", who.tweakId);
+    manifest = record?.enabled ? record.manifest : undefined;
+  }
   if (!manifest) return undefined;
-  return { tweakId: who.tweakId, draft: who.draft, jobId, manifest, tabId: sender?.tab?.id, frameId: sender?.frameId, url: sender?.url };
+  const endpoint = sender?.tab?.id !== undefined ? `tab:${sender.tab.id}:${sender.frameId ?? 0}` : "background";
+  return { tweakId: who.tweakId, draft: who.draft, jobId, manifest, tabId: sender?.tab?.id, frameId: sender?.frameId, url: sender?.url, endpoint };
 }
 
 const need = (c: Caller, cap: Capability) => {
@@ -76,6 +89,7 @@ export function clearJobDoubles(jobId: string): void {
   mocks.delete(jobId);
   spies.delete(jobId);
   draftManifests.delete(jobId);
+  draftAsk.delete(jobId);
 }
 const spy = (c: Caller, api: string, args: unknown) => {
   if (!c.jobId) return;
@@ -92,7 +106,9 @@ interface PortEntry {
   ns: string;
   tweakId: string;
   tabId?: number;
+  frameId?: number;
   url?: string;
+  endpoint: string;
   watches: Set<string>;
 }
 const ports = new Set<PortEntry>();
@@ -105,11 +121,41 @@ export function acceptPort(port: chrome.runtime.Port): void {
     if (msg?.type !== "hello" || entry) return;
     void resolveToken(msg.token).then((who) => {
       if (!who) return port.disconnect();
-      entry = { port, ns: nsOf(who.tweakId, who.draft), tweakId: who.tweakId, tabId: port.sender?.tab?.id, url: port.sender?.url, watches: new Set() };
+      entry = { port, ns: nsOf(who.tweakId, who.draft), tweakId: who.tweakId, tabId: port.sender?.tab?.id, frameId: port.sender?.frameId, url: port.sender?.url, endpoint: `tab:${port.sender?.tab?.id}:${port.sender?.frameId ?? 0}`, watches: new Set() };
       ports.add(entry);
     });
   });
   port.onDisconnect.addListener(() => entry && ports.delete(entry));
+}
+
+/** background.js runs (offscreen host) get pushes for their tweak, identified by its token. */
+export function acceptBackgroundPort(port: chrome.runtime.Port): void {
+  if (port.name !== "riff.bgpush") return;
+  if (port.sender?.id !== chrome.runtime.id || port.sender?.url !== chrome.runtime.getURL("offscreen.html")) return port.disconnect();
+  let entry: PortEntry | undefined;
+  port.onMessage.addListener((m: unknown) => {
+    const msg = m as { type?: string; token?: string };
+    if (msg?.type !== "hello" || entry) return;
+    void resolveToken(msg.token).then((who) => {
+      if (!who || who.draft) return port.disconnect();
+      entry = { port, ns: nsOf(who.tweakId, false), tweakId: who.tweakId, url: "background", endpoint: "background", watches: new Set() };
+      ports.add(entry);
+    });
+  });
+  port.onDisconnect.addListener(() => entry && ports.delete(entry));
+}
+
+/** Tweak pages (tweakpage.html?id=…) get pushes too: channel, store.watch, notification clicks. */
+export function acceptTweakPagePort(port: chrome.runtime.Port): void {
+  if (port.name !== "riff.tweakpage") return;
+  const page = chrome.runtime.getURL("tweakpage.html");
+  const url = port.sender?.url ?? "";
+  if (port.sender?.id !== chrome.runtime.id || !url.startsWith(page)) return port.disconnect();
+  const tweakId = new URL(url).searchParams.get("id");
+  if (!tweakId) return port.disconnect();
+  const entry: PortEntry = { port, ns: nsOf(tweakId, false), tweakId, tabId: port.sender?.tab?.id, url, endpoint: `tweakpage:${port.sender?.tab?.id}`, watches: new Set() };
+  ports.add(entry);
+  port.onDisconnect.addListener(() => ports.delete(entry));
 }
 
 const nsOf = (tweakId: string, draft: boolean) => `${draft ? "tweakdraft" : "tweak"}:${tweakId}`;
@@ -158,7 +204,10 @@ function idb<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest)
 /** Delete a tweak's data (store keys and db documents), e.g. when it's deleted for good. */
 export async function clearTweakData(tweakId: string): Promise<void> {
   const all = await chrome.storage.local.get(null);
-  const keys = Object.keys(all).filter((k) => k.startsWith(`tweak:${tweakId}:`) || k.startsWith(`tweakdraft:${tweakId}:`));
+  // Store values, saved settings (API keys included), world CSP and ask() budgets.
+  const keys = Object.keys(all).filter(
+    (k) => k.startsWith(`tweak:${tweakId}:`) || k.startsWith(`tweakdraft:${tweakId}:`) || k === `riff.settings:${tweakId}` || k === `riff.worldCsp:${tweakId}` || k.startsWith(`riff.askBudget:${tweakId}:`),
+  );
   if (keys.length) await chrome.storage.local.remove(keys);
   const d = await tweakData();
   for (const ns of [nsOf(tweakId, false), nsOf(tweakId, true)]) {
@@ -176,9 +225,23 @@ export async function clearTweakData(tweakId: string): Promise<void> {
 
 const settingsKey = (tweakId: string) => `riff.settings:${tweakId}`;
 
+/**
+ * A saved secret keeps the origin and header it was saved for, outside the editable manifest
+ * (Codex review: a refine that turned it into a "text" setting would have shown the key to tweak
+ * code, and changing its origin would have sent it somewhere new).
+ */
+interface SavedSecret {
+  __secret: true;
+  value: string;
+  origin: string;
+  header: string;
+}
+const isSecret = (v: unknown): v is SavedSecret => typeof v === "object" && v !== null && (v as SavedSecret).__secret === true;
+
 export async function settingsFor(tweakId: string, specs: SettingSpec[] = []): Promise<Record<string, unknown>> {
   const saved = ((await chrome.storage.local.get(settingsKey(tweakId)))[settingsKey(tweakId)] ?? {}) as Record<string, unknown>;
-  return Object.fromEntries(specs.map((s) => [s.id, s.type === "secret" ? Boolean(saved[s.id]) : (saved[s.id] ?? s.default ?? null)]));
+  // Whatever the manifest now says, a saved secret only ever reads as "set".
+  return Object.fromEntries(specs.map((s) => [s.id, isSecret(saved[s.id]) || s.type === "secret" ? Boolean(saved[s.id]) : (saved[s.id] ?? s.default ?? null)]));
 }
 
 export async function saveSettings(tweakId: string, specs: SettingSpec[], values: Record<string, unknown>): Promise<void> {
@@ -186,7 +249,11 @@ export async function saveSettings(tweakId: string, specs: SettingSpec[], values
   for (const s of specs) {
     if (!(s.id in values)) continue;
     const v = values[s.id];
-    if (s.type === "number") saved[s.id] = Number(v);
+    if (isSecret(saved[s.id]) && s.type !== "secret") throw new Error(`${s.label}: this setting held an API key; it can't become a plain setting`);
+    if (s.type === "secret") {
+      if (!s.origin || !s.header) throw new Error(`${s.label}: the key has no origin or header to go to`);
+      saved[s.id] = { __secret: true, value: String(v ?? "").slice(0, 2000), origin: s.origin, header: s.header } satisfies SavedSecret;
+    } else if (s.type === "number") saved[s.id] = Number(v);
     else if (s.type === "boolean") saved[s.id] = Boolean(v);
     else if (s.type === "choice") {
       if (!s.options?.includes(String(v))) throw new Error(`${s.label}: pick one of ${s.options?.join(", ")}`);
@@ -197,15 +264,16 @@ export async function saveSettings(tweakId: string, specs: SettingSpec[], values
 }
 
 async function secretHeaders(c: Caller, origin: string): Promise<Record<string, string>> {
-  const specs = (c.manifest.settings ?? []).filter((s) => s.type === "secret" && s.origin === origin && s.header);
-  if (!specs.length || c.draft) return {};
+  if (c.draft) return {};
   const saved = ((await chrome.storage.local.get(settingsKey(c.tweakId)))[settingsKey(c.tweakId)] ?? {}) as Record<string, unknown>;
-  return Object.fromEntries(specs.filter((s) => saved[s.id]).map((s) => [s.header!, String(saved[s.id])]));
+  // The binding saved with the key decides where it goes, not the current manifest.
+  return Object.fromEntries(Object.values(saved).filter(isSecret).filter((x) => x.value && x.origin === origin).map((x) => [x.header, x.value]));
 }
 
 // ── Network ─────────────────────────────────────────────────────────────────
 
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_DOWNLOAD = 25 * 1024 * 1024;
 const FORBIDDEN_HEADERS = /^(cookie|host|origin|referer|content-length|connection|sec-|proxy-|x-riff)/i;
 
 function siteOf(url: string | undefined): string | undefined {
@@ -216,29 +284,48 @@ function siteOf(url: string | undefined): string | undefined {
   }
 }
 
-/** Same site: the page's host or one of its subdomains/parents (www.x.com ↔ api.x.com). */
-function sameSite(a: string, b: string): boolean {
-  const base = (h: string) => h.split(".").slice(-2).join(".");
-  try {
-    return base(new URL(a).hostname) === base(new URL(b).hostname);
-  } catch {
-    return false;
-  }
-}
+/** The page's origin or the tweak's own match patterns (see src/shared/sites.ts). */
+const sameSite = (c: Caller, url: string) => onTweakSites(c.manifest, c.url, url);
 
 /** Run fetch in the page's own world (cookies and the site's origin), for "self" and site actions. */
-async function pageFetch(c: Caller, url: string, init: { method: string; headers: Record<string, string>; body?: string }, as: string): Promise<{ status: number; body: unknown }> {
+async function pageFetch(c: Caller, url: string, init: { method: string; headers: Record<string, string>; body?: string }, as: string, limit = MAX_BODY): Promise<{ status: number; body: unknown }> {
   if (c.tabId === undefined) throw new Error("this call needs a page (it can't run in the background)");
   const code = `(async () => {
-    const r = await fetch(${JSON.stringify(url)}, { method: ${JSON.stringify(init.method)}, headers: ${JSON.stringify(init.headers)}, body: ${init.body === undefined ? "undefined" : JSON.stringify(init.body)}, credentials: "include" });
-    const text = (await r.text()).slice(0, ${MAX_BODY});
-    return { status: r.status, text };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30000);
+    const r = await fetch(${JSON.stringify(url)}, { method: ${JSON.stringify(init.method)}, headers: ${JSON.stringify(init.headers)}, body: ${init.body === undefined ? "undefined" : JSON.stringify(init.body)}, credentials: "include", redirect: "error", signal: ac.signal });
+    // Read incrementally and stop at the limit (Codex review): never buffer an unbounded body.
+    const limit = ${JSON.stringify(as) === '"dataUrl"' ? limit : MAX_BODY};
+    const chunks = [];
+    let size = 0;
+    if (r.body) {
+      const reader = r.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limit) { reader.cancel(); throw new Error("too large (" + Math.round(limit / 1048576) + " MB max)"); }
+        chunks.push(value);
+      }
+    }
+    const blob = new Blob(chunks, { type: r.headers.get("content-type") || "" });
+    if (${JSON.stringify(as)} === "dataUrl") {
+      const text = await new Promise((resolve, reject) => { const f = new FileReader(); f.onload = () => resolve(String(f.result)); f.onerror = () => reject(new Error("could not read the response")); f.readAsDataURL(blob); });
+      return { status: r.status, text };
+    }
+    return { status: r.status, text: await blob.text() };
   })()`;
   const [res] = await chrome.userScripts.execute({ target: { tabId: c.tabId, frameIds: [c.frameId ?? 0] }, world: "MAIN", js: [{ code }] });
   if (res?.error) throw new Error(res.error);
   const r = res?.result as { status: number; text: string } | undefined;
   if (!r) throw new Error("the page did not answer");
-  return { status: r.status, body: decodeBody(r.text, as) };
+  return { status: r.status, body: as === "dataUrl" ? r.text : decodeBody(r.text, as) };
+}
+
+function bytesToDataUrl(bytes: Uint8Array, type: string): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${type || "application/octet-stream"};base64,${btoa(bin)}`;
 }
 
 function decodeBody(text: string, as: string): unknown {
@@ -258,9 +345,11 @@ async function netCall(c: Caller, a: { url: string; method: string; headers?: Re
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error(`net: ${url.protocol} URLs are not allowed`);
   const method = String(a.method ?? "GET").toUpperCase();
   const connects = c.manifest.connects ?? [];
-  const isSelf = c.url !== undefined && connects.includes("self") && sameSite(url.href, c.url);
+  const isSelf = c.url !== undefined && connects.includes("self") && sameSite(c, url.href);
   if (!isSelf && !connects.includes(url.origin)) throw new Error(`net: ${url.origin} is not in manifest.connects${connects.length ? ` (${connects.join(", ")})` : ""}`);
   const headers = Object.fromEntries(Object.entries(a.headers ?? {}).filter(([k]) => !FORBIDDEN_HEADERS.test(k)).map(([k, v]) => [k, String(v)]));
+  // Policy first, mocks second: a mock must not let a draft pass with a request production refuses.
+  if (isSelf && method !== "GET" && method !== "HEAD") throw new Error('net: "self" is read-only (GET/HEAD); declare a site action to change things');
   if (c.draft && c.jobId) {
     const m = mocks.get(c.jobId)?.net.find((x) => globMatch(x.pattern, url.href));
     if (m) return { status: m.response.status ?? 200, body: m.response.body };
@@ -269,14 +358,17 @@ async function netCall(c: Caller, a: { url: string; method: string; headers?: Re
   const as = a.as ?? "json";
   if (isSelf) {
     if (method !== "GET" && method !== "HEAD") throw new Error('net: "self" is read-only (GET/HEAD); declare a site action to change things');
-    return pageFetch(c, url.href, { method, headers }, as === "dataUrl" ? "text" : as);
+    return pageFetch(c, url.href, { method, headers }, as);
   }
-  const res = await fetch(url.href, { method, headers: { ...headers, ...(await secretHeaders(c, url.origin)) }, body: method === "GET" || method === "HEAD" ? undefined : a.body, credentials: "omit", redirect: "follow" }).catch((err: unknown) => {
-    throw new Error(`net: ${url.origin} could not be reached (${err instanceof Error ? err.message : String(err)}). If the site blocks extensions, open the tweak in Riff's panel and allow access to ${url.host}.`);
+  const secrets = await secretHeaders(c, url.origin);
+  // Never follow redirects (Codex review): a declared endpoint could forward the request — its body,
+  // query or API key — to an undeclared origin before any check could run. Call the final URL.
+  const res = await fetch(url.href, { method, headers: { ...headers, ...secrets }, body: method === "GET" || method === "HEAD" ? undefined : a.body, credentials: "omit", redirect: "error" }).catch((err: unknown) => {
+    throw new Error(`net: ${url.origin} could not be reached or redirected (requests don't follow redirects; call the final URL) (${err instanceof Error ? err.message : String(err)}). If the site blocks extensions, open the tweak in Riff's panel and allow access to ${url.host}.`);
   });
-  if (as === "dataUrl") return { status: res.status, body: await blobToDataUrl(await res.blob()) };
-  const text = (await res.text()).slice(0, MAX_BODY);
-  return { status: res.status, body: decodeBody(text, as) };
+  const bytes = await readLimited(res, MAX_BODY);
+  if (as === "dataUrl") return { status: res.status, body: bytesToDataUrl(bytes, res.headers.get("content-type") ?? "") };
+  return { status: res.status, body: decodeBody(new TextDecoder().decode(bytes), as) };
 }
 
 async function blobToDataUrl(b: Blob): Promise<string> {
@@ -296,19 +388,27 @@ async function askCall(c: Caller, a: { instruction: string; input: string; schem
   need(c, "ai");
   const issues = schemaIssues(a.schema);
   if (issues.length) throw new Error(`ask: ${issues.join("; ")}`);
+  // The instruction must be one the tweak's own code spells out, never page text.
+  const allowed = c.draft ? draftAsk.get(c.jobId ?? "") : new Set((await currentVersion(c.tweakId).catch(() => undefined))?.version.askInstructions ?? []);
+  if (!allowed?.has(String(a.instruction))) throw new Error("ask: the instruction must be a string written in the tweak's code; pass page data as the input");
   const schema: AskSchema = a.actions?.length ? { type: "object", properties: { answer: a.schema, action: { enum: [...a.actions, null] } } } : a.schema;
-  if (c.draft && c.jobId) {
-    const queue = mocks.get(c.jobId)?.ask ?? [];
-    if (queue.length) return conform(schema, queue.length > 1 ? queue.shift() : queue[0]);
+  if (c.draft) {
+    // Drafts never reach the model (Codex review): tests answer ask() with mock.ask.
+    const queue = c.jobId ? (mocks.get(c.jobId)?.ask ?? []) : [];
+    if (!queue.length) throw new Error("ask() doesn't run in tests: answer it in tests.js with mock.ask(…)");
+    return conform(schema, queue.length > 1 ? queue.shift() : queue[0]);
   }
   const day = new Date().toISOString().slice(0, 10);
   const budgetKey = `riff.askBudget:${c.tweakId}:${day}`;
   const cacheKey = `riff.askCache:${c.tweakId}:${await sha(`${a.instruction}\u0000${JSON.stringify(schema)}\u0000${a.input}`)}`;
   const cached = (await chrome.storage.session.get(cacheKey))[cacheKey];
   if (cached !== undefined) return cached;
-  const used = Number((await chrome.storage.local.get(budgetKey))[budgetKey] ?? 0);
-  if (used >= ASK_PER_DAY) throw new Error(`ask: this tweak used its ${ASK_PER_DAY} questions for today`);
-  await chrome.storage.local.set({ [budgetKey]: used + 1 });
+  // Check-and-increment one call at a time per tweak (Codex review: concurrent calls overspent).
+  await askBudgetLocked(c.tweakId, async () => {
+    const used = Number((await chrome.storage.local.get(budgetKey))[budgetKey] ?? 0);
+    if (used >= ASK_PER_DAY) throw new Error(`ask: this tweak used its ${ASK_PER_DAY} questions for today`);
+    await chrome.storage.local.set({ [budgetKey]: used + 1 });
+  });
   const token = await accessToken();
   cheap ??= pickCheapModel((await listModels(token)).models);
   if (!cheap) throw new Error("ask: no model available on this plan");
@@ -332,6 +432,13 @@ async function askCall(c: Caller, a: { instruction: string; input: string; schem
   throw new Error(`ask: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
 
+const askQueues = new Map<string, Promise<unknown>>();
+function askBudgetLocked<T>(tweakId: string, fn: () => Promise<T>): Promise<T> {
+  const run = (askQueues.get(tweakId) ?? Promise.resolve()).then(fn, fn);
+  askQueues.set(tweakId, run.catch(() => {}));
+  return run;
+}
+
 async function sha(text: string): Promise<string> {
   const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return [...d.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -339,23 +446,45 @@ async function sha(text: string): Promise<string> {
 
 // ── Request blocking (declarativeNetRequest) ────────────────────────────────
 
-const DNR_KEY = "riff.dnrRules";
-type DnrMap = Record<string, Record<string, number>>; // tweakId → ruleKey → rule id
+const DNR_KEY = "riff.dnrTabRules";
+type DnrMap = Record<string, Record<string, number>>; // tweakId → "<tabId>|<rule>" → session rule id
 const RESOURCE_TYPES = ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"];
 
-async function blockCall(c: Caller, rules: { urlFilter: string; types?: string[]; redirectTo?: string }[], remove: boolean): Promise<void> {
+/**
+ * Every change to the session rules and their id map runs one at a time, across tweaks (Codex review:
+ * two tweaks booting together allocated the same rule id, and the map lost updates).
+ */
+let dnrQueue: Promise<unknown> = Promise.resolve();
+function dnrLocked<T>(fn: () => Promise<T>): Promise<T> {
+  const run = dnrQueue.then(fn, fn);
+  dnrQueue = run.catch(() => {});
+  return run;
+}
+const readDnr = async () => ((await chrome.storage.session.get(DNR_KEY))[DNR_KEY] ?? {}) as DnrMap;
+
+function blockCall(c: Caller, rules: { urlFilter: string; types?: string[]; redirectTo?: string }[], remove: boolean): Promise<void> {
   need(c, "block");
-  if (c.draft) return void spy(c, remove ? "block.remove" : "block", rules);
-  const map = ((await chrome.storage.local.get(DNR_KEY))[DNR_KEY] ?? {}) as DnrMap;
+  if (c.draft) return Promise.resolve(void spy(c, remove ? "block.remove" : "block", rules));
+  if (c.tabId === undefined) return Promise.reject(new Error("block() needs a page"));
+  return dnrLocked(() => blockLocked(c, c.tabId!, rules, remove));
+}
+
+/**
+ * Rules are session rules bound to the tab the tweak runs in (Codex review: initiatorDomains alone
+ * also matches subdomains the tweak never runs on). They go away when that tab navigates or closes,
+ * and the tweak adds them again when it boots on the next page.
+ */
+async function blockLocked(c: Caller, tabId: number, rules: { urlFilter: string; types?: string[]; redirectTo?: string }[], remove: boolean): Promise<void> {
+  const map = await readDnr();
   const mine = (map[c.tweakId] ??= {});
   const hosts = [...new Set([...c.manifest.matches, ...(c.manifest.parts ?? []).flatMap((p) => p.matches)].map(hostOfPattern).map((h) => h.replace(/^\*\./, "")).filter((h) => h && h !== "*"))];
   if (!hosts.length) throw new Error("block: the tweak's sites have no host to scope rules to");
-  const existing = await chrome.declarativeNetRequest.getDynamicRules();
+  const existing = await chrome.declarativeNetRequest.getSessionRules();
   let nextId = Math.max(1000, ...existing.map((r) => r.id)) + 1;
   const add: chrome.declarativeNetRequest.Rule[] = [];
   const removeIds: number[] = [];
   for (const r of rules) {
-    const key = JSON.stringify(r);
+    const key = `${tabId}|${JSON.stringify(r)}`;
     if (remove) {
       if (mine[key]) removeIds.push(mine[key]!);
       delete mine[key];
@@ -366,7 +495,7 @@ async function blockCall(c: Caller, rules: { urlFilter: string; types?: string[]
     let action: chrome.declarativeNetRequest.RuleAction = { type: "block" as chrome.declarativeNetRequest.RuleActionType };
     if (r.redirectTo) {
       const target = new URL(r.redirectTo);
-      const ok = (c.url && sameSite(target.href, c.url)) || (c.manifest.connects ?? []).includes(target.origin);
+      const ok = sameSite(c, target.href) || (c.manifest.connects ?? []).includes(target.origin);
       if (!ok || target.protocol !== "https:") throw new Error("block: redirectTo must be https on the same site or a connects origin");
       action = { type: "redirect" as chrome.declarativeNetRequest.RuleActionType, redirect: { url: target.href } };
     }
@@ -376,39 +505,114 @@ async function blockCall(c: Caller, rules: { urlFilter: string; types?: string[]
       id,
       priority: 1,
       action,
-      condition: { urlFilter: r.urlFilter, initiatorDomains: hosts, ...(r.types?.length ? { resourceTypes: r.types.filter((t) => RESOURCE_TYPES.includes(t)) as chrome.declarativeNetRequest.ResourceType[] } : {}) },
+      condition: { urlFilter: r.urlFilter, tabIds: [tabId], initiatorDomains: hosts, ...(r.types?.length ? { resourceTypes: r.types.filter((t) => RESOURCE_TYPES.includes(t)) as chrome.declarativeNetRequest.ResourceType[] } : {}) },
     });
   }
-  await chrome.declarativeNetRequest.updateDynamicRules({ addRules: add, removeRuleIds: removeIds });
-  await chrome.storage.local.set({ [DNR_KEY]: map });
+  await chrome.declarativeNetRequest.updateSessionRules({ addRules: add, removeRuleIds: removeIds });
+  await chrome.storage.session.set({ [DNR_KEY]: map });
 }
 
-/** Turning a tweak off (or deleting it) removes its blocking rules. */
-export async function clearBlockRules(tweakId: string): Promise<void> {
-  const map = ((await chrome.storage.local.get(DNR_KEY))[DNR_KEY] ?? {}) as DnrMap;
-  const ids = Object.values(map[tweakId] ?? {});
-  if (ids.length) await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: ids }).catch(() => {});
-  delete map[tweakId];
-  await chrome.storage.local.set({ [DNR_KEY]: map });
+/** Turning a tweak off (or deleting it) removes its blocking rules in every tab. */
+export function clearBlockRules(tweakId: string): Promise<void> {
+  return dnrLocked(async () => {
+    const map = await readDnr();
+    const ids = Object.values(map[tweakId] ?? {});
+    if (ids.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ids }).catch(() => {});
+    delete map[tweakId];
+    await chrome.storage.session.set({ [DNR_KEY]: map });
+  });
+}
+
+/** A tab navigated or closed: its rules go (the tweak re-adds them when it boots on the next page). */
+export function clearTabBlockRules(tabId: number): Promise<void> {
+  return dnrLocked(async () => {
+    const map = await readDnr();
+    const ids: number[] = [];
+    for (const rules of Object.values(map))
+      for (const [key, id] of Object.entries(rules))
+        if (key.startsWith(`${tabId}|`)) {
+          ids.push(id);
+          delete rules[key];
+        }
+    if (!ids.length) return;
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: ids }).catch(() => {});
+    await chrome.storage.session.set({ [DNR_KEY]: map });
+  });
 }
 
 // ── Menus and notifications ─────────────────────────────────────────────────
 
 const MENU_CONTEXTS: Record<string, chrome.contextMenus.ContextType> = { page: "page" as chrome.contextMenus.ContextType, selection: "selection" as chrome.contextMenus.ContextType, link: "link" as chrome.contextMenus.ContextType, image: "image" as chrome.contextMenus.ContextType };
 
+const MENUS_KEY = "riff.menus";
+type MenuMap = Record<string, string[]>; // tweakId → context-menu ids it created
+
+/** Context menus are extension-wide and persist: remove a tweak's entries when it stops or changes (Codex review). */
+let menuQueue: Promise<unknown> = Promise.resolve();
+/** The shared menu map is read-modified-written one change at a time (Codex review). */
+function menusLocked<T>(fn: () => Promise<T>): Promise<T> {
+  const run = menuQueue.then(fn, fn);
+  menuQueue = run.catch(() => {});
+  return run;
+}
+
+const MENU_REFS_KEY = "riff.menuRefs";
+type MenuRefs = Record<string, string[]>; // menu id → "<tab>:<frame>" of each page that registered it
+
+/** Drop a tab's use of menus; a menu no tab uses any more is removed from the browser (Codex review). */
+async function releaseMenuRefs(match: (id: string, ref: string) => boolean): Promise<void> {
+  const refs = ((await chrome.storage.session.get(MENU_REFS_KEY))[MENU_REFS_KEY] ?? {}) as MenuRefs;
+  const menus = ((await chrome.storage.local.get(MENUS_KEY))[MENUS_KEY] ?? {}) as MenuMap;
+  let changed = false;
+  for (const [id, tabs] of Object.entries(refs)) {
+    const left = tabs.filter((t) => !match(id, t));
+    if (left.length === tabs.length) continue;
+    changed = true;
+    if (left.length) refs[id] = left;
+    else {
+      delete refs[id];
+      await chrome.contextMenus.remove(id).catch(() => {});
+      for (const [tweakId, ids] of Object.entries(menus)) menus[tweakId] = ids.filter((x) => x !== id);
+    }
+  }
+  if (!changed) return;
+  await chrome.storage.session.set({ [MENU_REFS_KEY]: refs });
+  await chrome.storage.local.set({ [MENUS_KEY]: menus });
+}
+
+/** A tab navigated or closed: its pages' menus are released (the tweak re-adds them on the next page). */
+export function clearTabMenus(tabId: number): Promise<void> {
+  return menusLocked(() => releaseMenuRefs((_id, ref) => ref.startsWith(`${tabId}:`)));
+}
+
+export function clearMenus(tweakId: string): Promise<void> {
+  return menusLocked(async () => {
+    const map = ((await chrome.storage.local.get(MENUS_KEY))[MENUS_KEY] ?? {}) as MenuMap;
+    for (const id of map[tweakId] ?? []) await chrome.contextMenus.remove(id).catch(() => {});
+    delete map[tweakId];
+    await chrome.storage.local.set({ [MENUS_KEY]: map });
+    const refs = ((await chrome.storage.session.get(MENU_REFS_KEY))[MENU_REFS_KEY] ?? {}) as MenuRefs;
+    for (const id of Object.keys(refs)) if (id.startsWith(`riff|${tweakId}|`)) delete refs[id];
+    await chrome.storage.session.set({ [MENU_REFS_KEY]: refs });
+  });
+}
+
 export function onMenuClicked(info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab): void {
   const id = String(info.menuItemId);
   if (!id.startsWith("riff|")) return;
   const [, tweakId, ...rest] = id.split("|");
-  push(nsOf(tweakId!, false), { kind: "menu", id: rest.join("|"), text: info.selectionText, url: info.linkUrl ?? info.srcUrl ?? info.pageUrl }, (p) => p.tabId === tab?.id);
+  // Only the frame the menu was opened in (Codex review: all frames of an allFrames tweak fired).
+  push(nsOf(tweakId!, false), { kind: "menu", id: rest.join("|"), text: info.selectionText, url: info.linkUrl ?? info.srcUrl ?? info.pageUrl }, (p) => p.tabId === tab?.id && (info.frameId === undefined || p.frameId === undefined || p.frameId === info.frameId));
 }
 
 export function onNotificationClicked(notificationId: string): void {
   if (!notificationId.startsWith("riff|")) return;
   const [, tweakId, tabId, ...rest] = notificationId.split("|");
-  push(nsOf(tweakId!, false), { kind: "notify", id: rest.join("|") }, (p) => String(p.tabId) === tabId);
-  const t = Number(tabId);
-  if (Number.isFinite(t))
+  // Background runs have no tab: "" in the id, undefined on their port (Codex review).
+  const wanted = tabId ? Number(tabId) : undefined;
+  push(nsOf(tweakId!, false), { kind: "notify", id: rest.join("|") }, (p) => p.tabId === wanted);
+  const t = wanted;
+  if (t !== undefined && Number.isFinite(t))
     void chrome.tabs
       .update(t, { active: true })
       .then(async (tab) => {
@@ -421,7 +625,7 @@ export function onNotificationClicked(notificationId: string): void {
 function urlForTabs(c: Caller, raw: string): string {
   const u = new URL(String(raw), c.url ?? undefined);
   if (u.protocol !== "https:" && u.protocol !== "http:") throw new Error("tabs: only http(s) pages");
-  const ok = (c.url && sameSite(u.href, c.url)) || (c.manifest.connects ?? []).includes(u.origin) || [...c.manifest.matches, ...(c.manifest.parts ?? []).flatMap((p) => p.matches)].some((p) => matchesUrl(p, u.href));
+  const ok = sameSite(c, u.href) || (c.manifest.connects ?? []).includes(u.origin);
   if (!ok) throw new Error(`tabs: ${u.origin} is outside this tweak's sites and connects`);
   return u.href;
 }
@@ -442,8 +646,8 @@ async function stateCall(c: Caller, op: "state.read" | "state.find", a: { id?: s
   else if (a.id) {
     const spec = (c.manifest.state ?? []).find((s) => s.id === a.id);
     if (!spec) throw new Error(`state.read: unknown state "${a.id}"; manifest.state: ${(c.manifest.state ?? []).map((s) => s.id).join(", ") || "none"}`);
-    req = { op: "read", source: spec.source, target: spec.target, path: spec.path };
-  } else req = { op: "read", source: "component", target: "", marker: String(a.marker ?? ""), path: a.path };
+    req = { op: "read", source: spec.source, target: spec.target, path: spec.path, full: true };
+  } else req = { op: "read", source: "component", target: "", marker: String(a.marker ?? ""), path: a.path, full: true };
   return mainWorld(c, stateProbeSource(req));
 }
 
@@ -455,7 +659,7 @@ async function siteCall(c: Caller, a: { actionId: string; params?: { url?: strin
   const url = new URL(p.url ?? spec.url.replace(/\*/g, ""), c.url ?? undefined);
   for (const [k, v] of Object.entries(p.query ?? {})) url.searchParams.set(k, String(v));
   if (!globMatch(spec.url, url.href)) throw new Error(`site: ${url.href} doesn't match the declared ${spec.url}`);
-  if (c.url && !sameSite(url.href, c.url)) throw new Error("site: actions run on the page's own site only");
+  if (!sameSite(c, url.href)) throw new Error("site: actions run on this tweak's own sites only");
   const keys = Object.keys(p.body ?? {});
   const extra = keys.filter((k) => !(spec.bodyKeys ?? []).includes(k));
   if (extra.length) throw new Error(`site: body keys ${extra.join(", ")} aren't declared in bodyKeys`);
@@ -480,10 +684,16 @@ async function siteCall(c: Caller, a: { actionId: string; params?: { url?: strin
 // ── The dispatcher ──────────────────────────────────────────────────────────
 
 /** Ops the background host (no page) may use. */
-const BACKGROUND_OPS = new Set(["store.get", "store.set", "store.remove", "store.keys", "db.put", "db.get", "db.delete", "db.query", "db.clear", "channel.send", "net", "notify", "ask", "tabs.open", "image.fetch", "spy"]);
+const BACKGROUND_OPS = new Set(["store.get", "store.set", "store.remove", "store.keys", "store.watch", "db.put", "db.get", "db.delete", "db.query", "db.clear", "channel.send", "net", "notify", "ask", "tabs.open", "image.fetch", "spy"]);
+/** A tweak's own page also saves files and watches keys (it has a push port, unlike background.js). */
+const TWEAKPAGE_OPS = new Set([...BACKGROUND_OPS, "download", "store.watch"]);
 
-export async function handleCall(c: Caller, op: string, a: Record<string, any>, background = false): Promise<unknown> {
-  if (background && !BACKGROUND_OPS.has(op)) throw new Error(`${op} isn't available in background.js`);
+/** Where a call comes from: a site page (user-script world), background.js, or the tweak's own page. */
+export type CallContext = "page" | "background" | "tweakpage";
+
+export async function handleCall(c: Caller, op: string, a: Record<string, any>, context: CallContext = "page"): Promise<unknown> {
+  if (context === "background" && !BACKGROUND_OPS.has(op)) throw new Error(`${op} isn't available in background.js`);
+  if (context === "tweakpage" && !TWEAKPAGE_OPS.has(op)) throw new Error(`${op} isn't available on a tweak's page`);
   switch (op) {
     case "spy":
       if (!c.draft) throw new Error("spy is for drafts");
@@ -551,7 +761,8 @@ export async function handleCall(c: Caller, op: string, a: Record<string, any>, 
     }
     case "channel.send":
       need(c, "storage");
-      push(nsFor(c), { kind: "channel", message: a.message ?? null, url: c.url ?? "background" }, (p) => !(p.tabId === c.tabId && p.url === c.url));
+      // Never echo to the sender itself; say where it came from in plain terms.
+      push(nsFor(c), { kind: "channel", message: a.message ?? null, url: c.url ?? (c.endpoint?.startsWith("tweakpage:") ? "tweak page" : "background") }, (p) => p.endpoint !== c.endpoint);
       return null;
     case "net":
       return netCall(c, a as never);
@@ -562,24 +773,33 @@ export async function handleCall(c: Caller, op: string, a: Record<string, any>, 
       const u = new URL(src, c.url ?? undefined);
       const allowed = (c.url && u.origin === siteOf(c.url)) || (c.manifest.connects ?? []).includes(u.origin);
       // Favicons of the page's own site come through Chrome's favicon cache (no request).
-      if (c.url && sameSite(u.href, c.url) && /favicon|\.ico($|\?)|icon/i.test(u.pathname)) {
+      // Chrome's favicon cache only for the page's own icon (the runtime says when it asked for it),
+      // never for other same-site images whose path happens to contain "icon" (Codex review).
+      if (c.url && a.favicon === true && sameSite(c, u.href)) {
         const fav = await fetch(chrome.runtime.getURL(`/_favicon/?pageUrl=${encodeURIComponent(c.url)}&size=64`)).catch(() => undefined);
-        if (fav?.ok) return blobToDataUrl(await fav.blob());
+        if (fav?.ok) return bytesToDataUrl(await readLimited(fav, MAX_BODY, 10_000), fav.headers.get("content-type") ?? "image/png");
       }
       if (!allowed) throw new Error(`image.load: ${u.origin} is not the page's origin or in manifest.connects`);
-      const r = await fetch(u.href, { credentials: "omit" });
+      const r = await fetch(u.href, { credentials: "omit", redirect: "error" });
       if (!r.ok) throw new Error(`image.load: ${r.status}`);
-      const blob = await r.blob();
-      if (!blob.type.startsWith("image/")) throw new Error("image.load: not an image");
-      return blobToDataUrl(blob);
+      // Bounded in size and time before anything is buffered (Codex review).
+      const type = r.headers.get("content-type") ?? "";
+      if (!type.startsWith("image/")) throw new Error("image.load: not an image");
+      return bytesToDataUrl(await readLimited(r, MAX_BODY, 20_000), type);
     }
     case "download": {
       need(c, "download");
-      const url = String(a.url);
+      let url = String(a.url);
       if (!url.startsWith("data:")) {
         const u = new URL(url, c.url ?? undefined);
-        const ok = (c.url && sameSite(u.href, c.url)) || (c.manifest.connects ?? []).includes(u.origin);
+        const ok = sameSite(c, u.href) || (c.manifest.connects ?? []).includes(u.origin);
         if (!ok) throw new Error("download: the URL must be on the page's site, a connects origin, or data");
+        if (c.draft) return void spy(c, "download", { filename: a.filename, url: u.href });
+        // Riff fetches it itself, never following redirects (Codex review: Chrome's downloader would
+        // follow one to any origin): the page's own site with its cookies, connects origins without.
+        url = sameSite(c, u.href) && c.tabId !== undefined
+          ? String((await pageFetch(c, u.href, { method: "GET", headers: {} }, "dataUrl", MAX_DOWNLOAD)).body)
+          : bytesToDataUrl(await readLimited(await fetch(u.href, { credentials: "omit", redirect: "error" }), MAX_DOWNLOAD, 60_000), "");
       }
       if (c.draft) return void spy(c, "download", { filename: a.filename, bytes: url.length });
       await chrome.downloads.download({ url, filename: String(a.filename), saveAs: false, conflictAction: "uniquify" });
@@ -611,12 +831,32 @@ export async function handleCall(c: Caller, op: string, a: Record<string, any>, 
       if (c.draft) return void spy(c, "menu.add", { label: a.label, on: a.on });
       const patterns = [...c.manifest.matches, ...(c.manifest.parts ?? []).flatMap((p) => p.matches)];
       const id = `riff|${c.tweakId}|${String(a.id)}`;
+      await menusLocked(async () => {
+        const menus = ((await chrome.storage.local.get(MENUS_KEY))[MENUS_KEY] ?? {}) as MenuMap;
+        if (!(menus[c.tweakId] ?? []).includes(id)) {
+          menus[c.tweakId] = [...(menus[c.tweakId] ?? []), id].slice(-50);
+          await chrome.storage.local.set({ [MENUS_KEY]: menus });
+        }
+        if (c.tabId !== undefined) {
+          const refs = ((await chrome.storage.session.get(MENU_REFS_KEY))[MENU_REFS_KEY] ?? {}) as MenuRefs;
+          // One reference per frame (Codex review): one frame's disposer can't remove another's menu.
+          refs[id] = [...new Set([...(refs[id] ?? []), `${c.tabId}:${c.frameId ?? 0}`])];
+          await chrome.storage.session.set({ [MENU_REFS_KEY]: refs });
+        }
+      });
       await new Promise<void>((resolve) => {
         chrome.contextMenus.create({ id, title: String(a.label), contexts: [MENU_CONTEXTS[String(a.on)] ?? ("page" as chrome.contextMenus.ContextType)], documentUrlPatterns: patterns }, () => {
           void chrome.runtime.lastError; // duplicate ids are fine: it already exists
           resolve();
         });
       });
+      return null;
+    }
+    case "menu.remove": {
+      need(c, "menu");
+      if (c.draft) return void spy(c, "menu.remove", { id: a.id });
+      const id = `riff|${c.tweakId}|${String(a.id)}`;
+      await menusLocked(() => releaseMenuRefs((mid, ref) => mid === id && ref === `${c.tabId}:${c.frameId ?? 0}`));
       return null;
     }
     case "ask":

@@ -30,6 +30,58 @@ export function ensureLockdown(): void {
   locked = true;
 }
 
+/**
+ * Freeze what a compartment is given (Codex review: lockdown freezes the JS intrinsics, not web
+ * APIs like URL, so a tweak could redefine URL.prototype.origin and fool the runtime's own origin
+ * checks, which use the same URL). harden() freezes the value and everything reachable from it;
+ * these are this world's own copies, so the page is unaffected.
+ */
+const HOST_PROTOTYPES = ["EventTarget", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", "WritableStream", "TransformStream", "Blob", "File", "URL", "URLSearchParams", "TextEncoder", "TextDecoder"];
+
+export function hardenAll<T extends Record<string, unknown>>(values: T): T {
+  ensureLockdown();
+  const h = (globalThis as { harden?: (x: unknown) => unknown }).harden;
+  // Prototypes a tweak can reach through what it's given, and that the runtime itself uses on raw
+  // objects (Codex review: AbortController's signal led to EventTarget.prototype; replacing
+  // addEventListener there handed tweak code the raw nodes the runtime listens on).
+  if (h) for (const name of HOST_PROTOTYPES) {
+    const proto = (globalThis as unknown as Record<string, { prototype?: unknown } | undefined>)[name]?.prototype;
+    if (proto) h(proto);
+  }
+  for (const v of Object.values(values)) {
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) continue;
+    if (h) h(v);
+    else {
+      // Unit tests (no SES): freeze one level deep, constructor and prototype.
+      Object.freeze(v);
+      const proto = (v as { prototype?: unknown }).prototype;
+      if (proto && typeof proto === "object") Object.freeze(proto);
+    }
+  }
+  return values;
+}
+
+/** The safe web helpers every sandbox host endows (page runtime, background, tweak pages, hooks.js), hardened. */
+export function safeWebGlobals(): Record<string, unknown> {
+  const g = globalThis as any;
+  return hardenAll({
+    Date: g.Date,
+    Math: g.Math,
+    // Not provided inside SES compartments (Codex review: new Intl.NumberFormat() threw).
+    Intl: g.Intl,
+    WeakRef: g.WeakRef,
+    URL: g.URL,
+    URLSearchParams: g.URLSearchParams,
+    TextEncoder: g.TextEncoder,
+    TextDecoder: g.TextDecoder,
+    structuredClone: g.structuredClone,
+    Blob: g.Blob,
+    atob: g.atob,
+    btoa: g.btoa,
+    crypto: Object.freeze({ randomUUID: () => g.crypto.randomUUID(), getRandomValues: <T extends ArrayBufferView>(a: T) => g.crypto.getRandomValues(a) }),
+  });
+}
+
 export interface EvaluateOptions {
   /** Unit tests only: run without SES (never in the extension). */
   allowWithoutSes?: boolean;

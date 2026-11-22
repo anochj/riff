@@ -12,7 +12,7 @@ import { recordHealth, tweakHealth } from "./health.ts";
 import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
 import { deleteTweak, draftJobFor, exportBundle, fingerprintsFor, installDraft, installedHasCapability, listTweaks, purgeTrash, reregisterAll, resolveToken, restoreTweak, restoreVersion, setEnabled, trashed, undo, versionsOf } from "./tweaks.ts";
 import { WORLD_CSP } from "./registry.ts";
-import { acceptPort, callerFor, clearBlockRules, handleCall, onMenuClicked, onNotificationClicked, settingsFor } from "./tweak-ops.ts";
+import { acceptBackgroundPort, acceptPort, acceptTweakPagePort, callerFor, clearTabBlockRules, clearTabMenus, handleCall, onMenuClicked, onNotificationClicked, settingsFor } from "./tweak-ops.ts";
 import { v2Handlers } from "./v2-rpc.ts";
 import { onScheduleAlarm, syncSchedules } from "./schedules.ts";
 import { listModels, type ListedModel } from "../auth/openai.ts";
@@ -216,9 +216,7 @@ serve({
 
   ...pageHandlers,
   "tweaks.install": async ({ jobId, raw, draftHash, reason }) => {
-    const r = await installDraft(jobId, raw, draftHash, reason);
-    await syncSchedules().catch(() => {});
-    return r;
+    return installDraft(jobId, raw, draftHash, reason);
   },
   "tweaks.list": async ({ url }) => ({ tweaks: await listTweaks(url) }),
   "tweaks.setEnabled": async ({ id, enabled }) => {
@@ -226,8 +224,6 @@ serve({
     // cancelled when it gets there (Codex review). Then setEnabled waits out any install in progress.
     if (!enabled) await onToggledByPerson(id, false);
     await setEnabled(id, enabled);
-    if (!enabled) await clearBlockRules(id);
-    await syncSchedules();
     if (enabled) await onToggledByPerson(id, true);
     return {};
   },
@@ -248,8 +244,6 @@ serve({
     if (job?.tweakId === id) await cancelJob(job.id, "stopped: you deleted the tweak");
     await onToggledByPerson(id, false);
     await deleteTweak(id);
-    await clearBlockRules(id);
-    await syncSchedules();
     return {};
   },
   "tweaks.trash": async () => ({ tweaks: await trashed() }),
@@ -286,6 +280,18 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.runtime.onUserScriptConnect.addListener(acceptPort);
+chrome.runtime.onConnect.addListener(acceptTweakPagePort);
+chrome.runtime.onConnect.addListener(acceptBackgroundPort);
+// Blocking rules live with the page that asked for them.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void clearTabBlockRules(tabId).catch(() => {});
+  void clearTabMenus(tabId).catch(() => {});
+});
+chrome.webNavigation.onCommitted.addListener((d) => {
+  if (d.frameId !== 0) return;
+  void clearTabBlockRules(d.tabId).catch(() => {});
+  void clearTabMenus(d.tabId).catch(() => {});
+});
 chrome.contextMenus?.onClicked.addListener(onMenuClicked);
 chrome.notifications.onClicked.addListener(onNotificationClicked);
 chrome.alarms.onAlarm.addListener((alarm) => void onScheduleAlarm(alarm, ensureAgentHost).catch((err) => console.warn("[riff] schedule failed", err)));

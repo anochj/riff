@@ -9,8 +9,8 @@ import { disclosures } from "../shared/manifest.ts";
 import type { RpcHandlers } from "../shared/rpc.ts";
 import { stateProbeSource, type StateRequest } from "../shared/state-probe.ts";
 import { approveForJob, jobRecord } from "./jobs.ts";
-import { pageFor } from "./pages.ts";
-import { callerFor, handleCall, saveSettings, settingsFor } from "./tweak-ops.ts";
+import { pageFor, refreshPartAccess } from "./pages.ts";
+import { callerFor, handleCall, readLimited, saveSettings, settingsFor } from "./tweak-ops.ts";
 import { db, tokenFor } from "./tweaks.ts";
 
 const MAX_FETCH = 400_000;
@@ -74,6 +74,7 @@ export const v2Handlers: Pick<
 > = {
   "jobs.approve": async ({ jobId, approval }) => {
     await approveForJob(jobId, { ...approval, approvedAt: Date.now() });
+    await refreshPartAccess(jobId);
     return {};
   },
   "page.network": async ({ jobId, since, filter }) => {
@@ -134,10 +135,14 @@ export const v2Handlers: Pick<
     if (!job || job.status !== "running") throw new Error("no running job with that id");
     const u = new URL(url);
     if (u.protocol !== "https:" && u.protocol !== "http:") throw new Error("web_fetch: http(s) only");
-    const res = await fetch(u.href, { credentials: "omit", redirect: "follow", headers: { accept: "text/html,application/json,text/plain;q=0.9,*/*;q=0.5" } });
+    // No redirects (Codex review: an open redirect skipped the domain approval). Fetch the final URL.
+    const res = await fetch(u.href, { credentials: "omit", redirect: "error", headers: { accept: "text/html,application/json,text/plain;q=0.9,*/*;q=0.5" } }).catch((err: unknown) => {
+      throw new Error(`${u.host} couldn't be read, or it redirected (redirects aren't followed; use the final URL): ${err instanceof Error ? err.message : String(err)}`);
+    });
     const type = res.headers.get("content-type") ?? "";
     if (!/text|json|xml|javascript/i.test(type)) return { status: res.status, type, text: `(${type || "binary"} content, not shown)` };
-    const raw = (await res.text()).slice(0, MAX_FETCH);
+    // Bounded and time-limited (Codex review: whole bodies were buffered; streams never ended).
+    const raw = new TextDecoder().decode(await readLimited(res, MAX_FETCH * 4, 20_000, true)).slice(0, MAX_FETCH);
     return { status: res.status, type, text: /html/i.test(type) ? readable(raw) : raw };
   },
   "tweaks.settings": async ({ id }) => {
@@ -149,7 +154,8 @@ export const v2Handlers: Pick<
       values: await settingsFor(id, t.manifest.settings),
       disclosures: disclosures(t.manifest),
       hasPage: Boolean(v?.extras?.page),
-      origins: (t.manifest.connects ?? []).filter((c) => c !== "self"),
+      // Host patterns Chrome must grant: connects origins and the extra sites' match patterns.
+      origins: [...new Set([...(t.manifest.connects ?? []).filter((c) => c !== "self").map((c) => `${c}/*`), ...(t.manifest.parts ?? []).flatMap((p) => p.matches)])],
     };
   },
   "tweaks.saveSettings": async ({ id, values }) => {
@@ -161,7 +167,7 @@ export const v2Handlers: Pick<
   "tweaks.allowOrigins": async ({ id }) => {
     const t = await (await db()).get<TweakRecord>("tweaks", id);
     if (!t) throw new Error("no such tweak");
-    const origins = (t.manifest.connects ?? []).filter((c) => c !== "self").map((c) => `${c}/*`);
+    const origins = [...new Set([...(t.manifest.connects ?? []).filter((c) => c !== "self").map((c) => `${c}/*`), ...(t.manifest.parts ?? []).flatMap((p) => p.matches)])];
     if (!origins.length) return { granted: true };
     // Must be called from the panel with a user gesture.
     return { granted: await chrome.permissions.request({ origins }) };
@@ -178,9 +184,11 @@ export const v2Handlers: Pick<
   "tweakpage.call": async ({ tweakId, op, args }, sender) => {
     const page = chrome.runtime.getURL("tweakpage.html");
     if (!sender.url?.startsWith(page) || new URL(sender.url).searchParams.get("id") !== tweakId) throw new Error("calls come from the tweak's own page only");
-    const c = await callerFor(await tokenFor(tweakId), undefined);
-    if (!c) throw new Error("unknown tweak");
-    return { value: await handleCall(c, op, args ?? {}, true) };
+    const found = await callerFor(await tokenFor(tweakId), undefined);
+    if (!found) throw new Error("unknown tweak");
+    // The page's tab (for notification clicks); no page URL, so "self" requests don't apply here.
+    const c = { ...found, tabId: sender.tab?.id, endpoint: `tweakpage:${sender.tab?.id}` };
+    return { value: await handleCall(c, op, args ?? {}, "tweakpage") };
   },
   "tweaks.openPage": async ({ id }) => {
     await chrome.tabs.create({ url: chrome.runtime.getURL(`tweakpage.html?id=${encodeURIComponent(id)}`) });
@@ -199,6 +207,6 @@ export const v2Handlers: Pick<
     if (sender.url !== chrome.runtime.getURL("offscreen.html")) throw new Error("background calls come from Riff's background host only");
     const c = await callerFor(token, undefined);
     if (!c || c.draft) throw new Error("unknown tweak");
-    return { value: await handleCall(c, op, args ?? {}, true) };
+    return { value: await handleCall(c, op, args ?? {}, "background") };
   },
 };

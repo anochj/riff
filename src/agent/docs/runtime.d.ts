@@ -4,7 +4,7 @@
  * Tweak code is modern JavaScript (classes, closures, a[k], async/await, timers) running in a
  * sandbox (SES Compartment). Its globals are exactly these functions, scoped by manifest
  * capabilities, plus the JS built-ins and URL, URLSearchParams, TextEncoder/Decoder,
- * structuredClone, Blob, AbortController, crypto.randomUUID, atob/btoa.
+ * structuredClone, Blob, crypto.randomUUID, atob/btoa.
  * There is no window, document, fetch or chrome below full access.
  * Functions marked [capability] need that capability in manifest.json.
  * Everything a tweak changes is undone automatically when it is turned off.
@@ -380,7 +380,7 @@ declare const image: {
 
 // ── Blocking [block] ────────────────────────────────────────────────────────
 
-/** Block (or redirect, https on the same site/connects) requests the tweak's sites make, by URL filter
+/** Block (or redirect, https on the same site/connects) requests this tab makes while the tweak's page is open, by URL filter
  *  (declarativeNetRequest syntax: "||ads.example.com^", "*\/track?*"). Removed when the tweak turns off. */
 declare function block(rules: { urlFilter: string; types?: ("script" | "image" | "xmlhttprequest" | "media" | "sub_frame" | "stylesheet" | "font" | "ping" | "other")[]; redirectTo?: string }[]): Disposer;
 
@@ -396,12 +396,15 @@ declare const state: {
   watch(id: string, fn: (value: unknown) => void, options?: { everyMs?: number }): Disposer;
 };
 /**
- * [page-hook] Events emitted by hooks.js. hooks.js runs in the site's own JavaScript at page start, with only:
+ * [page-hook] Events emitted by hooks.js. hooks.js runs in the tweak's own sandbox from page start; a fixed
+ * bridge in the site's page intercepts what it declares and asks it, synchronously, with copies of the data:
  *   hook.response(urlGlob, (json, url) => json)   rewrite JSON the site's fetch/XHR receives (return undefined to keep it)
- *   hook.wrap("path.to.fn", { before(args, self) { return false /* cancel *\/ | newArgs }, after(result, args) { return replacement } })
- *   hook.set("path.to.flag", value)               pin a value
- *   emit(name, data)                               → hook.on(name, fn) in tweak.js (data is untrusted, JSON only)
+ *   hook.wrap("path.to.fn", { before(args) { return false /* cancel *\/ | [newArg0, undefined /* keep *\/] }, after(result, args) { return replacement } })
+ *   hook.set("path.to.flag", value)               pin a string/number/boolean/null
+ *   emit(name, data)                               → hook.on(name, fn) in tweak.js (JSON data)
  *   log(...)
+ * Hook functions must be synchronous (no await). They see JSON copies: page objects and functions arrive as
+ * "[object]" / "[function]" placeholders, and what they return is copied as JSON.
  */
 declare const hook: { on(name: string, fn: (data: any) => void): Disposer };
 /** [site-actions] Call a manifest.siteActions entry through the page's own fetch (its cookies and origin).

@@ -137,6 +137,9 @@ test("v2: hooks.js sees only hook/emit/log and plain JS", () => {
 
 test("v2: extractSinks finds data sinks for the repair hold", async () => {
   const { extractSinks } = await import("../src/checker/index.ts");
-  expect(extractSinks(`document.querySelector("a").href = "x"; fetch("/y"); location.assign("z"); img.setAttribute("src", u); window[k];`)).toEqual(["call:fetch", "dynamic", "ref:fetch", "ref:location", "write:href", "write:src"]);
+  expect(extractSinks(`document.querySelector("a").href = "x"; fetch("/y"); location.assign("z"); img.setAttribute("src", u); window[k];`)).toEqual(["call:fetch", "dynamic", "ref:fetch", "ref:href", "ref:location", "write:href", "write:src"]);
+  expect(extractSinks(`const k = "sendBeacon"; navigator[k](u, d);`)).toEqual(["dynamic"]);
+  expect(extractSinks(`window.eval("x"); setTimeout("y", 1); setTimeout(() => {}, 1);`)).toEqual(["call:eval", "call:setTimeout(string)", "ref:eval"]);
+  expect(extractSinks(`const send = window.fetch; await send(u); const { sendBeacon } = navigator;`)).toEqual(["ref:fetch", "ref:sendBeacon"]);
   expect(extractSinks(`const a = 1; document.title = "ok";`)).toEqual([]);
 });

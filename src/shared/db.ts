@@ -27,6 +27,8 @@ export interface VersionRecord {
   tests: string;
   /** v2: parts, background, hooks, main, page and the source files (absent for v1 versions). */
   extras?: import("./rpc.ts").TweakExtras;
+  /** ask() instructions this version's code may use (its string literals). */
+  askInstructions?: string[];
   /** Why this version exists: "build", "refine", "repair", "promotion", "undo". */
   reason: string;
   /** For undo versions: the version whose files this one restores (undo walks back from there). */

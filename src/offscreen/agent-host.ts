@@ -87,7 +87,16 @@ function relay(jobId: string, event: AgentEvent): void {
 }
 
 /** Show the person Riff's question and wait for the reply (or a note, which counts as one). */
-function askPerson(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[]): Promise<string> {
+/** Questions are asked one at a time (Codex review: two at once lost the first answer slot). */
+let askQueue: Promise<unknown> = Promise.resolve();
+
+function askPerson(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[], origins?: string[]): Promise<string> {
+  const run = askQueue.then(() => askOne(slot, jobId, question, options, origins));
+  askQueue = run.catch(() => {});
+  return run;
+}
+
+function askOne(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[], origins?: string[]): Promise<string> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => settle("The person didn't answer within 10 minutes. Use your best judgment, and say which you chose."), ASK_TIMEOUT_MS);
     function settle(text: string) {
@@ -97,7 +106,7 @@ function askPerson(slot: NonNullable<typeof current>, jobId: string, question: s
     }
     const reply = (text: string) => settle(`The person answered: ${text}`);
     slot.answer = reply;
-    send(jobId, { kind: "ask", question, options });
+    send(jobId, { kind: "ask", question, options, ...(origins?.length ? { origins } : {}) });
   });
 }
 
@@ -135,7 +144,7 @@ async function runJob(job: StartJob): Promise<void> {
     },
     onPlan: (plan) => send(job.id, { kind: "plan", plan }),
     // Repairs run with nobody watching, so they never ask.
-    ask: job.kind === "repair" ? undefined : (question, options) => askPerson(slot, job.id, question, options),
+    ask: job.kind === "repair" ? undefined : (question, options, extra) => askPerson(slot, job.id, question, options, extra?.origins),
   });
   slot.agent = agent;
   try {

@@ -122,7 +122,7 @@ export interface RpcMethods {
   "jobs.cancel": { params: { jobId: string }; result: {} };
   "jobs.current": {
     params: {};
-    result: { job: { id: string; kind: string; request: string; tweakId: string; startedAt?: number; trail: TrailStep[]; ask?: { question: string; options: string[] } } | null };
+    result: { job: { id: string; kind: string; request: string; tweakId: string; startedAt?: number; trail: TrailStep[]; ask?: { question: string; options: string[]; origins?: string[] } } | null };
   };
 }
 

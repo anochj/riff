@@ -99,7 +99,7 @@ export const ALLOWED_BUILTINS = [
   "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
   "undefined", "NaN", "Infinity", "globalThis", "harden",
   // Safe web helpers (endowed by the runtime).
-  "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "structuredClone", "Blob", "AbortController", "crypto", "atob", "btoa",
+  "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "structuredClone", "Blob", "crypto", "atob", "btoa",
 ] as const;
 
 /** Extra globals a full-access tweak gets (raw DOM; the world CSP still blocks the world's own network). */

@@ -8,7 +8,8 @@
  */
 
 export type StateRequest =
-  | { op: "read"; source: "global" | "component" | "redux" | "json-script"; target: string; path?: string; marker?: string }
+  /** `full`: the exact data (runtime state.read), not the bounded preview the inspection tools use. */
+  | { op: "read"; source: "global" | "component" | "redux" | "json-script"; target: string; path?: string; marker?: string; full?: boolean }
   | { op: "find"; marker?: string; selector?: string }
   | { op: "overview" }
   | { op: "search"; value: string };
@@ -60,6 +61,45 @@ export function stateProbe(req: any): unknown {
     }
     return out;
   };
+  /**
+   * Exact data for runtime reads (Codex review: previews truncated lists and strings). Functions and
+   * elements become null, cycles "[circular]"; too much data is an error, never a silent cut.
+   */
+  const exact = (v: any): any => {
+    let budget = 200_000;
+    const go = (x: any, depth: number, stack: Set<object>): any => {
+      if (--budget < 0) throw new Error("this state is too large to read whole; read a narrower path");
+      if (x === null || x === undefined) return null;
+      const t = typeof x;
+      if (t === "string" || t === "number" || t === "boolean") return x;
+      if (t === "bigint") return String(x);
+      if (t !== "object" || (typeof Node !== "undefined" && x instanceof Node)) return null;
+      if (stack.has(x)) return "[circular]";
+      if (depth > 40) throw new Error("this state is nested too deeply; read a narrower path");
+      if (x instanceof Date) return x.toISOString();
+      stack.add(x);
+      try {
+        if (Array.isArray(x)) return x.map((y) => go(y, depth + 1, stack));
+        if (x instanceof Map) return Object.fromEntries([...x.entries()].map(([k, y]) => [String(k), go(y, depth + 1, stack)]));
+        if (x instanceof Set) return [...x].map((y) => go(y, depth + 1, stack));
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(x)) {
+          if (k.startsWith("__react") || k === "_owner" || k === "$$typeof") continue;
+          try {
+            out[k] = go(x[k], depth + 1, stack);
+          } catch (err) {
+            if (String((err as Error)?.message).startsWith("this state")) throw err;
+            out[k] = null;
+          }
+        }
+        return out;
+      } finally {
+        stack.delete(x);
+      }
+    };
+    return go(v, 0, new Set());
+  };
+  const out = (v: any) => (req.full ? exact(v) : clone(v));
   const shape = (v: any, depth = 0): any => {
     if (v === null || v === undefined) return "null";
     if (Array.isArray(v)) return depth > 2 ? "array" : [`array(${v.length})`, v.length ? shape(v[0], depth + 1) : "empty"];
@@ -82,9 +122,16 @@ export function stateProbe(req: any): unknown {
   };
 
   // ── React ──
+  /** The DOM-attached fiber may be the alternate (work-in-progress) copy: use the committed one (Codex review). */
+  const committed = (f: any) => {
+    if (!f?.alternate) return f;
+    let top = f;
+    for (let i = 0; top.return && i < 10_000; i++) top = top.return;
+    return top.tag === 3 && top.stateNode && top.stateNode.current !== top ? f.alternate : f;
+  };
   const fiberOf = (el: any) => {
     if (!el) return undefined;
-    for (const k of Object.keys(el)) if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) return el[k];
+    for (const k of Object.keys(el)) if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) return committed(el[k]);
     return undefined;
   };
   const isComponent = (f: any) => f && (f.tag === 0 || f.tag === 1 || f.tag === 11 || f.tag === 14 || f.tag === 15) && f.type;
@@ -130,7 +177,8 @@ export function stateProbe(req: any): unknown {
     for (const r of roots) {
       const container = r as any;
       const rootKey = Object.keys(container).find((k) => k.startsWith("__reactContainer$"));
-      let f = rootKey ? container[rootKey] : fiberOf(container);
+      // The committed root (Codex review: createRoot's container may point at the pre-commit fiber).
+      let f = rootKey ? committed(container[rootKey]) : fiberOf(container);
       let steps = 0;
       const stack = f ? [f] : [];
       while (stack.length && steps++ < 4000) {
@@ -181,15 +229,15 @@ export function stateProbe(req: any): unknown {
         }
         const f = comps[idx];
         if (!f) return { found: false };
-        return { found: true, value: clone(walk(reactView(f), segs.join("."))) };
+        return { found: true, value: out(walk(reactView(f), segs.join("."))) };
       }
       const v = vueOf(el);
       if (!v) return { found: false, reason: "no React or Vue component on that element" };
-      return { found: true, value: clone(walk(v, req.path)) };
+      return { found: true, value: out(walk(v, req.path)) };
     }
     if (req.source !== "component") {
       const value = walk(base, req.path);
-      return value === undefined ? { found: false } : { found: true, value: clone(value) };
+      return value === undefined ? { found: false } : { found: true, value: out(value) };
     }
   }
   if (req.op === "find") {

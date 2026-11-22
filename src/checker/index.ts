@@ -30,7 +30,7 @@ export interface CheckIssue {
 export interface CheckOptions {
   capabilities: readonly Capability[];
   /** "tweak" for tweak.js and its modules; "probe" for read-only eval_in_page snippets; "tests" for tests.js; "hooks" for hooks.js (MAIN world). */
-  mode?: "tweak" | "probe" | "tests" | "hooks";
+  mode?: "tweak" | "probe" | "tests" | "hooks" | "page";
 }
 
 const PREFIX = '(async function __riffBody() {"use strict";\n';
@@ -38,8 +38,18 @@ const SUFFIX = "\n})";
 const BANNED = new Set<string>(BANNED_PROPERTIES);
 const OBJECT_MEMBERS = new Set<string>(OBJECT_ALLOWED_MEMBERS);
 
-/** What hooks.js functions may reference: their arguments, plain JS, and the hook helpers. */
-const HOOKS_GLOBALS = ["hook", "emit", "log", "JSON", "Math", "Date", "Number", "String", "Boolean", "Array", "Object", "Map", "Set", "RegExp", "Promise", "Error", "URL", "URLSearchParams", "undefined", "NaN", "Infinity", "parseInt", "parseFloat", "isNaN", "isFinite"] as const;
+/** hooks.js runtime names (besides the JS built-ins): see src/runtime/hooks-sandbox.ts. */
+const HOOKS_GLOBALS = ["hook", "emit", "log", "console"] as const;
+
+/**
+ * page/index.js (src/tweakpage/frame.ts): its own UI on its own document, plus the data/outward APIs.
+ * No anchors, page, input on a site, media, hooks or state.
+ */
+const PAGE_RUNTIME = new Set([
+  "$", "$$", "each", "el", "html", "layer", "ui", "view", "parse", "libs", "settings", "log", "console",
+  "wait", "every", "debounce", "throttle", "at", "idle", "setTimeout", "setInterval", "clearTimeout", "clearInterval",
+  "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask", "store", "db", "channel", "net", "notify", "ask", "tabs", "clipboard", "download",
+]);
 
 type AnyNode = Node & Record<string, any>;
 
@@ -59,8 +69,15 @@ function parseCode(code: string, mode: NonNullable<CheckOptions["mode"]>): { ast
 
 export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[] {
   const mode = options.mode ?? "tweak";
-  const strict = mode === "tests"; // v1 rules: no SES in the harness
+  // v1 rules where there is no SES: the test harness only. hooks.js runs in the tweak's SES sandbox
+  // (the page-world bridge runs no tweak code), so ordinary JS is fine there too.
+  const strict = mode === "tests";
   const caps = normalizeCapabilities(options.capabilities);
+  // A tweak's own page may always build UI on itself (as frame.ts grants).
+  if (mode === "page") {
+    caps.add("dom.write");
+    caps.add("input");
+  }
   const issues: CheckIssue[] = [];
   const parsed = parseCode(code, mode);
   if ("message" in parsed) return [parsed];
@@ -142,12 +159,13 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
     for (const [name, info] of Object.entries(RUNTIME_FUNCTIONS) as [RuntimeFunctionName, (typeof RUNTIME_FUNCTIONS)[RuntimeFunctionName]][]) {
       if (mode === "tests") runtimeDenied.set(name, "is a runtime function; tests use the page/anchor/tweak helpers from the test context");
       else if (mode === "probe" && !info.probe) runtimeDenied.set(name, "not available in read-only probes");
+      else if (mode === "page" && !PAGE_RUNTIME.has(name)) runtimeDenied.set(name, "is not available on a tweak's page (it isn't the site)");
       else if (info.capability && !caps.has(info.capability)) runtimeDenied.set(name, `requires the "${info.capability}" capability`);
       else runtimeAllowed.add(name);
     }
   }
   const builtins = new Set<string>(
-    mode === "tests" ? [...TESTS_BUILTINS, "test", "expect", "mock"] : mode === "hooks" ? HOOKS_GLOBALS : [...ALLOWED_BUILTINS, ...(caps.has("full-access") && mode === "tweak" ? FULL_ACCESS_GLOBALS : [])],
+    mode === "tests" ? [...TESTS_BUILTINS, "test", "expect", "mock"] : mode === "hooks" ? [...ALLOWED_BUILTINS, ...HOOKS_GLOBALS] : [...ALLOWED_BUILTINS, ...(mode === "page" ? ["root", "setTitle"] : []), ...(caps.has("full-access") && mode === "tweak" ? FULL_ACCESS_GLOBALS : [])],
   );
   const known = [...allDeclared, ...runtimeAllowed, ...builtins];
   const fullAccessHint = new Set<string>(mode === "tweak" ? FULL_ACCESS_GLOBALS : []);
@@ -209,7 +227,7 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
         return at(node, "debugger statements are not allowed");
       case "ImportDeclaration": {
         const src = String(node.source.value);
-        if (mode !== "tweak") return at(node, "imports are only allowed in tweak files");
+        if (mode !== "tweak" && mode !== "page") return at(node, "imports are only allowed in tweak files");
         if (!/^\.\/lib\/[A-Za-z0-9_-]+\.js$/.test(src) && !src.startsWith("riff:")) at(node.source, `import from "./lib/<name>.js" or "riff:<lib>", not ${JSON.stringify(src)}`);
         if (src.startsWith("riff:") && !(LIBS as readonly string[]).includes(src.slice(5))) at(node.source, `unknown lib ${src}; available: ${LIBS.map((l) => `riff:${l}`).join(", ")}`);
         return;
@@ -250,11 +268,37 @@ export function checkTweakCode(code: string, options: CheckOptions): CheckIssue[
   return dedupe(issues);
 }
 
+/**
+ * Every string literal (and expression-free template) in a source: ask() may only use one of these as
+ * its instruction, enforced by the service worker (Codex review: aliasing `const q = ask` got past
+ * the direct-call lint, letting page text become the task).
+ */
+export function stringLiterals(code: string): string[] {
+  let ast: AnyNode;
+  try {
+    ast = parse(code, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }) as AnyNode;
+  } catch {
+    return [];
+  }
+  const out = new Set<string>();
+  fullAncestor(ast, (node: AnyNode) => {
+    // Any length: ask("Spam?", …) is a valid instruction (Codex review).
+    if (node.type === "Literal" && typeof node.value === "string") out.add(node.value);
+    else if (node.type === "TemplateLiteral" && node.expressions.length === 0) {
+      const v = node.quasis[0]?.value?.cooked;
+      if (typeof v === "string") out.add(v);
+    }
+  });
+  return [...out];
+}
+
 // ── Sinks (docs/RUNTIME_EXPANSION.md §9.3) ──────────────────────────────────
 
 const SINK_CALLS = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "open", "submit", "requestSubmit", "postMessage", "insertAdjacentHTML", "write", "writeln", "dispatchEvent", "importScripts", "setHTMLUnsafe"]);
 const SINK_PROPS = new Set(["src", "srcset", "href", "action", "formAction", "srcdoc", "innerHTML", "outerHTML", "data", "poster", "location"]);
-const SINK_NAMES = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "location", "open"]);
+const SINK_NAMES = new Set(["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "location", "open", "eval", "Function"]);
+const CODE_EVAL = new Set(["eval", "Function", "execScript", "importScripts"]);
+const STRING_TIMERS = new Set(["setTimeout", "setInterval", "setImmediate"]);
 
 /**
  * The data sinks a piece of code uses: network and navigation calls, URL/HTML property writes,
@@ -277,6 +321,14 @@ export function extractSinks(code: string): string[] {
         const c = node.callee as AnyNode;
         const name = c.type === "Identifier" ? c.name : c.type === "MemberExpression" && !c.computed ? c.property.name : undefined;
         if (name && SINK_CALLS.has(name)) out.add(`call:${name}`);
+        // Evaluating code can do anything a sink can (Codex review: window.eval('fetch(…)')).
+        if (name && CODE_EVAL.has(name)) out.add(`call:${name}`);
+        // Timers are only code evaluation when the first argument isn't a function.
+        if (name && STRING_TIMERS.has(name)) {
+          const first = node.arguments[0] as AnyNode | undefined;
+          if (first && first.type !== "ArrowFunctionExpression" && first.type !== "FunctionExpression" && first.type !== "Identifier" && first.type !== "MemberExpression") out.add(`call:${name}(string)`);
+          if (first && (first.type === "Identifier" || first.type === "MemberExpression")) out.add("dynamic");
+        }
         return;
       }
       case "AssignmentExpression": {
@@ -290,8 +342,21 @@ export function extractSinks(code: string): string[] {
       case "Identifier":
         if (SINK_NAMES.has(node.name) && !(parent?.type === "MemberExpression" && parent.property === node && !parent.computed) && !(parent?.type === "Property" && parent.key === node)) out.add(`ref:${node.name}`);
         return;
-      case "MemberExpression":
-        if (node.computed && node.property.type !== "Literal" && node.object.type === "Identifier" && ["window", "document", "globalThis", "self"].includes(node.object.name)) out.add("dynamic");
+      case "MemberExpression": {
+        // Any obj[key] with a computed key could name a sink (Codex review: navigator[k](url, data)),
+        // so it counts; a repair that adds the first one is held.
+        if (node.computed && node.property.type !== "Literal") out.add("dynamic");
+        // An aliased sink is still a sink (Codex review: `const send = window.fetch; send(url)`).
+        const name = node.computed ? (node.property.type === "Literal" ? String(node.property.value) : undefined) : node.property.name;
+        if (name && (SINK_CALLS.has(name) || SINK_NAMES.has(name) || SINK_PROPS.has(name))) out.add(`ref:${name}`);
+        return;
+      }
+      case "ObjectPattern":
+        for (const p of node.properties as AnyNode[]) {
+          const k = p.type === "Property" ? (p.computed ? (p.key.type === "Literal" ? String(p.key.value) : undefined) : (p.key.name ?? p.key.value)) : undefined;
+          if (k && (SINK_CALLS.has(k) || SINK_NAMES.has(k) || SINK_PROPS.has(k))) out.add(`ref:${k}`);
+          if (p.type === "Property" && p.computed && p.key.type !== "Literal") out.add("dynamic");
+        }
         return;
     }
   });

@@ -116,29 +116,27 @@ export function makeTimers(ctx: RuntimeContext) {
       };
     },
     at(time: Date | number | string, fn: () => void): Disposer {
-      const target = () => {
-        if (typeof time === "string" && /^\d{1,2}:\d{2}$/.test(time)) {
-          const [h, m] = time.split(":").map(Number) as [number, number];
-          const d = new Date();
-          d.setHours(h, m, 0, 0);
-          if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
-          return d.getTime();
-        }
-        return new Date(time).getTime();
-      };
+      const daily = typeof time === "string" && /^\d{1,2}:\d{2}$/.test(time);
+      const once = daily ? NaN : new Date(time as Date | number | string).getTime();
+      if (!daily && !Number.isFinite(once)) throw new Error('at(time, fn): time is a Date, a timestamp, or "HH:MM"');
       let id: ReturnType<typeof setTimeout> | undefined;
-      const arm = () => {
-        const delay = Math.max(0, target() - Date.now());
-        // Long timers drift when tabs sleep; re-check every 5 minutes.
-        id = api.setTimeout(() => {
-          if (Date.now() >= target() - 1000 || typeof time !== "string") {
-            fn();
-            if (typeof time === "string") arm();
-          } else arm();
-        }, Math.min(delay, 5 * 60_000));
+      let stopped = false;
+      // The deadline is fixed when armed; long waits re-check every 5 minutes (sleeping tabs drift).
+      const arm = (deadline: number) => {
+        if (stopped) return;
+        const delay = deadline - Date.now();
+        if (delay <= 0) {
+          fn();
+          if (daily) arm(nextDaily(time as string, Date.now() + 1000));
+          return;
+        }
+        id = api.setTimeout(() => arm(deadline), Math.min(delay, 5 * 60_000));
       };
-      arm();
-      return ctx.track(() => id && api.clearTimeout(id));
+      arm(daily ? nextDaily(time as string, Date.now()) : once);
+      return ctx.track(() => {
+        stopped = true;
+        if (id) api.clearTimeout(id);
+      });
     },
     idle(fn: () => void): Disposer {
       const ric = (globalThis as { requestIdleCallback?: (cb: () => void) => number }).requestIdleCallback;
@@ -151,6 +149,15 @@ export function makeTimers(ctx: RuntimeContext) {
     },
   };
   return api;
+}
+
+/** The next local time `hh:mm` strictly after `now`. */
+export function nextDaily(hhmm: string, now: number): number {
+  const [h, m] = hhmm.split(":").map(Number) as [number, number];
+  const d = new Date(now);
+  d.setHours(h, m, 0, 0);
+  if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+  return d.getTime();
 }
 
 // ── Media (§4.9) ────────────────────────────────────────────────────────────
@@ -256,7 +263,7 @@ export function makeOutward(env: ApiEnv) {
       put: (doc: Record<string, unknown> & { id?: string }) => call("db.put", { collection: c, doc: JSON.parse(JSON.stringify(doc)) }) as Promise<string>,
       get: (id: string) => call("db.get", { collection: c, id: String(id) }),
       delete: (id: string) => call("db.delete", { collection: c, id: String(id) }).then(() => undefined),
-      all: () => call("db.query", { collection: c, query: {} }) as Promise<unknown[]>,
+      all: () => call("db.query", { collection: c, query: { limit: 5000 } }) as Promise<unknown[]>,
       query: (q: { where?: Record<string, unknown>; orderBy?: string; desc?: boolean; limit?: number } = {}) => call("db.query", { collection: c, query: JSON.parse(JSON.stringify(q)) }) as Promise<unknown[]>,
       clear: () => call("db.clear", { collection: c }).then(() => undefined),
     });
@@ -346,10 +353,15 @@ export function makeOutward(env: ApiEnv) {
       if (!["page", "selection", "link", "image"].includes(on)) throw new Error('menu.add(label, on, fn): on is "page", "selection", "link" or "image"');
       if (!lastContextTarget) document.addEventListener("contextmenu", (e) => (lastContextTarget = e.target instanceof Element ? e.target : null), true);
       void call("menu.add", { id, label: String(label).slice(0, 60), on }).catch((e) => ctx.onError("menu.add", e));
-      return onPush("menu", (m) => {
+      const stopListening = onPush("menu", (m) => {
         if (m.id !== id) return;
         const t = lastContextTarget;
         fn(freeze({ text: m.text as string | undefined, url: m.url as string | undefined, target: t ? handleOfElement(env, t) : null }));
+      });
+      // Disposing removes this page's use of the menu; the browser entry goes once no tab uses it.
+      return ctx.track(() => {
+        stopListening();
+        void call("menu.remove", { id }).catch(() => {});
       });
     },
   });

@@ -19,7 +19,7 @@ export interface LiveJob {
   startedAt: number;
   trail: TrailStep[];
   now: string;
-  ask?: { question: string; options: string[] };
+  ask?: { question: string; options: string[]; origins?: string[] };
 }
 
 export type RepairState = { state: "idle" | "waiting" | "queued" | "running" | "failed"; message?: string };
@@ -77,6 +77,8 @@ interface JobEvent {
   text?: string;
   question?: string;
   options?: string[];
+  /** Chrome site access to request if the person allows (request_capability for extra sites). */
+  origins?: string[];
   tweakId?: string;
   jobKind?: string;
 }
@@ -205,7 +207,7 @@ function App() {
       }
       if (!cur || cur.id !== m.jobId) return;
       if (m.kind === "ask" && m.question) {
-        setLive({ ...cur, ask: { question: m.question, options: (m.options ?? []).slice(0, 3) }, now: "Waiting for you" });
+        setLive({ ...cur, ask: { question: m.question, options: (m.options ?? []).slice(0, 3), ...(m.origins?.length ? { origins: m.origins.map(String) } : {}) }, now: "Waiting for you" });
         return;
       }
       const trail = extendTrail(cur.trail, m);

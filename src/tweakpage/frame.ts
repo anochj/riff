@@ -9,23 +9,38 @@ import type { TweakManifest } from "../shared/manifest.ts";
 import { normalizeCapabilities } from "../shared/runtime-api.ts";
 import { makeOutward, makeTimers } from "../runtime/api.ts";
 import { postMessageTransport } from "../runtime/client.ts";
-import { each, el, handleFor, html, layer, makeUi, parse, select, unwrap, view, type RuntimeContext } from "../runtime/dom.ts";
-import { evaluateBody } from "../runtime/sandbox.ts";
+import { closeLayer, each, el, handleFor, html, layer, makeUi, parse, select, unwrap, view, type RuntimeContext } from "../runtime/dom.ts";
+import { evaluateBody, safeWebGlobals } from "../runtime/sandbox.ts";
 
 let started = false;
 window.addEventListener("message", (e) => {
   if (e.source !== parent) return;
-  const m = e.data as { type?: string; secret?: string; code?: string; manifest?: TweakManifest; settings?: Record<string, unknown> };
-  if (m?.type === "riff.pageStart" && !started && m.secret && m.manifest && typeof m.code === "string") {
+  const m = e.data as { type?: string; code?: string; manifest?: TweakManifest; settings?: Record<string, unknown> };
+  const port = e.ports[0];
+  if (m?.type === "riff.pageStart" && !started && port && m.manifest && typeof m.code === "string") {
     started = true;
-    void start(m.secret, m.manifest, m.code, m.settings ?? {});
+    void start(port, m.manifest, m.code, m.settings ?? {});
   }
 });
 parent.postMessage({ type: "riff.pageReady" }, "*");
 
-async function start(secret: string, manifest: TweakManifest, code: string, settings: Record<string, unknown>): Promise<void> {
-  const transport = postMessageTransport(parent, secret);
-  window.addEventListener("message", (e) => e.source === parent && transport.deliver(e.data));
+async function start(port: MessagePort, manifest: TweakManifest, code: string, settings: Record<string, unknown>): Promise<void> {
+  // Everything goes over the port this document was given (not window.postMessage).
+  const secret = "port";
+  const transport = postMessageTransport({ postMessage: (m) => port.postMessage({ ...(m as object), secret }) }, secret);
+  port.onmessage = (e) => transport.deliver({ ...(e.data as object), secret });
+  // Links the person clicks open in a new tab through the host (the sandbox can't open popups, and
+  // navigating this frame would revoke the bridge). Code-made clicks don't count (Codex review).
+  document.addEventListener(
+    "click",
+    (e) => {
+      const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
+      if (!a) return;
+      e.preventDefault();
+      if (e.isTrusted) port.postMessage({ type: "riff.openLink", url: (a as HTMLAnchorElement).href });
+    },
+    true,
+  );
   const caps = normalizeCapabilities(manifest.capabilities ?? []);
   // A tweak's own page may always build UI on itself.
   caps.add("dom.write");
@@ -52,25 +67,17 @@ async function start(secret: string, manifest: TweakManifest, code: string, sett
     each: (t: string, fn: (h: unknown) => void) => each(ctx, t, fn as never),
     el: (tag: string, props?: never, ...children: unknown[]) => el(ctx, tag, props, ...children),
     html: (markup: string) => html(ctx, markup),
-    layer: (opts?: never) => layer(ctx, opts),
+    layer: Object.assign((opts?: never) => layer(ctx, opts), { close: (h: unknown) => closeLayer(h) }),
     ui: makeUi(ctx),
     view: (r: unknown, s: Record<string, unknown>, render: (s: any, set: any) => unknown) => view(ctx, r, s, render),
     parse: (markup: string) => parse(ctx, markup),
-    setTitle: (t: string) => parent.postMessage({ type: "riff.pageTitle", secret, title: String(t) }, "*"),
+    setTitle: (t: string) => port.postMessage({ type: "riff.pageTitle", title: String(t) }),
     libs: LIBS_GLOBAL,
     settings: o.settings,
     log,
     console: Object.freeze({ log, info: log, warn: log, error: log, debug: log }),
     ...timers,
-    Date,
-    Math,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    structuredClone,
-    Blob,
-    crypto: Object.freeze({ randomUUID: () => crypto.randomUUID() }),
+    ...safeWebGlobals(),
   };
   if (caps.has("storage")) Object.assign(globals, { store: o.store, db: o.db, channel: o.channel });
   if (caps.has("network")) globals.net = o.net;

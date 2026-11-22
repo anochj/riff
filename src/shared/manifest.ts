@@ -93,6 +93,7 @@ export interface SettingSpec {
 export interface Approval {
   tier: number;
   sites: string[];
+  /** Approved site-action scopes (siteActionScope): id + method + URL + body keys, not just the id. */
   siteActions: string[];
   approvedAt: number;
   summary: string;
@@ -451,6 +452,17 @@ export function capabilityLockViolations(before: TweakManifest, after: TweakMani
   if (connects.length) out.push(`adds connects: ${connects.join(", ")}`);
   const hosts = addedOf(partHosts(after), partHosts(before));
   if (hosts.length) out.push(`adds sites: ${hosts.join(", ")}`);
+  // Within a known site, a part may not reach more pages either (Codex review: /public/* → /*).
+  for (const p of after.parts ?? []) {
+    const prev = (before.parts ?? []).find((b) => b.id === p.id);
+    if (!prev) {
+      if (!hosts.length) out.push(`adds part ${p.id}`);
+      continue;
+    }
+    const wider = p.matches.filter((m) => !prev.matches.includes(m));
+    const fewerExcludes = (prev.excludeMatches ?? []).filter((x) => !(p.excludeMatches ?? []).includes(x));
+    if (wider.length || fewerExcludes.length) out.push(`widens part ${p.id}: ${[...wider, ...fewerExcludes.map((x) => `no longer excludes ${x}`)].join(", ")}`);
+  }
   const siteActions = (after.siteActions ?? []).filter((a) => {
     const prev = (before.siteActions ?? []).find((p) => p.id === a.id);
     return !prev || prev.method !== a.method || prev.url !== a.url || addedOf(a.bodyKeys, prev.bodyKeys).length > 0;
@@ -468,6 +480,32 @@ export function capabilityLockViolations(before: TweakManifest, after: TweakMani
   return out;
 }
 
+/** What the person approves for a site action: the operation, not just its id. */
+export function siteActionScope(a: Pick<SiteActionSpec, "id" | "method" | "url" | "bodyKeys">): string {
+  return JSON.stringify({ id: a.id, method: a.method, url: a.url, bodyKeys: [...(a.bodyKeys ?? [])].sort() });
+}
+
+function parseScope(s: string): { id: string; method: string; url: string; bodyKeys: string[] } | undefined {
+  try {
+    const o = JSON.parse(s) as { id?: unknown; method?: unknown; url?: unknown; bodyKeys?: unknown };
+    if (typeof o.id !== "string" || typeof o.method !== "string" || typeof o.url !== "string" || !Array.isArray(o.bodyKeys)) return undefined;
+    return { id: o.id, method: o.method, url: o.url, bodyKeys: o.bodyKeys.map(String) };
+  } catch {
+    return undefined; // id-only approvals from before scopes covered nothing
+  }
+}
+
+/** A secret setting can't change type, origin or header once it exists (its saved key is bound to them). */
+export function secretSettingChanges(before: Pick<TweakManifest, "settings"> | undefined, after: Pick<TweakManifest, "settings">): string[] {
+  const out: string[] = [];
+  for (const old of before?.settings ?? []) {
+    if (old.type !== "secret") continue;
+    const now = (after.settings ?? []).find((s) => s.id === old.id);
+    if (now && (now.type !== "secret" || now.origin !== old.origin || now.header !== old.header)) out.push(`setting "${old.id}" holds an API key: keep its type, origin and header, or use a new setting id`);
+  }
+  return out;
+}
+
 /** Approval needed before install: tier 2–3, or extra sites, that the job hasn't approved yet. */
 export function approvalNeeded(m: TweakManifest, approved: Approval | undefined, previous?: TweakManifest): string[] {
   const out: string[] = [];
@@ -478,8 +516,11 @@ export function approvalNeeded(m: TweakManifest, approved: Approval | undefined,
   const sites = new Set([...(approved?.sites ?? []), ...(prevApproved?.sites ?? []), ...(previous ? partHosts(previous) : [])]);
   const newSites = partHosts(m).filter((h) => !sites.has(h));
   if (newSites.length) out.push(`it also runs on ${newSites.join(", ")}`);
-  const actions = new Set([...(approved?.siteActions ?? []), ...(prevApproved?.siteActions ?? [])]);
-  const newActions = (m.siteActions ?? []).filter((a) => !actions.has(a.id) && !(previous?.siteActions ?? []).some((p) => p.id === a.id && p.url === a.url && p.method === a.method));
+  // An approval covers one operation: the same id, method and URL, and no body keys beyond those
+  // approved (Codex review: an approved GET could be refined into a DELETE under the same id).
+  const scopes = [...(approved?.siteActions ?? []), ...(prevApproved?.siteActions ?? []), ...(previous?.siteActions ?? []).map(siteActionScope)].map(parseScope).filter((x) => x !== undefined);
+  const covered = (a: SiteActionSpec) => scopes.some((p) => p.id === a.id && p.method === a.method && p.url === a.url && (a.bodyKeys ?? []).every((k) => p.bodyKeys.includes(k)));
+  const newActions = (m.siteActions ?? []).filter((a) => !covered(a));
   if (newActions.length) out.push(`it can ${newActions.map((a) => a.description.toLowerCase()).join(", ")}`);
   return out;
 }

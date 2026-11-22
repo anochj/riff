@@ -43,7 +43,7 @@ export interface RiffJob {
   onEvent(event: AgentEvent): void;
   onPlan(plan: PlanItem[]): void;
   /** Ask the person (build and refine jobs only; repairs run unattended). */
-  ask?(question: string, options: string[]): Promise<string>;
+  ask?(question: string, options: string[], extra?: { origins?: string[] }): Promise<string>;
 }
 
 export function createRiffAgent(job: RiffJob): Agent {
@@ -55,10 +55,10 @@ export function createRiffAgent(job: RiffJob): Agent {
   const budget = job.kind === "repair" ? BUDGET : PROJECT_BUDGET;
   const exhausted = () => turns >= budget.maxTurns || toolCalls >= budget.maxToolCalls || Date.now() - started - waitedMs >= budget.maxWallMs;
   const ask = job.ask
-    ? async (question: string, options: string[]) => {
+    ? async (question: string, options: string[], extra?: { origins?: string[] }) => {
         const t0 = Date.now();
         try {
-          return await job.ask!(question, options);
+          return await job.ask!(question, options, extra);
         } finally {
           waitedMs += Date.now() - t0;
         }
@@ -113,7 +113,8 @@ export function createRiffAgent(job: RiffJob): Agent {
         passedDraftHash: job.passedDraftHash(),
         currentDraftHash,
         describeRef: (ref) => (ref === a.ref ? described : undefined),
-        isAllowedUrl: (url) => (manifest.matches ?? []).some((pattern) => matchesUrl(pattern, url)) || sameOrigin(url, job.startUrl),
+        // Extra-site parts count too; the service worker still requires their approval (testTabMayLoad).
+        isAllowedUrl: (url) => [...(manifest.matches ?? []), ...(manifest.parts ?? []).flatMap((p) => p.matches ?? [])].some((pattern) => matchesUrl(pattern, url)) || sameOrigin(url, job.startUrl),
         budgetExhausted: exhausted(),
       });
     },

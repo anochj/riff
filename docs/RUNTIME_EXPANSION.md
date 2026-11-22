@@ -96,7 +96,7 @@ parts/<site>.js     # extra site parts (multi-site tweaks)
 background.js       # optional: schedule() jobs in the offscreen document, no page
 page/index.js       # optional: a tweak page (extension page / side-panel tab the tweak owns)
 main.js             # tier 3 only: code that runs in the page's own JS world
-hooks.js            # tier 2: page-hook / state functions, checked and serialized into MAIN
+hooks.js            # tier 2: page-hook handlers, run in the tweak's SES sandbox (a fixed bridge in the page calls them)
 tests.js
 fixtures/*.json     # recorded responses and state for tests
 ```
@@ -123,7 +123,7 @@ fixtures/*.json     # recorded responses and state for tests
   "approval": { "tier": 2, "approvedAt": "…", "summary": "Reads your issue list" }
 }
 ```
-`world` disappears: the runtime picks it per file (user-script world, or MAIN for `hooks.js`/`main.js`).
+`world` disappears: the runtime picks it per file (user-script world for everything, MAIN only for `main.js` and the fixed hooks bridge).
 
 ---
 
@@ -233,7 +233,7 @@ state.read(id | { handle, path }): Promise<unknown>      // React fiber hooks/pr
 state.watch(id, fn): Disposer                             // store.subscribe when available, else fiber poll (bounded rate)
 state.find(handle): Promise<ComponentInfo[]>              // nearest components: framework, name (if not minified), props shape, hooks [{ index, kind, shape }]
 ```
-Page hooks (`page-hook`); the functions live in `hooks.js` and are checked, serialized, and run in MAIN with only their arguments:
+Page hooks (`page-hook`); the handlers live in `hooks.js`, which runs in the tweak's own SES sandbox from `document_start`. A fixed bridge in the page's world runs no tweak code: it intercepts what `hooks.js` declares and asks it synchronously over DOM events carrying JSON, so handlers see only data copies and must be synchronous. (Codex review: checker rules couldn't confine code running in the page's realm.)
 ```ts
 hook.response(urlPattern, fn: (json, url) => json)       // read/rewrite the page's fetch/XHR JSON
 hook.wrap(path, { before?, after? })                      // "also do X when the site does Y"; may cancel by returning false from before
@@ -392,7 +392,7 @@ Isolated worlds per tweak, the test tab's network guard and input gate, tokens o
 - **Manifest validator:** `parts`, `connects`, `siteActions`, `state`, `schedules`, `settings`, `libs`, `tier`, `approval`. `world` and `dom.read` are accepted as aliases for v1 tweaks.
 - **Registry:**
   - one user-script registration per part
-  - MAIN-world registration for `hooks.js`/`main.js`
+  - MAIN-world registration for `main.js` and the hooks bridge
   - `background.js` in the offscreen document via `alarms`
   - tweak pages as extension pages
 - **Side panel:**
@@ -466,7 +466,7 @@ These two are decided but not part of the M4–M9 build.
 | Handles, events, `el`/`html`/`layer`/`ui`/`view`, `page`, `parse`, URL policy | `src/runtime/dom.ts` |
 | Timers, media, store/db/channel/settings, outward and tier-2 client APIs | `src/runtime/api.ts`, `src/runtime/client.ts`, `src/runtime/image.ts` |
 | Boot, anchors and healing, capability-scoped globals | `src/runtime/index.ts` |
-| hooks.js host (page's world) | `src/runtime/hooks-main.ts` → `hooks-runtime.js` |
+| page-hook: bridge (page's world, no tweak code) and sandboxed hooks.js | `src/runtime/hooks-main.ts` → `hooks-runtime.js`, `src/runtime/hooks-sandbox.ts` |
 | Fixed state probe | `src/shared/state-probe.ts` |
 | Modules / bundling, curated libs, ask schemas | `src/shared/bundle.ts`, `src/shared/libs.ts`, `src/shared/ask-schema.ts` |
 | Manifest v2, tiers, disclosures, approvals, capability lock | `src/shared/manifest.ts` |

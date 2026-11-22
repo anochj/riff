@@ -6,7 +6,7 @@ import { DESTRUCTIVE_RE } from "../shared/destructive.ts";
 import type { Postcondition, TweakManifest } from "../shared/manifest.ts";
 import type { TweakFiles } from "../shared/rpc.ts";
 import { jobRecord } from "./jobs.ts";
-import { loadWithDraft, pageFor } from "./pages.ts";
+import { loadWithDraft, pageFor, testTabMayLoad } from "./pages.ts";
 import { fingerprintsFor } from "./tweaks.ts";
 import type { ElementState, TestTab } from "./test-tab.ts";
 import { resetSpies, setMocks, spiesFor, type Mocks } from "./tweak-ops.ts";
@@ -110,13 +110,13 @@ export async function runHarnessOp(jobId: string, files: TweakFiles, op: Harness
       resetSpies(jobId);
       // Fresh page + fresh draft for every test, registered at document_start like an installed tweak.
       const current = (await chrome.tabs.get(tab.tabId)).url;
-      await loadWithDraft(jobId, tab, files, current && sameOriginAs(current, startUrl) ? current : startUrl, startUrl);
+      await loadWithDraft(jobId, tab, files, current && testTabMayLoad(jobId, startUrl, current) ? current : startUrl, startUrl);
       return null;
     }
     case "goto": {
       let allowed = false;
       try {
-        allowed = new URL(op.url).origin === new URL(startUrl).origin;
+        allowed = testTabMayLoad(jobId, startUrl, op.url);
       } catch {}
       if (!allowed) throw new Error(`page.goto refused: ${op.url} is outside this tweak's sites`);
       await loadWithDraft(jobId, tab, files, op.url, startUrl);

@@ -21,7 +21,7 @@
 interface Target { readonly kind: "anchor" | "ref" }
 
 interface Page {
-  /** Same sites as the tweak only. */
+  /** Same site as the tweak, plus extra-site parts once the person approved them (call request_capability first). */
   goto(url: string): Promise<void>;
   reload(): Promise<void>;
   /** Trusted click. Destructive targets (buy, send, delete…) are blocked. */

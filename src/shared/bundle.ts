@@ -29,8 +29,20 @@ function rewrite(file: string, source: string, isEntry: boolean): Rewritten {
     throw new BundleError(file, `syntax error: ${(err as Error).message}`);
   }
   const edits: { start: number; end: number; text: string }[] = [];
+  const hoisted: string[] = [];
   const imports: string[] = [];
   const exported: string[] = [];
+  // Exports are copied once, so they must not change later (Codex review: `export let` lost its
+  // live binding). Top-level let/var names may not be exported.
+  const mutableNames: string[] = [];
+  for (const node of ast.body as AnyNode[]) {
+    const d = node.type === "VariableDeclaration" ? node : node.type === "ExportNamedDeclaration" && node.declaration?.type === "VariableDeclaration" ? node.declaration : undefined;
+    if (d && d.kind !== "const") for (const decl of d.declarations) collectNames(decl.id, mutableNames);
+  }
+  const mutable = new Set(mutableNames);
+  const noMutable = (name: string) => {
+    if (mutable.has(name)) throw new BundleError(file, `\`${name}\` is exported but declared with let/var; export a const (or a function that returns the current value)`);
+  };
   const modRef = (src: string) => (src.startsWith("riff:") ? `libs[${JSON.stringify(src.slice(5))}]` : `__mods[${JSON.stringify(src)}]`);
   for (const node of ast.body as AnyNode[]) {
     if (node.type === "ImportDeclaration") {
@@ -42,15 +54,23 @@ function rewrite(file: string, source: string, isEntry: boolean): Rewritten {
         else if (s.type === "ImportDefaultSpecifier") parts.push(`const ${s.local.name} = ${modRef(src)}.default;`);
         else parts.push(`const ${s.local.name} = ${modRef(src)}[${JSON.stringify(s.imported.name ?? s.imported.value)}];`);
       }
-      edits.push({ start: node.start, end: node.end, text: parts.join(" ") });
+      // Imports are hoisted in JS: their bindings go before every statement (Codex review).
+      hoisted.push(parts.join(" "));
+      edits.push({ start: node.start, end: node.end, text: "" });
     } else if (node.type === "ExportNamedDeclaration") {
       if (node.source) throw new BundleError(file, "re-exports (export … from) are not supported");
       if (node.declaration) {
         const d = node.declaration as AnyNode;
-        if (d.type === "VariableDeclaration") for (const decl of d.declarations) collectNames(decl.id, exported);
+        if (d.type === "VariableDeclaration") {
+          const names: string[] = [];
+          for (const decl of d.declarations) collectNames(decl.id, names);
+          names.forEach(noMutable);
+          exported.push(...names);
+        }
         else if (d.id) exported.push(d.id.name);
         edits.push({ start: node.start, end: d.start, text: "" });
       } else {
+        for (const sp of node.specifiers as AnyNode[]) noMutable(sp.local.name);
         const pairs = (node.specifiers as AnyNode[]).map((s) => `${JSON.stringify(s.exported.name ?? s.exported.value)}: ${s.local.name}`);
         exported.push(...pairs.map((p) => `@${p}`));
         edits.push({ start: node.start, end: node.end, text: "" });
@@ -71,6 +91,7 @@ function rewrite(file: string, source: string, isEntry: boolean): Rewritten {
   }
   let code = source;
   for (const e of edits.sort((a, b) => b.start - a.start)) code = code.slice(0, e.start) + e.text + code.slice(e.end);
+  if (hoisted.length) code = `${hoisted.join("\n")}\n${code}`;
   if (!isEntry) {
     const fields = exported.map((n) => (n.startsWith("@") ? n.slice(1) : n));
     code = `${code}\nreturn Object.freeze({ ${fields.join(", ")} });`;
@@ -115,7 +136,9 @@ export function bundle(entry: string, files: Record<string, string>): string {
   const main = rewrite(entry, source, true);
   for (const dep of main.imports) visit(dep, entry);
   if (!order.length && main.code === source) return source;
-  const modules = order.map((name) => `__mods[${JSON.stringify(`./${name}`)}] = (() => {\n${done.get(name)!.code}\n})();`).join("\n");
+  // Modules may use top-level await (Codex review): each runs as an async function, awaited in
+  // dependency order. The runtime evaluates the whole bundle inside an async function body.
+  const modules = order.map((name) => `__mods[${JSON.stringify(`./${name}`)}] = await (async () => {\n${done.get(name)!.code}\n})();`).join("\n");
   return `const __mods = {};\n${modules}\n${main.code}`;
 }
 

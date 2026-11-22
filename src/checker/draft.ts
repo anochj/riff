@@ -1,7 +1,13 @@
 /** Whole-draft checks shared by the agent (run_tests) and the service worker (install). */
 import type { TweakManifest } from "../shared/manifest.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
-import { checkTweakCode, extractSinks } from "./index.ts";
+import { checkTweakCode, extractSinks, stringLiterals } from "./index.ts";
+
+/** The ask() instructions a draft's code may use: the string literals of every file that runs sandboxed. */
+export function draftAskInstructions(code: string, extras: TweakExtras | undefined): string[] {
+  const files = [code, ...Object.values(extras?.parts ?? {}), extras?.background ?? "", extras?.page ?? ""];
+  return [...new Set(files.filter(Boolean).flatMap((f) => stringLiterals(f)))];
+}
 
 /** Check every file of a draft with the checker in the right mode (also used by run_tests). */
 export function draftCodeIssues(manifest: TweakManifest, code: string, extras: TweakExtras | undefined): string[] {
@@ -10,7 +16,7 @@ export function draftCodeIssues(manifest: TweakManifest, code: string, extras: T
   const out = fmt("tweak.js", checkTweakCode(code, { capabilities: caps }));
   for (const p of manifest.parts ?? []) if (extras?.parts?.[p.id] !== undefined) out.push(...fmt(p.entry, checkTweakCode(extras.parts[p.id]!, { capabilities: caps })));
   if (extras?.background !== undefined) out.push(...fmt("background.js", checkTweakCode(extras.background, { capabilities: caps })));
-  if (extras?.page !== undefined) out.push(...fmt("page/index.js", checkTweakCode(extras.page, { capabilities: caps })));
+  if (extras?.page !== undefined) out.push(...fmt("page/index.js", checkTweakCode(extras.page, { capabilities: caps, mode: "page" })));
   if (extras?.hooks !== undefined) {
     if (!caps.includes("page-hook") && !caps.includes("main-world-bridge")) out.push('hooks.js needs the "page-hook" capability');
     else out.push(...fmt("hooks.js", checkTweakCode(extras.hooks, { capabilities: caps, mode: "hooks" })));

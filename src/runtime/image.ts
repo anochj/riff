@@ -27,7 +27,14 @@ export function makeImage(transport: Transport) {
   const toData = async (src: string): Promise<string> => {
     const s = String(src);
     if (s.startsWith("data:image/")) return s;
-    return (await transport.call("image.fetch", { src: s })) as string;
+    // Is this the page's own favicon? Then the service worker may use Chrome's favicon cache.
+    let favicon = false;
+    try {
+      const abs = new URL(s, location.href).href;
+      const icons = [...document.querySelectorAll<HTMLLinkElement>('link[rel~="icon" i]')].map((l) => l.href);
+      favicon = icons.includes(abs) || abs === `${location.origin}/favicon.ico`;
+    } catch {}
+    return (await transport.call("image.fetch", { src: s, favicon })) as string;
   };
   const load = async (src: string) => {
     const img = await decode(await toData(src));

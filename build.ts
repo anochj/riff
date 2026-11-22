@@ -24,6 +24,8 @@ async function build(): Promise<boolean> {
       sourcemap: format === "esm" ? "linked" : "none",
       minify: !watchMode,
       naming: { entry: `${name}.[ext]`, asset: "[name].[ext]" },
+      // Classic scripts must be strict: SES refuses to initialize in sloppy mode (Codex review).
+      ...(format === "iife" ? { banner: '"use strict";' } : {}),
       define: { "process.env.NODE_ENV": JSON.stringify(watchMode ? "development" : "production") },
     });
 

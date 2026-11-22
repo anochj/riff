@@ -46,7 +46,8 @@ export function lintAfterEdit(vfs: Vfs, paths: string[]): string {
     else if (rel === "hooks.js") fmt(path, checkTweakCode(code, { capabilities, mode: "hooks" }));
     else if (rel === "main.js") {
       if (!capabilities.includes("full-access")) notes.push(`${path}: main.js only runs with the "full-access" capability`);
-    } else if (/^(tweak|background)\.js$|^lib\/|^parts\/|^page\//.test(rel)) fmt(path, checkTweakCode(code, { capabilities }));
+    } else if (rel.startsWith("page/")) fmt(path, checkTweakCode(code, { capabilities, mode: "page" }));
+    else if (/^(tweak|background)\.js$|^lib\/|^parts\//.test(rel)) fmt(path, checkTweakCode(code, { capabilities }));
   }
   return notes.length ? `\n\nChecks found problems to fix:\n${notes.join("\n")}` : "";
 }
@@ -68,7 +69,8 @@ export interface ToolContext {
   runTests(files: TweakFiles): Promise<{ results: { name: string; ok: boolean; ms: number; error?: string }[]; loadError?: string }>;
   setPassedDraftHash(hash: string | undefined): void;
   /** Ask the person a question and wait for the answer (absent in jobs nobody watches). */
-  ask?(question: string, options: string[]): Promise<string>;
+  /** `origins`: Chrome site access the panel requests when the person picks "Allow". */
+  ask?(question: string, options: string[], extra?: { origins?: string[] }): Promise<string>;
 }
 
 /** Parse the draft manifest from the VFS (page probes need its anchors and capabilities). */

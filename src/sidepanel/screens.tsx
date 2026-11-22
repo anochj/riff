@@ -387,6 +387,13 @@ function Live({ riff, job }: { riff: Riff; job: LiveJob }) {
 
 function Ask({ riff, job }: { riff: Riff; job: LiveJob }) {
   const answer = async (text: string) => {
+    // "Allow" on an approval that needs Chrome site access (extra-site parts): request it here, in
+    // the click, because Chrome only grants host access from a user gesture in an extension page.
+    const origins = job.ask?.origins ?? [];
+    if (origins.length && /^allow/i.test(text)) {
+      const granted = await chrome.permissions.request({ origins }).catch(() => false);
+      if (!granted) text = "Don't allow (Chrome's site access was declined)";
+    }
     riff.setLive({ ...job, ask: undefined, now: "Thinking" });
     try {
       await call("jobs.answer", { jobId: job.id, text });

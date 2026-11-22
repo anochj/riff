@@ -4,15 +4,33 @@
  * The SW is the only writer. Mutations of one tweak are serialized.
  */
 import { draftHash } from "../agent/vfs.ts";
-import { draftCodeIssues, versionSinks } from "../checker/draft.ts";
+import { draftAskInstructions, draftCodeIssues, versionSinks } from "../checker/draft.ts";
 import type { Fingerprint } from "../heal/fingerprint.ts";
 import { Store, type ActivityRecord, type FingerprintRecord, type TrashRecord, type TweakRecord, type VersionRecord } from "../shared/db.ts";
 import { droppedAssertions } from "../checker/tests-lock.ts";
-import { approvalNeeded, capabilityLockViolations, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
+import { approvalNeeded, capabilityLockViolations, secretSettingChanges, matchesUrl, ownedFields, siteScopeIssues, validateManifest, type TweakManifest } from "../shared/manifest.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
+import { primaryApplies, tweakApplies } from "../shared/sites.ts";
 import { jobRecord } from "./jobs.ts";
 import { pageFor } from "./pages.ts";
-import { register, unregister, worldIdFor, wrapBody } from "./registry.ts";
+import { hooksChannel, register, unregister, worldIdFor, wrapBody, wrapHooksBridge, wrapMain } from "./registry.ts";
+import { syncSchedules } from "./schedules.ts";
+import { clearBlockRules, clearMenus, clearTweakData } from "./tweak-ops.ts";
+
+/**
+ * Every change of what runs (install, on/off, undo/restore, delete/undelete) goes through here, so
+ * automatic disables (repair giving up) clean up like manual ones (Codex review): blocking rules
+ * of the old state are removed (a running tweak re-adds its own on the next page load), and
+ * background alarms follow the current version.
+ */
+async function lifecycleChanged(id: string, enabling = false): Promise<void> {
+  if (!enabling) {
+    await clearBlockRules(id).catch((err) => console.warn("[riff] block rule cleanup failed", err));
+    // Menus are re-created by the running tweak on its next page load.
+    await clearMenus(id).catch((err) => console.warn("[riff] menu cleanup failed", err));
+  }
+  await syncSchedules().catch((err) => console.warn("[riff] schedule sync failed", err));
+}
 
 let store: Promise<Store> | undefined;
 export const db = () => (store ??= Store.open());
@@ -120,6 +138,8 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
         if (added.length) throw new Error(`install held for the person's OK (capability lock): this repair adds new ways to send data (${added.join(", ")})`);
       }
     }
+    const secrets = secretSettingChanges(before?.manifest, drafted);
+    if (secrets.length) throw new Error(`install refused: ${secrets.join("; ")}`);
     // Tier 2–3, extra sites and site actions need the person's approval (request_capability).
     const needs = approvalNeeded(drafted, job.approval, before?.manifest);
     if (needs.length) throw new Error(`install refused: needs the person's approval first: ${needs.join("; ")}. Call request_capability${job.kind === "repair" ? " (not possible in a repair: keep the installed capabilities)" : ""}.`);
@@ -159,7 +179,8 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     // The job may have been cancelled while this install waited for the lock or captured
     // fingerprints (the person turned the tweak off mid-repair). Check again before committing.
     if (await stopped()) throw new Error("install refused: the job was stopped");
-    const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, ...(extras ? { extras } : {}), reason, draftHash: testedHash, createdAt: now });
+    const askInstructions = parsed.capabilities.includes("ai") ? draftAskInstructions(raw.code, extras) : undefined;
+    const saved = await s.appendVersion({ id: parsed.id, manifest: parsed, code: raw.code, tests: raw.tests, ...(extras ? { extras } : {}), ...(askInstructions ? { askInstructions } : {}), reason, draftHash: testedHash, createdAt: now });
     try {
       await register(saved.manifest, raw.code, await tokenFor(parsed.id), extras);
     } catch (err) {
@@ -171,7 +192,9 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     }
     for (const r of records) await s.put("fingerprints", r);
     await logActivity({ tweakId: parsed.id, kind: "install", message: `v${saved.version} installed (${reason})${notFound.length ? `; no golden fingerprint yet for ${notFound.join(", ")}` : ""}` });
-    await applyToOpenTab(job.startUrl, saved.manifest, { code: raw.code, token: await tokenFor(parsed.id) });
+    // Old-state cleanup before the reload, so it can't remove what the new version registers on boot.
+    await lifecycleChanged(parsed.id);
+    await applyToOpenTab(job.startUrl, saved.manifest, { code: raw.code, token: await tokenFor(parsed.id), extras });
     return { version: saved.version, fingerprinted, notFound };
   });
 }
@@ -187,7 +210,9 @@ async function cleanCapture(
   capture: () => Promise<Map<string, Fingerprint>>,
 ): Promise<Map<string, Fingerprint>> {
   try {
-    await tab.navigate(url);
+    const clean = new URL(url);
+    clean.searchParams.set("riff-clean", "1");
+    await tab.navigate(clean.href);
   } catch {
     return new Map();
   }
@@ -206,12 +231,14 @@ async function cleanCapture(
  * Registration only affects future page loads. Reload the person's tab that started the job (or
  * the active tab) when it matches, so the change shows up right away (SPEC §2.2 step 5).
  */
-async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, live?: { code: string; token: string }): Promise<void> {
+async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, live?: { code: string; token: string; extras?: TweakExtras }): Promise<void> {
   const candidates = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
   for (const t of candidates) {
     if (t.id === undefined || !t.url) continue;
-    const matches = manifest.matches.some((p) => matchesUrl(p, t.url!)) && !(manifest.excludeMatches ?? []).some((p) => matchesUrl(p, t.url!));
-    if (!matches && !(url && t.url === url)) continue;
+    // Any of the tweak's scripts (parts included) counts for reloading; the boot check below only
+    // knows the primary body.
+    const matches = primaryApplies(manifest, t.url);
+    if (!tweakApplies(manifest, t.url) && !(url && t.url === url)) continue;
     await chrome.tabs.reload(t.id).catch(() => {});
     // Not awaited: callers hold the tweak lock, and the page may take a while to load.
     if (live && matches) void ensureBooted(t.id, manifest, live).catch((err) => console.warn("[riff] post-reload check failed", err));
@@ -224,7 +251,7 @@ async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, 
  * booted once the page has loaded: start it directly if nothing booted, reload again if an older
  * version did.
  */
-async function ensureBooted(tabId: number, manifest: TweakManifest, live: { code: string; token: string }, retried = false): Promise<void> {
+async function ensureBooted(tabId: number, manifest: TweakManifest, live: { code: string; token: string; extras?: TweakExtras }, retried = false): Promise<void> {
   if (!(await waitForComplete(tabId, 15_000))) return;
   const worldId = worldIdFor(manifest.id);
   const [top] = await chrome.userScripts.execute({ target: { tabId }, world: "USER_SCRIPT", worldId, js: [{ code: "[globalThis.__riffBooted ?? null, globalThis.__riffBootedVersion ?? null]" }] });
@@ -235,7 +262,18 @@ async function ensureBooted(tabId: number, manifest: TweakManifest, live: { code
     await chrome.tabs.reload(tabId);
     return ensureBooted(tabId, manifest, live, true);
   }
-  await chrome.userScripts.execute({ target: { tabId, allFrames: manifest.allFrames }, world: "USER_SCRIPT", worldId, js: [{ file: "runtime.js" }, { code: wrapBody(manifest, live.code, live.token) }] });
+  // Start the same files registration would (Codex review): the hooks bridge and main.js in the
+  // page's world, then the sandboxed body with hooks.js.
+  // Frame by frame, each by its own URL (Codex review: an unrelated iframe must not get main.js).
+  const caps = manifest.capabilities ?? [];
+  const hooks = live.extras?.hooks?.trim() && (caps.includes("page-hook") || caps.includes("main-world-bridge")) ? { source: live.extras.hooks, channel: hooksChannel() } : undefined;
+  const frames = ((await chrome.webNavigation.getAllFrames({ tabId })) ?? []).filter((f) => (f.frameId === 0 || manifest.allFrames) && primaryApplies(manifest, f.url));
+  for (const f of frames) {
+    const target = { tabId, frameIds: [f.frameId] };
+    if (hooks) await chrome.userScripts.execute({ target, world: "MAIN", js: [{ file: "hooks-runtime.js" }, { code: wrapHooksBridge(manifest.id, hooks.channel) }] });
+    if (caps.includes("full-access") && live.extras?.main?.trim()) await chrome.userScripts.execute({ target, world: "MAIN", js: [{ code: wrapMain(manifest.id, live.extras.main) }] });
+    await chrome.userScripts.execute({ target, world: "USER_SCRIPT", worldId, js: [{ file: "runtime.js" }, { code: wrapBody(manifest, live.code, live.token, undefined, undefined, hooks) }] });
+  }
   await logActivity({ tweakId: manifest.id, kind: "late-start", message: "the page reloaded before Chrome picked up the change; started it directly" });
 }
 
@@ -257,7 +295,7 @@ async function waitForComplete(tabId: number, timeoutMs: number): Promise<boolea
 export async function listTweaks(url?: string): Promise<TweakRecord[]> {
   const all = await (await db()).all<TweakRecord>("tweaks");
   if (!url) return all;
-  return all.filter((t) => t.manifest.matches.some((p) => matchesUrl(p, url)) && !(t.manifest.excludeMatches ?? []).some((p) => matchesUrl(p, url)));
+  return all.filter((t) => tweakApplies(t.manifest, url));
 }
 
 export async function currentVersion(id: string): Promise<{ tweak: TweakRecord; version: VersionRecord }> {
@@ -277,7 +315,8 @@ export function setEnabled(id: string, enabled: boolean, options: { reload?: boo
     else await unregister(id);
     await (await db()).put("tweaks", { ...tweak, enabled, updatedAt: Date.now() });
     await logActivity({ tweakId: id, kind: enabled ? "enable" : "disable", message: enabled ? "turned on" : "turned off" });
-    if (options.reload !== false) await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id) } : undefined);
+    await lifecycleChanged(id, enabled);
+    if (options.reload !== false) await applyToOpenTab(undefined, version.manifest, enabled ? { code: version.code, token: await tokenFor(id), extras: version.extras } : undefined);
   });
 }
 
@@ -326,7 +365,8 @@ async function restoreLocked(id: string, source: VersionRecord, verb: "undo" | "
   const saved = await s.appendVersion({ ...rest, reason: `${verb} to v${source.version}`, restores: source.version, createdAt: Date.now() }, tweak.enabled);
   if (tweak.enabled) await register(saved.manifest, source.code, await tokenFor(id), source.extras);
   await logActivity({ tweakId: id, kind: verb, message: `back to v${source.version} (now v${saved.version})` });
-  await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: source.code, token: await tokenFor(id) } : undefined);
+  await lifecycleChanged(id);
+  await applyToOpenTab(undefined, saved.manifest, tweak.enabled ? { code: source.code, token: await tokenFor(id), extras: source.extras } : undefined);
   return saved.version;
 }
 
@@ -357,6 +397,7 @@ export function deleteTweak(id: string): Promise<void> {
     await s.delete("tweaks", id);
     await s.delete("repairs", id).catch(() => {});
     await logActivity({ tweakId: id, kind: "delete", message: "deleted (kept for 7 days)" });
+    await lifecycleChanged(id);
   });
 }
 
@@ -374,10 +415,11 @@ export function restoreTweak(id: string): Promise<void> {
     const { deletedAt: _d, ...tweak } = t;
     await s.put<TweakRecord>("tweaks", { ...tweak, updatedAt: Date.now() });
     await s.delete("trash", id);
+    await lifecycleChanged(id, tweak.enabled);
     if (tweak.enabled) {
       const { version } = await currentVersion(id);
       await register(version.manifest, version.code, await tokenFor(id), version.extras);
-      await applyToOpenTab(undefined, version.manifest, { code: version.code, token: await tokenFor(id) });
+      await applyToOpenTab(undefined, version.manifest, { code: version.code, token: await tokenFor(id), extras: version.extras });
     }
     await logActivity({ tweakId: id, kind: "restore", message: "restored from the trash" });
   });
@@ -390,6 +432,8 @@ export async function purgeTrash(now = Date.now()): Promise<number> {
   for (const t of await s.all<TrashRecord>("trash")) {
     if (now - t.deletedAt < TRASH_KEEP_MS) continue;
     for (const store of ["versions", "fingerprints", "health", "activity", "messages"] as const) await s.deleteByTweak(store, t.id);
+    // After the restore window, the tweak's own data goes too (Codex review): store, db, settings.
+    await clearTweakData(t.id).catch((err) => console.warn("[riff] tweak data cleanup failed", err));
     await s.delete("trash", t.id);
     n++;
   }

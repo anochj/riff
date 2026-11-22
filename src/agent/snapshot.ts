@@ -46,12 +46,37 @@ const SKIP_ROLES = new Set(["InlineTextBox", "LineBreak", "RootWebArea", "WebAre
 const VALUE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider"]);
 const STATE_PROPS = ["checked", "pressed", "expanded", "selected", "disabled"];
 
-const EMAIL = /[\w.+-]+@[\w-]+\.[\w.-]+/g;
-const PHONE = /\+?\d[\d\s().-]{7,}\d/g;
+const PHONE = /\+?\d[\d\s().-]{7,20}\d/g;
 
 /** Mask personal data before anything reaches the model (SPEC §5.5). */
 export function maskPersonal(text: string): string {
-  return text.replace(EMAIL, "[email]").replace(PHONE, "[phone]");
+  return maskEmails(text).replace(PHONE, "[phone]");
+}
+
+const LOCAL = /[\w.+-]/;
+const DOMAIN = /[\w.-]/;
+
+/**
+ * Emails anywhere in the text ("email=jane@x.com", "?u=jane@x.com", "jane@x.com."), in linear time
+ * (Codex review: a regex over the whole text was quadratic on long strings). Around each "@", scan a
+ * bounded local part left and a domain right.
+ */
+export function maskEmails(text: string): string {
+  let out = "";
+  let last = 0;
+  for (let at = text.indexOf("@"); at !== -1; at = text.indexOf("@", at + 1)) {
+    if (at < last) continue;
+    let start = at;
+    while (start > last && at - start < 64 && LOCAL.test(text[start - 1]!)) start--;
+    let end = at + 1;
+    while (end < text.length && end - at <= 255 && DOMAIN.test(text[end]!)) end++;
+    while (end > at + 1 && (text[end - 1] === "." || text[end - 1] === "-")) end--; // trailing punctuation
+    const domain = text.slice(at + 1, end);
+    if (start === at || !/^[\w-]+(\.[\w-]+)+$/.test(domain)) continue;
+    out += `${text.slice(last, start)}[email]`;
+    last = end;
+  }
+  return out + text.slice(last);
 }
 
 function clip(s: string, max: number): string {
