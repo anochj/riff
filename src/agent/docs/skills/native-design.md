@@ -1,8 +1,10 @@
 ---
 name: native-design
-description: Read before adding any visible UI to a site (buttons, badges, toggles, panels, toasts, overlays, tweak pages). How to make added UI look and behave like the site's own, in every state and theme.
+description: Read before adding visible UI to a site (buttons, badges, toggles, panels, toasts, overlays, tweak pages) when the person named no other look, and for the control that opens a custom one. How to make added UI look and behave like the site's own.
 ---
 # Native design
+
+Use this when the person didn't name a look. If they did, `/docs/skills/themes.md` §6 decides the component's look, and this file still covers where it sits (§3) and the control that opens it. Either way, `/docs/skills/design.md` is the quality bar.
 
 The bar: someone who uses the site every day can't tell the UI wasn't built by the site's own team. It uses the site's fonts, colours, spacing, icon style and voice, never Riff's.
 
@@ -10,7 +12,7 @@ The bar: someone who uses the site every day can't tell the UI wasn't built by t
 Prefer the first option that works:
 1. **Clone.** Call `clone()` on a real element of the same kind next to where yours goes (a toolbar button, a chip, a menu item), then change its text or icon. It keeps the site's classes, so hover, focus and dark mode come for free. Clones drop ids and handlers, so attach yours with `on`.
 2. **Site classes.** Build with `el()` using the human-readable classes you saw on that kind of element. If the site only has generated classes, go to option 3: those classes change on any deploy.
-3. **Measured styles.** Use `el()`, `ui.*` or `layer()` styled with tokens you measured (step 2). A `layer` is Shadow DOM, so the site's CSS can't reach it. Every token has to be passed in through `css`.
+3. **Measured styles.** Use `el()` or `layer()` styled with tokens you measured (step 2). `ui.*` widgets have a fixed look that can't be restyled, so keep them for quick utility tweaks. A `layer` is Shadow DOM, so the site's CSS can't reach it. Every token has to be passed in through `css`.
 
 ## 2. Measure the neighbourhood
 Read these from the elements right next to where your UI goes (`eval_in_page`, handle `css()`):
@@ -26,21 +28,8 @@ Put them in CSS custom properties at the top of your style and use only those. A
 - **Voice.** Copy the site's label style (sentence case or Title Case, verb first, icon-only or text) and keep labels short.
 - **Icons.** Draw them as inline SVG in `el("svg", …)` with `currentColor` and the site's stroke weight. Emoji and Unicode symbols look foreign on almost every site.
 
-## 4. Every state
-Each control needs: default, hover, `:focus-visible` (a keyboard ring like the site's), active or pressed, and disabled. Anything that does work also needs working, done and failed states. Failure is shown in place, in the site's voice.
+## 4. Follow the site's states and themes
+Copy the site's own hover, focus ring, pressed and disabled treatments (measure them with `input` hover and `eval_in_page`). Follow light and dark through `page.theme` and `page.on("theme")`.
 
-Follow light and dark through `page.theme` and `page.on("theme")`, and honour `prefers-reduced-motion` in any animation.
-
-## 5. Critique pass
-After `run_tests` passes, `screenshot` the UI. Use `input` to hover and open it and screenshot those states too. Compare each piece against its neighbours:
-- size, alignment and baseline
-- font, colour, corner radius, spacing
-- icon size and weight
-
-Fix every mismatch you can name, then check the floor:
-- text contrast at least 4.5:1
-- click targets at least 24 px
-- reachable by keyboard
-- an `aria-label` on icon-only controls
-
-These mean you designed instead of matched: gradients, glows, shadows or pill shapes the site doesn't use, an accent colour it doesn't have, emoji icons, or a card wrapped around a single button. Replace them with what the site actually does.
+## 5. Compare with the neighbours
+In the critique (`/docs/skills/design.md` §5), hold each piece against the elements beside it: size, alignment and baseline; font, colour, radius and spacing; icon size and weight. Fix every mismatch you can name.

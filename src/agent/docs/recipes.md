@@ -177,6 +177,58 @@ import { ago } from "riff:dates";
 import * as v from "pkg:valibot";
 ```
 
+## Colour from artwork (album cover, thumbnail, poster)
+Capabilities: `image`; from another origin also `network` + `connects` (YouTube thumbnails: `https://i.ytimg.com`).
+```js
+import chroma from "pkg:chroma-js";
+import { unzlibSync } from "pkg:fflate";
+
+const N = 48;
+// RGBA bytes of a canvas PNG.
+function pixels(png) {
+  const b = Uint8Array.from(atob(png.slice(png.indexOf(",") + 1)), (c) => c.charCodeAt(0));
+  const u32 = (o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  if (b[24] !== 8 || b[25] !== 6) throw new Error("not RGBA");
+  const w = u32(16) * 4, h = u32(20), data = [];
+  for (let o = 8; o < b.length; o += 12 + u32(o)) if (u32(o + 4) === 0x49444154) data.push(...b.subarray(o + 8, o + 8 + u32(o)));
+  const raw = unzlibSync(new Uint8Array(data)), out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = x > 3 ? out[i - 4] : 0, u = y ? out[i - w] : 0, c = x > 3 && y ? out[i - w - 4] : 0;
+    const dl = Math.abs(u - c), du = Math.abs(l - c), dc = Math.abs(l + u - 2 * c);
+    const paeth = dl <= du && dl <= dc ? l : du <= dc ? u : c;
+    out[i] = raw[y * (w + 1) + 1 + x] + [0, l, u, (l + u) >> 1, paeth][raw[y * (w + 1)]];
+  }
+  return out;
+}
+// Strong colours first; skips black (bars) and transparent pixels.
+function mainColors(px) {
+  const groups = new Map();
+  for (let i = 0; i < px.length; i += 4) {
+    const c = [px[i], px[i + 1], px[i + 2]];
+    if (px[i + 3] < 128 || Math.max(...c) < 24) continue;
+    const key = c.map((v) => v >> 5).join(), g = groups.get(key) ?? { n: 0, sum: [0, 0, 0] };
+    g.n++;
+    c.forEach((v, k) => (g.sum[k] += v));
+    groups.set(key, g);
+  }
+  const score = (g) => g.n * (0.2 + (Math.max(...g.sum) - Math.min(...g.sum)) / g.n / 255);
+  return [...groups.values()].sort((a, b) => score(b) - score(a)).map((g) => chroma(g.sum.map((s) => s / g.n)).hex());
+}
+// A background that `text` is readable on.
+async function surfaceFrom(src, text, fallback) {
+  try {
+    const art = await image.load(src);
+    let c = chroma(mainColors(pixels(image.canvas(N, N).draw(art, 0, 0, N, N).toDataURL()))[0] ?? fallback);
+    for (let i = 0; i < 40 && chroma.contrast(text, c) < 4.5; i++) c = c.darken(0.2);
+    return c.hex();
+  } catch (e) {
+    log("no colour from the art:", e.message);
+    return fallback;
+  }
+}
+```
+Pass the dimmest text colour as `text`; rerun for each new item. Probes can't use `image`: `log()` the result and read it with `console`.
+
 ## Load a package when it's needed (export to Excel, PDF, zip)
 Capabilities: `dom.write`, `download`. Large packages load on the click, so page visits cost nothing. Show that it's working, and say so when it fails.
 ```js

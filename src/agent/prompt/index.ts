@@ -1,5 +1,6 @@
 import { PACKAGE_NAMES, packageIndex } from "../../shared/packages.ts";
 import { runtimeIndex } from "../../shared/runtime-api.ts";
+import design from "../docs/skills/design.md" with { type: "text" };
 import explore from "../docs/skills/explore.md" with { type: "text" };
 import lifecycle from "../docs/skills/lifecycle.md" with { type: "text" };
 import nativeDesign from "../docs/skills/native-design.md" with { type: "text" };
@@ -24,7 +25,7 @@ export function parseSkill(text: string): Skill {
   return { name: m[1]!.trim(), description: m[2]!.trim(), body: text.slice(m[0].length).trim() };
 }
 
-export const SKILLS: Skill[] = [explore, lifecycle, testing, nativeDesign, themes, packages, repairs].map(parseSkill);
+export const SKILLS: Skill[] = [explore, lifecycle, testing, design, nativeDesign, themes, packages, repairs].map(parseSkill);
 
 /** Paths under docs/ that the agent host loads into the VFS (/docs/skills/<name>.md). */
 export const SKILL_DOCS = SKILLS.map((s) => `skills/${s.name}.md`);

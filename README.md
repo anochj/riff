@@ -59,4 +59,4 @@ bun run typecheck
 
 ## License
 
-MIT. The npm packages shipped for tweaks keep their own licences, in `src/packages/built/LICENSES.txt`.
+MIT. The npm packages shipped for tweaks keep their own licences, in `src/packages/built/LICENSES.txt`. The design playbooks adapt rules from [Impeccable](https://github.com/pbakaus/impeccable) (Apache 2.0, see `src/agent/docs/skills/NOTICE.txt`).

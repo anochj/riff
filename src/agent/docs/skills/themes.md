@@ -1,8 +1,13 @@
 ---
 name: themes
-description: Read before building a theme or restyling a whole site or app (dark or light mode, a colour scheme, new fonts, "make it look like…"). How to find the site's design tokens, design a full palette, and cover every surface and state.
+description: Read before restyling a site (dark or light mode, colour scheme, fonts) or building or redesigning a component in a named look ("make the panel look like Spotify"). How to find design tokens, build a full palette, cover every surface, and work from a reference spec instead of a vague memory.
 ---
-# Themes
+# Themes and custom looks
+
+- **Restyling the site:** §1–5. Components you add to it use the same roles (§2), so they change with the theme.
+- **One component in a named look** ("make the lyrics panel look like Spotify"): §6.
+
+Both: `/docs/skills/design.md` for the quality bar and the critique.
 
 A theme is finished when no surface keeps the site's original look, in any state, on any page the person uses. Recolouring the main background is the first 10%. The person notices the other 90% every day: a white menu, a grey input, a bright code block, an old-colour hover.
 
@@ -50,3 +55,48 @@ Assert styles on the surfaces that matter, not only the page background:
 - one hover-only element, if the theme changes one
 
 End the main test with `expect(tweak).toHaveNoErrors()`.
+
+## 6. Custom components in a named look
+"Like Spotify" means the person should recognise it with the logo covered. Colours picked from a feeling about the brand can't do that; a spec can.
+
+### Gather evidence
+Best first, and note which one each value came from:
+1. A screenshot the person attached. Measure it: proportions, sizes relative to each other, what is absent.
+2. `web_search` for the product's published design tokens, and for community themes and clones of it. Their CSS names the real colour roles. Third-party values are evidence, not fact.
+3. Your memory of the product, marked as memory.
+
+The test tab can't open other sites. If the look rests mostly on memory, say so in the final message and that a screenshot would get it closer.
+
+### Write the spec
+Put it in the plan before any CSS:
+
+| Row | What to pin down |
+|---|---|
+| Surface | solid, image or gradient; which colour and where it comes from; edge, radius, depth |
+| Colour roles | one colour per meaning or state (current, past, upcoming) |
+| Type | face, sizes, weights, line height, letter-spacing, alignment |
+| Space | padding, gaps, how much content fits in view |
+| Controls | which exist, their shape, when they appear |
+| Behaviour | what moves, when, how fast; what a click does |
+| Signature | the 2–3 traits that identify it with the logo covered |
+| Absent | what this product leaves out here (headers, outlines, dividers, icons, badges) |
+
+**Absent** matters most. Generated UI goes wrong by adding what the reference never had.
+
+### Start from blank
+When redesigning a component you already built, keep its data, behaviour, anchors and tests, and delete its markup and CSS. The person rejected that look. New colours over old structure gives neither look.
+
+### Build
+- Use `el()` or `html()` with your own class prefix, styled by `addStyle` in the page or by `layer({ css })`. `ui.*` widgets have a fixed look that can't be restyled.
+- The component wears the reference's look. The button that opens it sits among the site's controls, so it follows `/docs/skills/native-design.md`.
+- Fonts: CSS can load files only from the site, `connects` or `data:`, with no `@import`. Use the closest face the page or system has, and match size, weight, width and letter-spacing.
+- Colour from artwork: read it from the image with the "Colour from artwork" recipe in `/docs/recipes.md`. The most common colour is often paper or black bars, so the recipe prefers a strong one and darkens it until text is readable. Give it a colour from the spec as the fallback.
+- A list that follows playback: move it with `transform`. `scrollIntoView()` scrolls the whole page too.
+- Borrow the look, not the identity: no logo or product name unless the person asked.
+
+### Compare
+Screenshot and go through the spec row by row: matches, differs, or extra. Fix every "differs" and delete every "extra". Then run the critique in `/docs/skills/design.md` §5.
+
+**Example.** "Redesign the lyrics panel to look like Spotify."
+- *Mood, not spec:* a plum gradient card with a translucent outline, an icon tile and "Lyrics" title, a "Synced lyrics" label, a side bar on the current line, pale lines all one weight, dividers, two pill buttons, and half the panel empty. Every part was added; none came from the reference.
+- *From a spec* (confirm each value with evidence first): the lyrics are the whole design. One solid surface, large bold left-aligned lines filling the height, and three clearly different line colours. The current line stays in view as the song plays, clicking a line seeks, and the source credit is small after the last line. No header, outline, divider or icon.
