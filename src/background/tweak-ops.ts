@@ -18,6 +18,7 @@ import { onTweakSites } from "../shared/sites.ts";
 export { readLimited };
 import { stateProbeSource, type StateRequest } from "../shared/state-probe.ts";
 import { accessToken } from "./auth.ts";
+import { checkDownload, downloadUrl, type DownloadsApi } from "./downloads.ts";
 import { loadForTweak } from "./packages.ts";
 import { currentVersion, db, draftJobFor, resolveToken } from "./tweaks.ts";
 
@@ -274,7 +275,6 @@ async function secretHeaders(c: Caller, origin: string): Promise<Record<string, 
 // ── Network ─────────────────────────────────────────────────────────────────
 
 const MAX_BODY = 2 * 1024 * 1024;
-const MAX_DOWNLOAD = 25 * 1024 * 1024;
 const FORBIDDEN_HEADERS = /^(cookie|host|origin|referer|content-length|connection|sec-|proxy-|x-riff)/i;
 
 function siteOf(url: string | undefined): string | undefined {
@@ -792,20 +792,24 @@ export async function handleCall(c: Caller, op: string, a: Record<string, any>, 
     }
     case "download": {
       need(c, "download");
-      let url = String(a.url);
-      if (!url.startsWith("data:")) {
-        const u = new URL(url, c.url ?? undefined);
-        const ok = sameSite(c, u.href) || (c.manifest.connects ?? []).includes(u.origin);
-        if (!ok) throw new Error("download: the URL must be on the page's site, a connects origin, or data");
-        if (c.draft) return void spy(c, "download", { filename: a.filename, url: u.href });
-        // Riff fetches it itself, never following redirects (Codex review: Chrome's downloader would
-        // follow one to any origin): the page's own site with its cookies, connects origins without.
-        url = sameSite(c, u.href) && c.tabId !== undefined
-          ? String((await pageFetch(c, u.href, { method: "GET", headers: {} }, "dataUrl", MAX_DOWNLOAD)).body)
-          : bytesToDataUrl(await readLimited(await fetch(u.href, { credentials: "omit", redirect: "error" }), MAX_DOWNLOAD, 60_000), "");
+      const url = String(a.url);
+      if (url.startsWith("data:")) {
+        if (c.draft) return void spy(c, "download", { filename: a.filename, bytes: url.length });
+        await chrome.downloads.download({ url, filename: String(a.filename), saveAs: false, conflictAction: "uniquify" });
+        return null;
       }
-      if (c.draft) return void spy(c, "download", { filename: a.filename, bytes: url.length });
-      await chrome.downloads.download({ url, filename: String(a.filename), saveAs: false, conflictAction: "uniquify" });
+      const allowed = (href: string) => {
+        const u = new URL(href);
+        return (u.protocol === "https:" || u.protocol === "http:") && (sameSite(c, u.href) || (c.manifest.connects ?? []).includes(u.origin));
+      };
+      const u = new URL(url, c.url ?? undefined);
+      if (!allowed(u.href)) throw new Error("download: the URL must be on the page's site, a connects origin, or data");
+      // Chrome's downloader streams to disk (no size limit) with the person's cookies, and follows
+      // redirects; the file is discarded if it ends up on an origin the tweak can't use. Drafts run
+      // the same download and discard it once Chrome reaches the file, so tests see live behaviour.
+      const downloads = chrome.downloads as unknown as DownloadsApi;
+      if (c.draft) return void spy(c, "download", { filename: a.filename, url: u.href, ...(await checkDownload(downloads, u.href, String(a.filename), allowed)) });
+      await downloadUrl(downloads, u.href, String(a.filename), allowed);
       return null;
     }
     case "notify": {

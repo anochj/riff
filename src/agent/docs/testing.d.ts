@@ -47,7 +47,10 @@ interface Matchers {
   toHaveNoErrors(): Promise<void>;
   toSatisfyPostcondition(actionId: string): Promise<void>;
   /** expect(tweak).toHaveCalled("notify", { title: /done/i }). APIs: "notify", "download", "tabs.open", "tabs.go",
-   *  "clipboard", "menu.add", "speak", "block", "site:<actionId>". Values in `partial` may be RegExps. */
+   *  "clipboard", "menu.add", "speak", "block", "site:<actionId>". Values in `partial` may be RegExps.
+   *  A URL download really starts in tests and is discarded once Chrome reaches the file, so it fails as it would live
+   *  (server errors, redirects off the tweak's sites, streams). Its record has { filename, url, finalUrl, type, bytes }:
+   *  expect(tweak).toHaveCalled("download", { type: /^video\// }). */
   toHaveCalled(api: string, partial?: Record<string, unknown>): Promise<void>;
   readonly not: Matchers;
 }

@@ -300,7 +300,11 @@ declare const net: {
 };
 /** [clipboard] Call from a click handler. */
 declare const clipboard: { write(data: string | { text: string; html?: string }): Promise<void> };
-/** [download] Save a file: text, a Blob, { text, type }, or { url } on the site / a connects origin. */
+/** [download] Save a file: text, a Blob, { text, type }, or { url } on the site / a connects origin.
+ *  { url } is saved by Chrome's downloader with the person's cookies, any size. It follows redirects, but rejects
+ *  (and cancels the file) when the final URL is on an origin outside the site and connects. Rejects when Chrome
+ *  can't fetch it (e.g. "download failed: SERVER_FORBIDDEN") and for streaming playlists (.m3u8/.mpd), which aren't files.
+ *  Show that failure to the person where they clicked. */
 declare function download(filename: string, data: string | Blob | { text: string; type?: string } | { url: string }): Promise<void>;
 /** [notify] A system notification; onClick focuses this tab and runs. */
 declare function notify(o: { title: string; body?: string; onClick?: () => void }): void;
