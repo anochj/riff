@@ -40,7 +40,9 @@ textarea:focus-visible { outline: none; }
 ::-webkit-scrollbar-thumb { background: rgba(214, 226, 240, 0.1); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
-.panel { height: 100%; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+/* clip, not hidden: a hidden box still scrolls from script, and focusing the message box while Chrome is
+   still opening the panel (nearly zero width) would leave the whole panel shifted sideways. */
+.panel { height: 100%; display: flex; flex-direction: column; position: relative; overflow: clip; }
 .screen { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .layer { position: relative; z-index: 1; }
 .pond { position: absolute; top: 0; left: 0; image-rendering: pixelated; pointer-events: none; z-index: 0; opacity: 0.85; transition: opacity 0.45s ease; }
