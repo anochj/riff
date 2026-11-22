@@ -10,8 +10,10 @@ import { call, type TweakFiles } from "../shared/rpc.ts";
 import { draftCodeIssues } from "../checker/draft.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
 import { applyPatch } from "./apply-patch.ts";
+import { watchPageReads } from "./page-text.ts";
 import { createV2Tools } from "./tools-v2.ts";
 import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
+import { webSearchTool, type WebSearch } from "./web-search.ts";
 
 /**
  * Fast feedback after an edit (SPEC §8): lint tweak.js with the checker and validate manifest.json.
@@ -68,6 +70,8 @@ export interface ToolContext {
   /** Runs tests.js in the sandboxed harness against the job's test tab (offscreen harness-host). */
   runTests(files: TweakFiles): Promise<{ results: { name: string; ok: boolean; ms: number; error?: string }[]; loadError?: string }>;
   setPassedDraftHash(hash: string | undefined): void;
+  /** Web search (absent in repairs: nobody is watching those). */
+  search?: WebSearch;
   /** Ask the person a question and wait for the answer (absent in jobs nobody watches). */
   /** `origins`: Chrome site access the panel requests when the person picks "Allow". */
   ask?(question: string, options: string[], extra?: { origins?: string[] }): Promise<string>;
@@ -136,15 +140,10 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
         },
       ]
     : [];
-  /** Recent page text the agent read (inspect/probe output): web_fetch refuses URLs carrying it. */
+  /** What the page tools returned lately: web_fetch and web_search refuse to send it out. */
   const recentPageText: string[] = [];
-  const remember = (t: string) => {
-    recentPageText.push(t.slice(0, 20_000));
-    if (recentPageText.length > 8) recentPageText.shift();
-    return t;
-  };
   const v2 = createV2Tools(ctx, page, recentPageText);
-  return [
+  const tools: AgentTool<any>[] = [
     ...askTool,
     ...v2,
     {
@@ -212,7 +211,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       parameters: obj({ ref: str("Optional ref to scope the snapshot to") }),
       async execute(_id, { ref }: { ref?: string }) {
         await page();
-        return text(remember((await call("page.inspect", { jobId: ctx.jobId, ref })).text || "(empty page)"));
+        return text((await call("page.inspect", { jobId: ctx.jobId, ref })).text || "(empty page)");
       },
     },
     {
@@ -239,7 +238,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       async execute(_id, { code }: { code: string }) {
         await page();
         const { result } = await call("page.probe", { jobId: ctx.jobId, manifest: draftManifest(ctx), code });
-        return text(remember(JSON.stringify(result, null, 2) ?? "undefined"));
+        return text(JSON.stringify(result, null, 2) ?? "undefined");
       },
     },
     {
@@ -347,4 +346,5 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
       },
     },
   ];
+  return [...watchPageReads(tools, recentPageText), ...(ctx.search ? [webSearchTool(ctx.search, () => recentPageText)] : [])];
 }

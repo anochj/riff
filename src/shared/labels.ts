@@ -12,6 +12,7 @@ export const TOOL_LABELS: Record<string, { now: string; done: string }> = {
   screenshot: { now: "Taking a look", done: "Took a look" },
   console: { now: "Checking for errors", done: "Checked for errors" },
   reload: { now: "Reloading the page", done: "Reloaded the page" },
+  web_search: { now: "Searching the web", done: "Searched the web" },
   run_tests: { now: "Testing it", done: "Tested it in a background tab" },
   install: { now: "Turning it on", done: "Turned it on" },
   read: { now: "Reading", done: "Read the current version" },

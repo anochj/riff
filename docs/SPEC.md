@@ -180,7 +180,7 @@ These constants are confirmed from pi-ai 1.5.2's working implementation:
 - **Endpoint:** `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access>`. The call is made from the offscreen document; host permission for `api.openai.com` avoids CORS problems.
 - **Required:** `store: false` and `stream: true` on every request. `previous_response_id` is not allowed, so the full context is resent each turn, with `include: ["reasoning.encrypted_content"]` to carry reasoning forward.
 - **Rejected fields:** `temperature`, `max_output_tokens`, `metadata`, `user`, and system-role input items. pi-ai sends the prompt as a `developer` message for reasoning models.
-- **No hosted tools.** All tools are function tools.
+- **Hosted tools:** only `web_search` is accepted, subject to model and workspace policy (OpenAI's preview limits; confirmed with a Riff SIWC token on `gpt-6.2-sol`, 2026-11-21). Riff uses it only in the separate request behind the agent's `web_search` function tool. Every tool in the agent's own requests is a function tool.
 - The history prefix is never edited (newer models drop reasoning items after prefix edits). Compaction happens only at job boundaries (§5.6).
 - **Already handled by pi-ai's `openai-responses` API:**
   - it sends `store: false`

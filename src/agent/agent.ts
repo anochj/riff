@@ -5,12 +5,14 @@
 import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { createModels, type Api, type Model } from "@earendil-works/pi-ai";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { pickChatModel, searchWeb } from "../auth/openai.ts";
 import { call } from "../shared/rpc.ts";
 import { matchesUrl, type TweakManifest } from "../shared/manifest.ts";
 import { gate } from "./gate.ts";
 import { systemPrompt, type JobKind } from "./prompt/index.ts";
 import { createTools, type PlanItem, type ToolContext } from "./tools.ts";
 import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
+import type { WebSearch } from "./web-search.ts";
 
 export const BUDGET = { maxTurns: 40, maxToolCalls: 120, maxWallMs: 20 * 60 * 1000 } as const;
 /** Builds and refines can be app-sized (docs/RUNTIME_EXPANSION.md §5.3); repairs keep the tight budget. */
@@ -24,6 +26,17 @@ export const riffStream = riffModels.streamSimple.bind(riffModels);
 
 /** The service worker is the only token refresher (SPEC §4.2); ask it before every request. */
 export const riffApiKey = async (): Promise<string> => (await call("auth.accessToken", {})).token;
+
+const SEARCH_TIMEOUT_MS = 90_000;
+
+/** Web search on the job's own model, as a separate request that carries only the query. */
+const riffSearch = (modelId: string): WebSearch => async (query, signal) => {
+  const { models } = await call("models.list", {});
+  const model = models.find((m) => m.id === modelId) ?? pickChatModel(models);
+  if (!model) throw new Error("no usable chat model for this ChatGPT account");
+  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+  return searchWeb(await riffApiKey(), model, query, fetch, signal ? AbortSignal.any([signal, timeout]) : timeout);
+};
 
 export interface RiffJob {
   id: string;
@@ -79,6 +92,8 @@ export function createRiffAgent(job: RiffJob): Agent {
         runTests: job.runTests,
         setPassedDraftHash: job.setPassedDraftHash,
         ask,
+        // Repairs run unattended, so they don't search (RUNTIME_EXPANSION §13.1).
+        search: job.kind === "repair" ? undefined : riffSearch(job.model.id),
       }),
     },
     streamFn: riffStream,

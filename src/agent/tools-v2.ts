@@ -6,6 +6,7 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { CAPABILITY_TIER, disclosures, partHosts, siteActionScope, tierOf, type TweakManifest } from "../shared/manifest.ts";
 import { call } from "../shared/rpc.ts";
+import { repeatsPage } from "./page-text.ts";
 import { redactBody, redactUrl, redactValue } from "./redact.ts";
 import { draftManifest, truncate, type ToolContext } from "./tools.ts";
 
@@ -23,7 +24,8 @@ export const DOC_HOSTS = [
 
 /**
  * Refuse URLs that could carry page data out (docs/RUNTIME_EXPANSION.md §9.1): long query values,
- * long path segments, or text from the job's recent page reads.
+ * long path segments, or text from the job's recent page reads. Short phrases are fine (a song title
+ * to sample a lyrics API).
  */
 export function exfiltrationRisk(url: string, recentPageText: string[] = []): string | undefined {
   let u: URL;
@@ -34,7 +36,11 @@ export function exfiltrationRisk(url: string, recentPageText: string[] = []): st
   }
   if (u.username || u.password) return "URLs with credentials are not allowed";
   if (u.search.length > 300) return "the query string is too long";
-  for (const [, v] of u.searchParams) if (v.length > 120 || /\s{1}\S+\s\S+\s\S+\s/.test(v)) return "a query value looks like page text";
+  for (const [, v] of u.searchParams) {
+    if (v.length > 120) return "a query value is too long";
+    // Only worded values: ids and version hashes from the page are how a site's own URLs work.
+    if (/\s/.test(v) && repeatsPage(v, recentPageText)) return "a query value contains text read from the page";
+  }
   if (u.pathname.split("/").some((seg) => seg.length > 120)) return "a path segment is too long";
   const hay = decodeURIComponent(`${u.pathname} ${u.search}`).toLowerCase();
   for (const t of recentPageText) {
