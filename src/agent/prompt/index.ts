@@ -1,7 +1,40 @@
 import { runtimeIndex } from "../../shared/runtime-api.ts";
+import explore from "../docs/skills/explore.md" with { type: "text" };
+import lifecycle from "../docs/skills/lifecycle.md" with { type: "text" };
+import nativeDesign from "../docs/skills/native-design.md" with { type: "text" };
+import repairs from "../docs/skills/repairs.md" with { type: "text" };
+import testing from "../docs/skills/testing.md" with { type: "text" };
+import themes from "../docs/skills/themes.md" with { type: "text" };
 import template from "./system.md" with { type: "text" };
 
 export type JobKind = "build" | "refine" | "repair";
+
+export interface Skill {
+  name: string;
+  description: string;
+  body: string;
+}
+
+/** Skill files start with `---\nname: …\ndescription: …\n---`. */
+export function parseSkill(text: string): Skill {
+  const m = /^---\nname: (.+)\ndescription: (.+)\n---\n/.exec(text);
+  if (!m) throw new Error("skill file is missing its name/description header");
+  return { name: m[1]!.trim(), description: m[2]!.trim(), body: text.slice(m[0].length).trim() };
+}
+
+export const SKILLS: Skill[] = [explore, lifecycle, testing, nativeDesign, themes, repairs].map(parseSkill);
+
+/** Paths under docs/ that the agent host loads into the VFS (/docs/skills/<name>.md). */
+export const SKILL_DOCS = SKILLS.map((s) => `skills/${s.name}.md`);
+
+const REPAIR_SKILL = "repairs";
+
+/** One line per skill; repairs is inlined into repair jobs instead of listed. */
+export function skillsIndex(): string {
+  return SKILLS.filter((s) => s.name !== REPAIR_SKILL)
+    .map((s) => `- \`/docs/skills/${s.name}.md\`: ${s.description}`)
+    .join("\n");
+}
 
 const JOB_PREAMBLE: Record<JobKind, string> = {
   build: "This run: build a new tweak for the request below.",
@@ -13,5 +46,7 @@ const JOB_PREAMBLE: Record<JobKind, string> = {
 };
 
 export function systemPrompt(kind: JobKind): string {
-  return `${template.replace("{{RUNTIME_INDEX}}", runtimeIndex())}\n\n# This job\n${JOB_PREAMBLE[kind]}`;
+  const base = template.replace("{{RUNTIME_INDEX}}", runtimeIndex()).replace("{{SKILLS_INDEX}}", skillsIndex());
+  const repair = kind === "repair" ? `\n\n${SKILLS.find((s) => s.name === REPAIR_SKILL)!.body}` : "";
+  return `${base}\n\n# This job\n${JOB_PREAMBLE[kind]}${repair}`;
 }
