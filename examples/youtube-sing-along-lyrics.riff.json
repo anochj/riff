@@ -1,0 +1,243 @@
+{
+  "format": "riff/1",
+  "exportedAt": "2026-11-22T06:23:51.875Z",
+  "tweaks": [
+    {
+      "manifest": {
+        "id": "twk_09b07fcb599d42d1",
+        "name": "YouTube sing-along lyrics",
+        "intent": "On music videos, add a lyrics panel that I can follow and sing along with... kind of like Spotify's one, where you can also see which part to sing.\nThen: Is there a button that turns it off and on? I don't see it in Jesus in LA",
+        "version": 3,
+        "runtimeVersion": "2.0.0",
+        "matches": [
+          "*://www.youtube.com/*"
+        ],
+        "runAt": "document_idle",
+        "allFrames": false,
+        "world": "USER_SCRIPT",
+        "capabilities": [
+          "style",
+          "dom.write",
+          "media",
+          "storage",
+          "network"
+        ],
+        "connects": [
+          "https://lrclib.net"
+        ],
+        "anchors": [
+          {
+            "id": "watch",
+            "description": "Current YouTube watch page",
+            "selectors": [
+              "ytd-watch-flexy[video-id][role='main']",
+              "ytd-watch-flexy[video-id]#flexy",
+              "ytd-watch-flexy[video-id]:not([hidden])"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "metadata",
+            "description": "Current video details, tied to the video ID",
+            "selectors": [
+              "ytd-watch-metadata[video-id]",
+              "#below ytd-watch-metadata"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "side",
+            "description": "Sidebar beside the video",
+            "selectors": [
+              "ytd-watch-flexy #secondary-inner",
+              "#columns #secondary"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "below",
+            "description": "Space below the player in single-column layout",
+            "selectors": [
+              "ytd-watch-flexy #below",
+              "#primary-inner ytd-watch-metadata"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "title",
+            "description": "Current video title",
+            "selectors": [
+              "ytd-watch-metadata #title h1",
+              "h1.ytd-watch-metadata"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "titleRow",
+            "description": "Row beside the video title for the lyrics button",
+            "selectors": [
+              "ytd-watch-metadata #title-row",
+              "ytd-watch-metadata #title"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "genre",
+            "description": "YouTube video category",
+            "selectors": [
+              "meta[itemprop='genre']",
+              "meta[name='genre']"
+            ],
+            "required": false
+          },
+          {
+            "id": "owner",
+            "description": "Channel name for the current video",
+            "selectors": [
+              "ytd-watch-metadata #channel-name a",
+              "#owner #channel-name",
+              "ytd-video-owner-renderer yt-formatted-string.ytd-channel-name"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "movie",
+            "description": "YouTube player container",
+            "selectors": [
+              "#movie_player",
+              "[aria-label='YouTube Video Player']"
+            ],
+            "required": false
+          },
+          {
+            "id": "video",
+            "description": "Video whose playback drives lyric timing",
+            "selectors": [
+              "#movie_player video",
+              "video.html5-main-video"
+            ],
+            "required": false
+          },
+          {
+            "id": "lyrics",
+            "description": "Sing-along lyrics panel",
+            "selectors": [
+              "#riff-singalong",
+              "role=region[name=/^Lyrics$/i]"
+            ],
+            "required": false
+          },
+          {
+            "id": "matchedTrack",
+            "description": "Matched song in lyrics header",
+            "selectors": [
+              "[data-testid='riff-lyrics-song']",
+              "#riff-singalong .riff-lyrics-song"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "lyricsSwitch",
+            "description": "Show or hide the lyrics panel beside the video",
+            "selectors": [
+              "[data-testid='riff-lyrics-toggle']",
+              "role=button[name=/^(Show|Hide) lyrics$/i]"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "earlierControl",
+            "description": "Shift lyric timing one second earlier",
+            "selectors": [
+              "#riff-lyrics-earlier",
+              "role=button[name=/^Earlier$/i]"
+            ],
+            "required": false
+          },
+          {
+            "id": "resetControl",
+            "description": "Restore original lyric timing",
+            "selectors": [
+              "#riff-lyrics-adjust button[title='Restore original timing']",
+              "role=button[name=/^Reset$/i]"
+            ],
+            "required": false
+          },
+          {
+            "id": "timingControl",
+            "description": "Adjust lyric timing",
+            "selectors": [
+              "#riff-lyrics-timing",
+              "role=button[name=/^Timing$/i]"
+            ],
+            "required": false
+          },
+          {
+            "id": "status",
+            "description": "Lyrics panel status",
+            "selectors": [
+              "#riff-lyrics-status",
+              "#riff-singalong .riff-lyrics-status"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "highlightedLyric",
+            "description": "Currently highlighted lyric line",
+            "selectors": [
+              "#riff-singalong [aria-current='true']",
+              ".riff-lyrics-lines .riff-lyrics-line[aria-current='true']"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "lines",
+            "description": "Song lyrics in reading order",
+            "selectors": [
+              "#riff-singalong .riff-lyrics-lines",
+              "role=group[name=/^Song lyrics$/i]"
+            ],
+            "required": false
+          },
+          {
+            "id": "followControl",
+            "description": "Switch between all lyrics and following playback",
+            "selectors": [
+              "#riff-lyrics-all",
+              "role=button[name=/^(All lines|Follow playback)$/i]"
+            ],
+            "required": false,
+            "identity": "content"
+          },
+          {
+            "id": "search",
+            "description": "YouTube search box",
+            "selectors": [
+              "input[name='search_query']",
+              "role=combobox[name=/^Search$/i]"
+            ],
+            "required": false
+          }
+        ],
+        "actions": [],
+        "policy": {
+          "onBreak": "auto-fix",
+          "maxRepairsPerDay": 3
+        }
+      },
+      "code": "addStyle(`\nytd-watch-metadata :is(#title-row,#title):has(> #riff-lyrics-toggle) { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; }\n#riff-lyrics-toggle { flex:none; border:0; border-radius:20px; padding:0 16px; min-height:36px; white-space:nowrap; cursor:pointer; font:500 14px/20px Roboto,Arial,sans-serif; color:var(--yt-spec-text-primary,#0f0f0f); background:var(--yt-spec-badge-chip-background,rgba(0,0,0,.05)); }\n#riff-lyrics-toggle:hover { background:var(--yt-spec-button-chip-background-hover,rgba(0,0,0,.1)); }\n#riff-lyrics-toggle:active { opacity:.8; }\n#riff-lyrics-toggle:focus-visible { outline:2px solid var(--yt-spec-call-to-action,currentColor); outline-offset:2px; }\nhtml[dark] #riff-lyrics-toggle { color:var(--yt-spec-text-primary,#f1f1f1); background:var(--yt-spec-badge-chip-background,rgba(255,255,255,.1)); }\nhtml[dark] #riff-lyrics-toggle:hover { background:var(--yt-spec-button-chip-background-hover,rgba(255,255,255,.2)); }\n#riff-singalong { --ink:#0f0f0f; --muted:#565656; --surface:#fff; --chip:#f2f2f2; --hover:#e5e5e5; --border:rgba(0,0,0,.2); --accent:#065fd4; box-sizing:border-box; color:var(--ink); background:var(--surface); border:1px solid var(--border); border-radius:12px; margin:0 0 16px; font:400 14px/20px Roboto,Arial,sans-serif; overflow:hidden; }\nhtml[dark] #riff-singalong, [is-dark-theme] #riff-singalong { --ink:#f1f1f1; --muted:#aaa; --surface:#0f0f0f; --chip:#212121; --hover:#343434; --border:rgba(255,255,255,.2); --accent:#3ea6ff; }\n#below > #riff-singalong { margin-top:12px; }\n#riff-singalong[hidden], #riff-singalong [hidden] { display:none !important; }\n#riff-singalong .riff-lyrics-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px 8px 16px; background:var(--chip); }\n#riff-singalong h2 { margin:0; font:700 20px/28px Roboto,Arial,sans-serif; }\n#riff-singalong .riff-lyrics-song { font-size:12px; line-height:18px; color:var(--muted); }\n#riff-singalong button { border:0; border-radius:18px; font:500 12px/18px Roboto,Arial,sans-serif; color:inherit; background:var(--chip); min-height:30px; padding:4px 10px; cursor:pointer; }\n#riff-singalong button:hover { background:var(--hover); }\n#riff-singalong button:active { opacity:.8; }\n#riff-singalong button:focus-visible, #riff-singalong [tabindex]:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }\n#riff-singalong .riff-lyrics-status { color:var(--muted); font-size:12px; padding:8px 16px 4px; }\n#riff-singalong .riff-lyrics-lines { max-height:245px; overflow:auto; padding:4px 8px; }\n#riff-singalong .riff-lyrics-line { color:var(--muted); padding:5px 9px; min-height:24px; box-sizing:border-box; font-size:16px; line-height:22px; font-weight:600; overflow-wrap:anywhere; border-left:3px solid transparent; }\n#riff-singalong .riff-lyrics-line[aria-current=true] { color:var(--ink); font-weight:700; background:var(--chip); border-left-color:var(--accent); border-radius:4px 8px 8px 4px; }\n#riff-singalong .riff-lyrics-foot, #riff-singalong .riff-lyrics-adjust { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:8px 12px; }\n#riff-singalong .riff-lyrics-foot { border-top:1px solid var(--border); }\n#riff-singalong .riff-lyrics-source { margin-inline-start:auto; color:var(--muted); font-size:12px; }\n#riff-singalong output { color:var(--muted); font-size:12px; }\n`);\n\nconst clean = s => s.replace(/\\s*[(\\[][^)\\]]*[)\\]]/g, ' ').replace(/\\s+/g, ' ').trim();\nconst norm = s => clean(String(s ?? '')).normalize('NFKD').toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, '');\nconst musicMark = /\\b(?:official\\s+(?:music\\s+)?(?:video|audio|mv|lyric)|music video|lyric video|lyrics|visualizer|m\\s*\\/\\s*v)\\b/i;\nfunction identify(raw, owner) {\n  const quoted = raw.match(/^(.+?)\\s+['‘“\"](.+?)['’”\"]\\s+(?:official|m\\s*\\/\\s*v|mv|lyric|music video)/i);\n  if (quoted) return { artist: clean(quoted[1]), track: clean(quoted[2]) };\n  const title = clean(raw).replace(/\\s*(?:\\||[-–—])?\\s*(?:official\\s+(?:music\\s+)?(?:video|audio|mv)|m\\s*\\/\\s*v|lyric video)\\s*$/i, '').trim();\n  const pair = title.split(/\\s+[-–—]\\s+/, 2);\n  if (pair.length === 2 && pair.every(Boolean)) return { artist: pair[0], track: pair[1] };\n  return { artist: clean(owner).replace(/\\s*-\\s*Topic$|VEVO$/i, '').trim(), track: title };\n}\n\n// LRCLIB line format: [minutes:seconds.fraction], with optional repeated stamps and blank cues.\nfunction cuesFrom(lrc) {\n  const cues = [];\n  for (const row of String(lrc ?? '').slice(0, 100000).split(/\\r?\\n/)) {\n    const head = row.match(/^\\s*((?:\\[\\d{1,4}:\\d{2}(?:\\.\\d{1,3})?\\])+)/);\n    if (!head) continue;\n    const text = row.slice(head[0].length).trim();\n    for (const stamp of head[1].matchAll(/\\[(\\d+):(\\d{2}(?:\\.\\d+)?)\\]/g)) {\n      cues.push({ at: Number(stamp[1]) * 60 + Number(stamp[2]), text });\n    }\n  }\n  return cues.sort((a,b) => a.at - b.at).slice(0, 1500);\n}\n\nconst cache = new Map();\nasync function lookup(track, artist, duration) {\n  const key = JSON.stringify([track, artist]);\n  if (!cache.has(key)) {\n    const params = new URLSearchParams({ track_name:track, artist_name:artist });\n    const p = net.get('https://lrclib.net/api/search?' + params, { as:'json' }).then(data => {\n      if (!Array.isArray(data)) throw new Error('Unexpected lyrics response');\n      return data;\n    }).catch(e => { cache.delete(key); throw e; });\n    if (cache.size >= 30) cache.delete(cache.keys().next().value);\n    cache.set(key,p);\n  }\n  const rows = (await cache.get(key)).filter(r => r && norm(r.trackName) === norm(track) && norm(r.artistName) === norm(artist));\n  const rank = r => (r.syncedLyrics ? 0 : 1000) + (duration && r.duration ? Math.abs(r.duration-duration) : 0);\n  return rows.sort((a,b) => rank(a)-rank(b))[0];\n}\n\nconst idNow = () => url().path === '/watch' ? url().query.v || '' : '';\nconst pref = new Map();\nlet session = null, video = null;\nlet watchHandle = null, playerHandle = null, playback = null;\nlet stopDiscovery = null;\nlet videoListeners = [];\nfunction clearVideo() {\n  videoListeners.forEach(off => off());\n  videoListeners = [];\n  video = null; playback = null; playerHandle = null;\n}\nfunction bindVideo() {\n  const player = watchHandle?.$('#movie_player');\n  const next = player?.$('video') ?? null;\n  playerHandle = player;\n  if (next?.is('connected') && video?.is('connected') && next === video) return;\n  clearVideo();\n  playerHandle = player;\n  video = next;\n  playback = video ? media(video) : null;\n  if (video) videoListeners = ['timeupdate','seeking','seeked','loadedmetadata','emptied','playing','ended'].map(name => video.on(name,tick));\n}\nfunction stopWatch() {\n  stopDiscovery?.(); stopDiscovery = null;\n  watchHandle = null; clearVideo();\n  detachSwitch(); detach();\n}\nlet collapsed = false;\nlet switchButton = null;\nfunction alive(s) { return session === s && s.id === idNow(); }\nfunction detach() { session?.root.remove(); session = null; }\nfunction detachSwitch() { switchButton?.remove(); switchButton = null; }\nfunction button(label, handler, attrs = {}) {\n  return el('button', { text:label, attrs:{type:'button', ...attrs}, on:{click:handler} });\n}\nfunction toggleHidden(h, hidden) { h.setAttr('hidden', hidden ? '' : null); }\nfunction updateSwitch() {\n  switchButton?.setText(collapsed ? 'Show lyrics' : 'Hide lyrics');\n  switchButton?.setAttr('aria-expanded', String(!collapsed));\n  if (session) toggleHidden(session.root, collapsed);\n}\nfunction mountSwitch(row) {\n  if (!row) return;\n  if (!switchButton) {\n    switchButton = button(collapsed ? 'Show lyrics' : 'Hide lyrics', () => {\n      collapsed = !collapsed;\n      updateSwitch();\n      check();\n      tick();\n    }, {id:'riff-lyrics-toggle', 'data-testid':'riff-lyrics-toggle', 'aria-controls':'riff-singalong', 'aria-expanded':String(!collapsed)});\n  }\n  if (!row.$('#riff-lyrics-toggle') || !switchButton.is('connected')) {\n    row.insert('append',switchButton);\n  }\n}\nfunction create(id, title, host) {\n  const s = { id, title, lines:[], timed:false, follow:true, current:-2, offset:pref.get(id) ?? 0 };\n  s.song = el('div', {class:'riff-lyrics-song',attrs:{id:'riff-lyrics-song','data-testid':'riff-lyrics-song'}});\n  s.status = el('p', {class:'riff-lyrics-status',attrs:{role:'status',id:'riff-lyrics-status'},text:'Finding lyrics…'});\n  s.list = el('div', {class:'riff-lyrics-lines',attrs:{role:'group','aria-label':'Song lyrics',tabindex:'0',hidden:''}});\n  s.followBtn = button('All lines', () => {\n    s.follow = !s.follow;\n    s.followBtn.setText(s.follow ? 'All lines' : 'Follow playback');\n    tick();\n  }, {id:'riff-lyrics-all'});\n  const timing = button('Timing', () => {\n    const open = s.adjust.attr('hidden') !== null;\n    toggleHidden(s.adjust,!open);\n    timing.setAttr('aria-expanded',String(open));\n  }, {id:'riff-lyrics-timing','aria-expanded':'false','aria-controls':'riff-lyrics-adjust'});\n  s.offsetLabel = el('output', {attrs:{'aria-live':'polite'}});\n  const setOffset = (n) => {\n    s.offset = Math.max(-60,Math.min(60,n));\n    pref.set(id,s.offset);\n    store.set('offset:'+id,s.offset).catch(() => {});\n    displayOffset(s);\n    tick();\n  };\n  s.adjust = el('div', {class:'riff-lyrics-adjust',attrs:{hidden:'',id:'riff-lyrics-adjust'}},\n    button('Earlier', () => setOffset(s.offset - 1), {id:'riff-lyrics-earlier',title:'Show lyrics 1 second earlier'}),\n    button('Later', () => setOffset(s.offset + 1), {title:'Show lyrics 1 second later'}),\n    button('Reset', () => setOffset(0), {title:'Restore original timing'}), s.offsetLabel);\n  s.foot = el('div', {class:'riff-lyrics-foot',attrs:{hidden:''}}, s.followBtn,timing,\n    el('a', {class:'riff-lyrics-source',attrs:{href:'https://lrclib.net',target:'_blank',rel:'noopener noreferrer'},text:'LRCLIB'}));\n  const body = el('div',{attrs:{id:'riff-lyrics-body'}},s.status,s.list,s.foot,s.adjust);\n  s.root = el('section',{attrs:{id:'riff-singalong','aria-label':'Lyrics'}},\n    el('header',{class:'riff-lyrics-head'},el('div',null,el('h2',{text:'Lyrics'}),s.song)),body);\n  host.insert('prepend',s.root);\n  displayOffset(s);\n  if (!pref.has(id)) store.get('offset:'+id).then(n => {\n    if (alive(s) && !pref.has(id) && Number.isFinite(n)) { s.offset = n; displayOffset(s); tick(); }\n  }).catch(() => {});\n  return s;\n}\nfunction displayOffset(s) {\n  s.offsetLabel.setText(s.offset ? `${Math.abs(s.offset)} s ${s.offset < 0 ? 'earlier' : 'later'}` : 'Original timing');\n}\nfunction render(s, row) {\n  if (!row) { s.status.setText('No matching lyrics for this video.'); return; }\n  s.song.setText(`${row.trackName} · ${row.artistName}`);\n  const cues = cuesFrom(row.syncedLyrics);\n  const nextList = el('div', {class:'riff-lyrics-lines',attrs:{role:'group','aria-label':'Song lyrics',tabindex:'0',hidden:''}});\n  s.timed = cues.some(c => c.text);\n  s.lines = (s.timed ? cues : String(row.plainLyrics ?? '').slice(0,100000).split(/\\r?\\n/).map(text => ({text}))).map(c => {\n    const node = c.text ? el('div',{class:'riff-lyrics-line',attrs:{dir:'auto', ...(s.timed && s.follow ? {hidden:''} : {})},text:c.text}) : null;\n    if (node) nextList.insert('append',node);\n    return {...c,node};\n  });\n  s.list.insert('after', nextList);\n  s.list.remove(); s.list = nextList;\n  if (!s.lines.some(c => c.node)) { s.status.setText(row.instrumental ? 'This track is instrumental.' : 'No lyrics available for this track.'); return; }\n  if (!s.timed) {\n    s.status.setText('Lyrics are available without timing.');\n    toggleHidden(s.list,false);\n    return;\n  }\n  s.status.setText('Synced lyrics');\n  toggleHidden(s.foot,false);\n  tick();\n  toggleHidden(s.list,false);\n}\nfunction tick() {\n  const s = session;\n  if (!s || !alive(s) || collapsed || !s.timed) return;\n  const inAd = playerHandle?.matches('.ad-showing, .ad-interrupting');\n  const time = playback && !inAd ? playback.currentTime - s.offset : -Infinity;\n  let lo = 0, hi = s.lines.length;\n  while (lo < hi) {\n    const mid = (lo+hi) >>> 1;\n    if (s.lines[mid].at <= time) lo = mid+1; else hi = mid;\n  }\n  const current = lo-1;\n  if (s.current === current && s.renderedFollow === s.follow) return;\n  const previous = s.current;\n  const from = Math.max(0,Math.min(current-1,s.lines.length-5));\n  const indices = new Set([previous,current]);\n  if (s.renderedFollow !== s.follow) {\n    s.lines.forEach((line,i) => indices.add(i));\n  } else if (s.follow) {\n    for (let i = from; i < from+5; i++) indices.add(i);\n    for (let i = s.windowFrom; i < s.windowFrom+5; i++) indices.add(i);\n  }\n  for (const i of indices) {\n    const node = s.lines.at(i)?.node;\n    if (i < 0 || !node) continue;\n    const active = i === current;\n    if (active !== (node.attr('aria-current') === 'true')) node.setAttr('aria-current',active ? 'true' : null);\n    const hidden = s.follow && (i < from || i >= from+5);\n    if (hidden !== (node.attr('hidden') !== null)) toggleHidden(node,hidden);\n  }\n  s.current = current;\n  s.windowFrom = from;\n  s.renderedFollow = s.follow;\n}\n\nfunction ensure() {\n  const id = idNow();\n  if (session && session.id !== id) detach();\n  if (!id) return;\n  const watch = watchHandle;\n  if (!watch?.is('connected')) return;\n  const metadata = watch.$('ytd-watch-metadata');\n  if ((metadata?.attr('video-id') || watch?.attr('video-id')) !== id) return;\n  const heading = metadata?.$('#title h1') ?? metadata?.$('h1.ytd-watch-metadata');\n  const title = heading?.text().trim();\n  const owner = metadata?.$('#channel-name')?.text().trim() ?? '';\n  if (!title) return;\n  const genre = $('meta[itemprop=genre]') ?? $('meta[name=genre]');\n  const item = genre?.parent()?.attr('itemid') ?? '';\n  const knownMusic = item.includes('v='+id) && genre?.attr('content') === 'Music';\n  if (!knownMusic && !musicMark.test(title) && !/\\s-\\sTopic$|VEVO$/i.test(owner)) { detachSwitch(); return; }\n  const { track, artist } = identify(title,owner);\n  if (!track || !artist) return;\n  mountSwitch(metadata?.$('#title-row') ?? metadata?.$('#title') ?? heading.parent());\n  bindVideo();\n  const side = watch.$('#secondary-inner') ?? watch.$('#secondary');\n  const below = watch.$('#below') ?? metadata?.parent();\n  const host = side?.is('visible') ? side : below;\n  if (!host) return;\n  if (session && session.title !== title) detach();\n  if (session) {\n    if (!session.root.is('connected') || !host.$('#riff-singalong')) {\n      host.insert('prepend',session.root);\n    }\n    return;\n  }\n  if (collapsed) return;\n  const s = session = create(id,title,host);\n  const duration = playback?.duration ?? 0;\n  lookup(track,artist,Number.isFinite(duration) ? duration : 0).then(row => {\n    if (alive(s)) render(s,row);\n  }).catch(error => {\n    if (!alive(s)) return;\n    s.status.setText('Lyrics couldn’t load right now.');\n    log('Lyrics lookup failed',String(error));\n  });\n}\nconst check = throttle(() => { try { ensure(); } catch(e) { log('Lyrics panel',String(e)); } },100);\nlet previousId = '';\nonNavigate(() => {\n  const id = idNow();\n  if (id !== previousId) {\n    stopWatch();\n    previousId = id;\n    if (id) stopDiscovery = each('ytd-watch-flexy', h => {\n      watchHandle = h;\n      check();\n      const off = h.observe(check, {children:true,text:true,subtree:true,attrs:['video-id','has-metadata','is-two-columns_','theater']});\n      return () => {\n        off();\n        if (watchHandle === h) { watchHandle = null; clearVideo(); }\n      };\n    });\n  }\n  check();\n});\npage.on('resize',check);\npage.on('visibility',() => { if (page.visible) { check(); tick(); } });\ncleanup(stopWatch);\n",
+      "tests": "const omg = 'https://www.youtube.com/watch?v=sVTy_wmn5SU&list=RDMMsVTy_wmn5SU&start_radio=1';\nconst jesusInLA = 'https://www.youtube.com/watch?v=eNbUNSNdYu4&list=RDjR3rWCBeO6M&index=8';\n\nasync function openVideo(page, anchor, link) {\n  try {\n    await page.goto(link);\n  } catch (error) {\n    // YouTube can replace its document during navigation before the test tab attaches.\n    if (!String(error).includes('Could not find node with given id')) throw error;\n  }\n  await page.waitFor(anchor('title'), { state:'visible' });\n  await page.waitFor(anchor('lyrics'), { state:'visible' });\n}\n\nasync function clickControl(page, target) {\n  await page.hover(target);\n  await page.click(target);\n}\n\ntest('shows the matched, timed lyrics without covering YouTube controls', async ({ page, anchor, tweak }) => {\n  await openVideo(page, anchor, omg);\n  await expect(anchor('lyrics')).toBeVisible();\n  await expect(anchor('matchedTrack')).toHaveText('OMG · NewJeans');\n  await expect(anchor('status')).toHaveText('Synced lyrics');\n  await expect(anchor('lines')).toContainText(/Only you/i);\n  await expect(anchor('search')).toBeVisible();\n  await expect(tweak).toHaveNoErrors();\n});\n\ntest('emphasizes the line at the adjusted playback position', async ({ page, anchor }) => {\n  await openVideo(page, anchor, omg);\n  await expect(anchor('status')).toHaveText('Synced lyrics');\n  await clickControl(page, anchor('timingControl'));\n  await clickControl(page, anchor('resetControl'));\n  await clickControl(page, anchor('earlierControl'));\n  await page.click(anchor('earlierControl'));\n  await page.click(anchor('earlierControl'));\n  await expect(anchor('highlightedLyric')).toBeVisible();\n  await expect(anchor('highlightedLyric')).toContainText(/about you, baby/i);\n  await page.click(anchor('resetControl'));\n});\n\ntest('can open a scrollable view of every lyric line and return to follow mode', async ({ page, anchor }) => {\n  await openVideo(page, anchor, omg);\n  await expect(anchor('status')).toHaveText('Synced lyrics');\n  await clickControl(page, anchor('followControl'));\n  await expect(anchor('lines')).toHaveStyle('overflow-y', 'auto');\n  await expect(anchor('followControl')).toHaveText('Follow playback');\n  await page.click(anchor('followControl'));\n  await expect(anchor('followControl')).toHaveText('All lines');\n});\n\ntest('can hide and show the lyrics without losing the song', async ({ page, anchor }) => {\n  await openVideo(page, anchor, omg);\n  await expect(anchor('lines')).toBeVisible();\n  await clickControl(page, anchor('lyricsSwitch'));\n  await expect(anchor('lines')).toBeHidden();\n  await clickControl(page, anchor('lyricsSwitch'));\n  await expect(anchor('lines')).toBeVisible();\n  await expect(anchor('matchedTrack')).toHaveText('OMG · NewJeans');\n});\n\ntest('replaces the lyrics and keeps the switch accessible when opening Jesus in LA in a mix', async ({ page, anchor, tweak }) => {\n  await openVideo(page, anchor, omg);\n  await expect(anchor('matchedTrack')).toHaveText('OMG · NewJeans');\n  await openVideo(page, anchor, jesusInLA);\n  await expect(anchor('lyricsSwitch')).toBeVisible();\n  await expect(anchor('lyricsSwitch')).toHaveText('Hide lyrics');\n  await expect(anchor('titleRow')).toContainText(/Jesus in LA.*Hide lyrics/is);\n  await expect(anchor('matchedTrack')).toHaveText(/Jesus in LA · Alec Benjamin/i);\n  await expect(anchor('status')).toHaveText('Synced lyrics');\n  await clickControl(page, anchor('lyricsSwitch'));\n  await expect(anchor('lyrics')).toBeHidden();\n  await expect(anchor('lyricsSwitch')).toBeVisible();\n  await expect(anchor('lyricsSwitch')).toHaveText('Show lyrics');\n  await clickControl(page, anchor('lyricsSwitch'));\n  await expect(anchor('lines')).toBeVisible();\n  await expect(anchor('lyricsSwitch')).toHaveText('Hide lyrics');\n  await expect(tweak).toHaveNoErrors();\n});\n"
+    }
+  ]
+}

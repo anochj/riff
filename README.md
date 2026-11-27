@@ -37,6 +37,29 @@ bun test
 bun run typecheck
 ```
 
+## Performance checks
+
+The opt-in live performance check uses a separate headless Chrome profile and fixture lyrics:
+
+```bash
+bun run build
+# Install playwright-core separately, or set PLAYWRIGHT_MODULE to an existing module path.
+bun scripts/benchmark-youtube.ts
+```
+
+It compares YouTube alone with the updated lyrics example across search loading, scrolling,
+clicking a video, and loading another video directly. It records three samples per scenario,
+main-thread busy time, readiness, long tasks, and panel presence in
+`/private/tmp/riff-youtube-performance.json`. `ORIGINAL_TWEAK` adds an exported original tweak
+on the fixed runtime; `LEGACY_RUNTIME` additionally compares a previous runtime bundle.
+`REPEATS`, `WINDOW_MS`, `CHROME`, and `RESULTS` configure the run. `CHECK_PERFORMANCE=1`
+fails the run if median CPU overhead exceeds 5 percentage points on search or 10 on video,
+median readiness regresses by more than 300 ms, or the longest task grows by over 100 ms.
+Live network results vary;
+compare repeated runs and require the panel to work, not just lower CPU use.
+
+The checker-validated import is `examples/youtube-sing-along-lyrics.riff.json`.
+
 ## Layout
 
 | Path | What |
