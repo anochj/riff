@@ -26,8 +26,10 @@ export function ensureLockdown(): void {
       localeTaming: "unsafe",
     });
   } catch (err) {
-    // Another tweak sharing this world already locked it down (SPEC §7.3 world overflow).
-    if (!/lockdown/i.test(String((err as Error)?.message))) throw err;
+    // Another runtime copy already locked this world down: a tweak sharing it (SPEC §7.3 world overflow),
+    // another of this tweak's own scripts, or an earlier probe. Only if it finished: the frozen
+    // prototype is lockdown's last step.
+    if (!/SES_ALREADY_LOCKED_DOWN/.test(String((err as Error)?.message)) || !Object.isFrozen(Object.prototype)) throw err;
   }
   locked = true;
 }

@@ -34,6 +34,9 @@ const { safeWebGlobals } = await import("./sandbox.js");
 const web = safeWebGlobals();
 r.eventTargetFrozen = Object.isFrozen(EventTarget.prototype);
 r.noAbortController = !("AbortController" in web);
+// Another runtime copy in the same world (an overflowed tweak, a second script, a probe): still runs, still confined.
+const second = await import("./sandbox.js?second");
+try { r.second = await second.evaluateBody("return [typeof process, typeof Math.random()];", g); } catch (e) { r.second = "threw: " + e.message; }
 console.log(JSON.stringify(r));`,
   );
   const p = Bun.spawnSync([node!, `${dir}/run.mjs`], { stderr: "pipe" });
@@ -54,6 +57,7 @@ console.log(JSON.stringify(r));`,
   expect(r.intl).toBe("1,234");
   expect(r.eventTargetFrozen).toBe(true);
   expect(r.noAbortController).toBe(true);
+  expect(r.second).toEqual(["undefined", "number"]);
 }, 30_000);
 
 test.skipIf(!node)("runtime.js as built (classic, strict) initializes SES, and can be injected again after lockdown", async () => {

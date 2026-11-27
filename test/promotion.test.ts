@@ -7,6 +7,7 @@ const local: Record<string, unknown> = {};
 const register = mock(async () => {});
 (globalThis as any).chrome = {
   storage: { local: { get: async (k: string) => ({ [k]: local[k] }), set: async (o: Record<string, unknown>) => Object.assign(local, o) } },
+  runtime: { getURL: (p: string) => `data:text/javascript,${p}` },
   userScripts: { configureWorld: mock(async () => {}), getScripts: async () => [], register, update: register },
 };
 

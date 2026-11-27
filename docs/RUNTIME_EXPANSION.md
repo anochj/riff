@@ -500,5 +500,5 @@ These were decided but not part of the M4–M9 build. §13.1 has since been buil
   - DNR rules
   - context menus
   - the background and tweak-page sandboxes
-- **World overflow** (more than 9 tweaks on one page share a world): `runtime.js` and `ses` load twice in that world. Lockdown is guarded, but re-running the SES shim after lockdown is untested.
+- **World overflow** (more than 10 tweaks on one page): the rest share the default world, where `runtime.js` runs once per tweak. SES isn't loaded again there and the second `lockdown()` is recognised (`SES_ALREADY_LOCKED_DOWN`); verified with 13 tweaks on Chrome 156. Full-access tweaks don't start there (SPEC §7.3).
 - **Repair healing for endpoints and state** (§8) is not wired yet. Drift shows up as errors and failed postconditions, which already trigger repairs, but endpoint/state fingerprints are not stored.

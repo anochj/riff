@@ -207,17 +207,23 @@ interface BootReply {
   disabled?: boolean;
   fingerprints?: Record<string, StoredFingerprints>;
   settings?: Record<string, unknown>;
+  /** Full-access tweaks only: the service worker found this tweak in its own world, not the shared default one. */
+  ownWorld?: boolean;
 }
 
 /** Resolves with the body's return value (used by run_tests and probes via userScripts.execute). */
 async function boot(info: BootInfo, body: string): Promise<unknown> {
   delete (globalThis as any).__riff;
-  // Lets the test tab confirm the draft booted from its document_start registration.
-  (globalThis as any).__riffBooted = info.id;
-  // Lets the SW confirm which version started after a reload (E2E M2: a reload can beat registration).
-  (globalThis as any).__riffBootedVersion = info.version;
-  // Lets the test tab tell this draft from an older one of the same tweak.
-  (globalThis as any).__riffBootedDraft = info.draft ?? null;
+  // What booted in this world (registry.bootMarker reads it): confirms that a draft started from its
+  // document_start registration and is not an older one, and which version started after a reload
+  // (E2E M2: a reload can beat registration). Keyed by tweak: past Chrome's limit of 10 worlds per
+  // document, several tweaks share the default world (SPEC §7.3).
+  // Own property: an element with that id on the page must not stand in for it.
+  if (!Object.hasOwn(globalThis, "__riffBoots")) Object.defineProperty(globalThis, "__riffBoots", { value: {} });
+  const boots = (globalThis as any).__riffBoots as Record<string, { version: number; draft: string | null }>;
+  const bootKey = info.draft ? `draft:${info.id}` : info.id;
+  const shared = Object.keys(boots).some((k) => k !== info.id && k !== `draft:${info.id}`);
+  boots[bootKey] = { version: info.version, draft: info.draft ?? null };
   const { manifest } = info;
   // Installed copies stand down in Riff's test tabs right away, before hooks.js could start
   // (Codex review): drafts are marked riff-test, clean fingerprint captures riff-clean.
@@ -233,12 +239,19 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
   const caps = normalizeCapabilities(manifest.capabilities);
   const anchors = new Map(manifest.anchors.map((a) => [a.id, a]));
   // Bounded: an unanswered message must never block the tweak from starting (spike S3 found a hang here).
+  const fullAccess = caps.has("full-access");
   const reply = (await Promise.race([
-    sendMessage?.({ type: "riff.getFingerprints", token: info.token }).catch(() => undefined),
-    new Promise((resolve) => setTimeout(resolve, 2000, undefined)),
+    sendMessage?.({ type: "riff.getFingerprints", token: info.token, ...(shared ? { shared } : {}) }).catch(() => undefined),
+    // Full access needs the answer (below), so it waits longer.
+    new Promise((resolve) => setTimeout(resolve, fullAccess ? 10_000 : 2_000, undefined)),
   ])) as BootReply | undefined;
   // In Riff's own test tabs the installed copy stands down so tests exercise only the draft.
   if (reply?.disabled) return undefined;
+  // Raw window in a world other tweaks share could reach their runtime: full access never runs there.
+  if (fullAccess && !reply?.ownWorld) {
+    if (info.draft) health(info, { kind: "error", verdict: "failed", detail: "full access needs its own world; too many tweaks run on this page" });
+    return undefined;
+  }
   const fingerprints = reply?.fingerprints;
 
   /** Best verdict per anchor on the current page, for the deadline check (SPEC §9.3). */

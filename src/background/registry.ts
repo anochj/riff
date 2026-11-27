@@ -10,6 +10,7 @@ import type { TweakManifest } from "../shared/manifest.ts";
 import type { PackagePins } from "../shared/packages.ts";
 import type { TweakExtras } from "../shared/rpc.ts";
 import { withTweak } from "./packages.ts";
+import { runtimeSource, runtimeThen } from "./runtime-source.ts";
 
 /**
  * SPEC §7.3 layer 3, v2: 'unsafe-eval' lets the SES Compartment evaluate the body; the world still
@@ -27,6 +28,35 @@ export function worldCsp(manifest: Pick<TweakManifest, "connects">): string {
   if (!origins.length) return WORLD_CSP;
   const extra = origins.join(" ");
   return `default-src 'none'; connect-src 'none'; script-src 'self' 'unsafe-eval'; img-src 'self' data: blob: ${extra}; media-src 'self' data: blob: ${extra}; style-src 'unsafe-inline'`;
+}
+
+/**
+ * Lock down the default user-script world too: past 10 named worlds per document Chrome silently runs
+ * further scripts there (SPEC §7.3). Called before every registration and not only at startup, when
+ * "Allow User Scripts" may still be off and chrome.userScripts missing.
+ */
+export const lockDefaultWorld = (): Promise<void> => chrome.userScripts.configureWorld({ csp: WORLD_CSP, messaging: true });
+
+/** Configure a tweak's world, and the default world it would overflow into. */
+export async function configureTweakWorld(worldId: string, csp: string): Promise<void> {
+  await lockDefaultWorld();
+  await chrome.userScripts.configureWorld({ worldId, csp, messaging: true });
+}
+
+/**
+ * Reads the runtime's boot marker in a world: what this tweak (or its draft) booted there, or null.
+ * One entry per tweak, because tweaks past Chrome's world limit share the default world.
+ */
+export const bootMarker = (tweakId: string, draft = false) => `Object.hasOwn(globalThis, "__riffBoots") ? (globalThis.__riffBoots[${JSON.stringify(draft ? `draft:${tweakId}` : tweakId)}] ?? null) : null`;
+
+/**
+ * Did this tweak overflow into the default world in this document? Asked before a full-access body
+ * runs, so nothing there could have forged the marker yet.
+ */
+export async function inDefaultWorld(tweakId: string, draft: boolean, where: { tabId: number; documentId: string }): Promise<boolean> {
+  const [frame] = await chrome.userScripts.execute({ target: { tabId: where.tabId, documentIds: [where.documentId] }, injectImmediately: true, world: "USER_SCRIPT", js: [{ code: bootMarker(tweakId, draft) }] });
+  if (!frame || frame.error) throw new Error(frame?.error ?? "the page is gone");
+  return Boolean(frame.result);
 }
 
 export const worldIdFor = (tweakId: string) => `riff-${tweakId}`;
@@ -116,8 +146,8 @@ export async function scriptPackages(body: string, extras: TweakExtras | undefin
   return { tweak: await withTweak(body, pins), parts };
 }
 
-/** Every script a tweak (version) needs. */
-export function scriptsFor(manifest: TweakManifest, body: string, token: string, extras: TweakExtras = {}, packages?: ScriptPackages): chrome.userScripts.RegisteredUserScript[] {
+/** Every script a tweak (version) needs. `runtime`: runtime.js as text (runtime-source.ts says why). */
+export function scriptsFor(manifest: TweakManifest, body: string, token: string, runtime: string, extras: TweakExtras = {}, packages?: ScriptPackages): chrome.userScripts.RegisteredUserScript[] {
   const worldId = worldIdFor(manifest.id);
   const caps = new Set(manifest.capabilities ?? []);
   const channel = hooksChannel();
@@ -133,7 +163,7 @@ export function scriptsFor(manifest: TweakManifest, body: string, token: string,
       runAt: "document_start",
       world: "USER_SCRIPT",
       worldId,
-      js: [{ file: "runtime.js" }, { code: wrapBody(manifest, body, token, undefined, undefined, hooks, undefined, packages?.tweak) }],
+      js: runtimeThen(runtime, wrapBody(manifest, body, token, undefined, undefined, hooks, undefined, packages?.tweak)),
     },
   ];
   for (const part of manifest.parts ?? []) {
@@ -147,12 +177,14 @@ export function scriptsFor(manifest: TweakManifest, body: string, token: string,
       runAt: "document_start",
       world: "USER_SCRIPT",
       worldId,
-      js: [{ file: "runtime.js" }, { code: wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id, hooks, undefined, packages?.parts[part.id]) }],
+      js: runtimeThen(runtime, wrapBody({ ...manifest, runAt: part.runAt ?? manifest.runAt }, code, token, undefined, part.id, hooks, undefined, packages?.parts[part.id])),
     });
   }
   const everywhere = [...manifest.matches, ...(manifest.parts ?? []).flatMap((p) => p.matches)];
   if (hooks) {
     const excludes = [...(manifest.excludeMatches ?? []), ...(manifest.parts ?? []).flatMap((p) => p.excludeMatches ?? [])];
+    // A file is fine here: every hooks script runs in the page's world, where the bridge the first one
+    // installs stays for the others.
     scripts.push({ id: hooksScriptId(manifest.id), matches: everywhere, ...(excludes.length ? { excludeMatches: excludes } : {}), allFrames: manifest.allFrames, runAt: "document_start", world: "MAIN", js: [{ file: "hooks-runtime.js" }, { code: wrapHooksBridge(manifest.id, channel) }] });
   }
   if (caps.has("full-access") && extras.main?.trim()) {
@@ -175,9 +207,10 @@ export async function register(manifest: TweakManifest, body: string, token: str
   const prevCsp = ((await chrome.storage.local.get(cspKey(manifest.id)))[cspKey(manifest.id)] as string | undefined) ?? WORLD_CSP;
   const csp = worldCsp(manifest);
   const packages = await scriptPackages(body, extras, pins);
+  const runtime = await runtimeSource();
   try {
-    await chrome.userScripts.configureWorld({ worldId, csp, messaging: true });
-    const scripts = scriptsFor(manifest, body, token, extras, packages);
+    await configureTweakWorld(worldId, csp);
+    const scripts = scriptsFor(manifest, body, token, runtime, extras, packages);
     const existing = new Set(before.map((s) => s.id));
     const stale = [...existing].filter((id) => !scripts.some((s) => s.id === id));
     if (stale.length) await chrome.userScripts.unregister({ ids: stale });

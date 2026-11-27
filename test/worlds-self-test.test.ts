@@ -6,6 +6,7 @@ import { withTimeout } from "../src/shared/timeout.ts";
 
 const originalChrome = globalThis.chrome;
 const realSetTimeout = globalThis.setTimeout;
+const RUNTIME = "/* runtime.js */";
 
 afterEach(() => {
   mock.restore();
@@ -34,6 +35,23 @@ function fixture(options: { worldsPerDocument?: number } = {}) {
     if (!docWorlds.has(id)) docWorlds.set(id, {});
     return docWorlds.get(id)!;
   };
+  // Registered scripts, as Chrome injects them: in order, each registered *file* once per page whatever
+  // the world, inline code every time. `docBoots`: worlds where the runtime and then a body ran.
+  const registered: chrome.userScripts.RegisteredUserScript[] = [];
+  let docBoots = new Map<string, string[]>();
+  const injectRegistered = () => {
+    const injectedFiles = new Set<string>();
+    docBoots = new Map();
+    for (const s of registered) {
+      let runtime = false;
+      for (const source of s.js ?? []) {
+        if (source.file ? !injectedFiles.has(source.file) && source.file === "runtime.js" : source.code === RUNTIME) runtime = true;
+        if (source.file) injectedFiles.add(source.file);
+        const id = /__riff\?\.boot\(\{"id":"([^"]+)"/.exec(source.code ?? "")?.[1];
+        if (id && runtime) docBoots.set(s.worldId!, [...(docBoots.get(s.worldId!) ?? []), id]);
+      }
+    }
+  };
   const inject = async (injection: chrome.userScripts.UserScriptInjection): Promise<chrome.userScripts.InjectionResult<unknown>[]> => {
     // Parse the actual String.raw probe and wrapped body, rather than a copied fixture.
     for (const source of injection.js) if (source.code) parse(source.code, { ecmaVersion: "latest" });
@@ -44,7 +62,10 @@ function fixture(options: { worldsPerDocument?: number } = {}) {
     if (injection.world === "MAIN") result = "secret";
     else if (runtime) result = { found: "true", __riffRemoved: "true", actIsUndefined: "true", fetch: "error: Failed to fetch" };
     else if (probe) result = { "chrome.runtime messaging": "allowed: pong", "page JS isolated": "allowed: page variable not visible" };
-    else if (code.includes("__riffS3World")) {
+    else if (code.includes("__riffBoots")) {
+      const boots = docBoots.get(injection.worldId!) ?? [];
+      result = JSON.stringify({ booted: boots.length > 0, tweaks: boots.length, locked: boots.length > 0 });
+    } else if (code.includes("__riffS3World")) {
       const g = worldGlobals(injection.worldId);
       const prev = (g.__riffS3World as string | undefined) ?? null;
       if (code.includes("const prev") && prev === null) g.__riffS3World = injection.worldId;
@@ -54,7 +75,7 @@ function fixture(options: { worldsPerDocument?: number } = {}) {
   };
   const stub = {
     permissions: { contains: mock(async () => true) },
-    runtime: { sendMessage: mock(async (message: SelfTestProgress) => { progress.push(message); }) },
+    runtime: { getURL: (p: string) => `chrome-extension://riff/${p}`, sendMessage: mock(async (message: SelfTestProgress) => { progress.push(message); }) },
     debugger: {
       attach: mock(async () => {}),
       sendCommand: mock(async () => ({})),
@@ -66,6 +87,7 @@ function fixture(options: { worldsPerDocument?: number } = {}) {
       update: mock(async (_id: number, update: chrome.tabs.UpdateProperties) => {
         if (update.url?.includes("riff-s3-doc=")) {
           docWorlds = new Map();
+          injectRegistered();
           const next = { ...tab, url: update.url };
           queueMicrotask(() => { for (const listener of [...updated]) listener(42, { status: "complete" }, next); });
           return next;
@@ -78,6 +100,8 @@ function fixture(options: { worldsPerDocument?: number } = {}) {
       onRemoved: { addListener: (fn: Parameters<typeof removed.add>[0]) => removed.add(fn), removeListener: (fn: Parameters<typeof removed.delete>[0]) => removed.delete(fn) },
     },
     userScripts: {
+      register: mock(async (scripts: chrome.userScripts.RegisteredUserScript[]) => { registered.push(...scripts); }),
+      unregister: mock(async (filter: { ids?: string[] }) => { for (const id of filter.ids ?? []) registered.splice(registered.findIndex((s) => s.id === id), 1); }),
       configureWorld: mock(async (_properties: chrome.userScripts.WorldProperties) => {}),
       execute: mock(inject),
       resetWorldConfiguration: mock(async (_id: string) => {}),
@@ -85,18 +109,20 @@ function fixture(options: { worldsPerDocument?: number } = {}) {
     },
   };
   globalThis.chrome = stub as unknown as typeof chrome;
+  spyOn(globalThis, "fetch").mockImplementation((async () => new Response(RUNTIME)) as unknown as typeof fetch);
   const logs = spyOn(console, "info").mockImplementation(() => {});
-  return { stub, updated, removed, tab, progress, inject, logs };
+  return { stub, updated, removed, tab, progress, inject, logs, registered };
 }
 
 test("S3 handles a complete tab without an event, parses injected code, streams steps and cleans every world", async () => {
-  const { stub, updated, removed, progress, logs } = fixture();
+  const { stub, updated, removed, progress, logs, registered } = fixture();
   const steps = await worldsSelfTest("success");
   expect(steps.every((step) => step.ok)).toBe(true);
   expect(steps.find((step) => step.name === "World count (fresh document A)")?.detail).toContain("300/300");
-  // MAIN control + 3 probes + boot + 300 (doc A) + 300 (doc B) + 1 reuse
-  expect(stub.userScripts.execute).toHaveBeenCalledTimes(606);
-  expect(stub.userScripts.resetWorldConfiguration).toHaveBeenCalledTimes(604);
+  // MAIN control + 3 probes + boot + 3 registered tweaks + 300 (doc A) + 300 (doc B) + 1 reuse
+  expect(stub.userScripts.execute).toHaveBeenCalledTimes(609);
+  expect(stub.userScripts.resetWorldConfiguration).toHaveBeenCalledTimes(607);
+  expect(registered).toEqual([]);
   expect(stub.debugger.detach).toHaveBeenCalled();
   expect(stub.tabs.remove).toHaveBeenCalledWith(42);
   expect(updated.size).toBe(0);
@@ -131,16 +157,17 @@ test("S3 tab-load timeout removes listeners, closes the owned tab and returns pa
 });
 
 test("S3 bounds every execute including runtime boot and world count, then cleans up", async () => {
-  const { stub, inject } = fixture();
+  const { stub, inject, registered } = fixture();
   fastTimeouts();
   stub.userScripts.execute.mockImplementation((injection) => injection.world === "MAIN" ? inject(injection) : new Promise(() => {}));
   const steps = await worldsSelfTest("execute-timeout");
-  for (const name of ["Riff world CSP (strict)", "SES-ready CSP (unsafe-eval, no network)", "Default world CSP (baseline)", "Runtime boots a wrapped body", "World count (fresh document A)", "Reuse an existing world in the same document"]) {
+  for (const name of ["Riff world CSP (strict)", "SES-ready CSP (unsafe-eval, no network)", "Default world CSP (baseline)", "Runtime boots a wrapped body", "Several registered tweaks on one page", "World count (fresh document A)", "Reuse an existing world in the same document"]) {
     const result = steps.find((step) => step.name === name);
     expect(result?.ok).toBe(false);
     expect(result?.detail).toContain("timed out");
   }
-  expect(stub.userScripts.resetWorldConfiguration).toHaveBeenCalledTimes(6);
+  expect(stub.userScripts.resetWorldConfiguration).toHaveBeenCalledTimes(9);
+  expect(registered).toEqual([]);
   expect(stub.tabs.remove).toHaveBeenCalledWith(42);
   expect(steps.at(-1)?.ok).toBe(true);
 });

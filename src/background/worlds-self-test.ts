@@ -6,12 +6,14 @@
  *  - Is the world isolated from page JS? Does messaging work?
  *  - How many worldIds can one extension use?
  *  - Does runtime.js boot a wrapped body in a locked world?
+ *  - Do several registered tweaks on one page each start, in their own locked world?
  * Runs against https://example.com/ in a background tab (host permission requested by the panel).
  */
 import type { TweakManifest } from "../shared/manifest.ts";
 import type { SelfTestProgress, SelfTestStep } from "../shared/rpc.ts";
 import { withTimeout } from "../shared/timeout.ts";
-import { WORLD_CSP, wrapBody } from "./registry.ts";
+import { WORLD_CSP, bootMarker, scriptsFor, worldIdFor, wrapBody } from "./registry.ts";
+import { runtimeSource } from "./runtime-source.ts";
 
 export const S3_ORIGIN = "https://example.com/*";
 const TARGET = "https://example.com/";
@@ -143,6 +145,7 @@ export async function worldsSelfTest(runId: string): Promise<SelfTestStep[]> {
   let tabId: number | undefined;
   let cleaning = false;
   let stopNetwork: () => Promise<void> = async () => {};
+  let unregisterMany: () => Promise<void> = async () => {};
   const created = new Set<string>();
   const timed = async <T>(name: string, ms: number, fn: () => Promise<T>): Promise<T> => {
     const started = performance.now();
@@ -359,6 +362,44 @@ export async function worldsSelfTest(runId: string): Promise<SelfTestStep[]> {
         });
       }, 15_000, countBudget);
 
+    // The steps above inject with execute(); tweaks are registered, and Chrome treats those differently
+    // (it injects a registered file once per page, whatever the world). So check real registrations.
+    await step("Several registered tweaks on one page", async () => {
+      const runtime = await work("read runtime.js", runtimeSource);
+      const ids = [0, 1, 2].map((n) => `twk_${prefix}-m${n}`);
+      const scripts = ids.flatMap((id) => scriptsFor({
+        id, name: "S3", intent: "s3", version: 1, runtimeVersion: "1.0.0",
+        // Only this check's own page, so nothing runs elsewhere if cleanup is cut short.
+        matches: [`${TARGET}?riff-s3-doc=many*`], runAt: "document_start", allFrames: false, world: "USER_SCRIPT",
+        capabilities: ["dom.read"], anchors: [], actions: [], policy: { onBreak: "notify", maxRepairsPerDay: 0 },
+      } as TweakManifest, "return 1;", "s3-diagnostic", runtime));
+      for (const id of ids) await configure(worldIdFor(id), WORLD_CSP);
+      unregisterMany = async () => {
+        unregisterMany = async () => {};
+        await chrome.userScripts.unregister({ ids: scripts.map((s) => s.id) });
+      };
+      await work("userScripts.register", async () => {
+        await chrome.userScripts.register(scripts);
+        if (cleaning) await unregisterMany();
+      });
+      await navigate("many");
+      const bad: string[] = [];
+      for (const [n, id] of ids.entries()) {
+        let seen = "nothing";
+        for (let attempt = 0; attempt < 20; attempt++) {
+          // Booted here, alone in this world, with the sandbox locked down (the body was evaluated).
+          const raw = await execute(worldIdFor(id), [{ code: `JSON.stringify({ booted: (${bootMarker(id)}) !== null, tweaks: Object.keys(globalThis.__riffBoots ?? {}).length, locked: Object.isFrozen(Object.prototype) })` }], "USER_SCRIPT", 5_000);
+          seen = String(raw);
+          if (seen === '{"booted":true,"tweaks":1,"locked":true}') break;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        if (seen !== '{"booted":true,"tweaks":1,"locked":true}') bad.push(`tweak ${n + 1}: ${seen}`);
+      }
+      await work("userScripts.unregister", () => unregisterMany());
+      if (bad.length) throw new Error(`not every tweak started in its own locked world:\n${bad.join("\n")}`);
+      return `${ids.length} tweaks started, each alone in its own locked-down world`;
+    });
+
     let perDocument: number | undefined;
     await step("World count (fresh document A)", async () => {
       await navigate("a");
@@ -399,7 +440,7 @@ export async function worldsSelfTest(runId: string): Promise<SelfTestStep[]> {
       await step("Cleanup", async () => {
         // Close the tab concurrently with resets: a slow reset must not strand it.
         // resetWorldConfiguration changes config; closing the tab destroys live worlds.
-        const tasks = [...created].map((id) => timed(`resetWorldConfiguration ${id}`, cleanupDeadline - performance.now(), () => chrome.userScripts.resetWorldConfiguration(id)));
+        const tasks = [timed("userScripts.unregister", cleanupDeadline - performance.now(), () => unregisterMany()), ...[...created].map((id) => timed(`resetWorldConfiguration ${id}`, cleanupDeadline - performance.now(), () => chrome.userScripts.resetWorldConfiguration(id)))];
         if (tabId !== undefined) {
           const id = tabId;
           tasks.push(timed(`tabs.remove ${id}`, cleanupDeadline - performance.now(), () => chrome.tabs.remove(id)));

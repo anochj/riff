@@ -10,8 +10,8 @@ import { suggestionsFor } from "./suggest.ts";
 import { IDLE_SECONDS, kick as kickRepairs, noteHealth, onJobFinished, onToggledByPerson, registerNotificationHandlers, REPAIR_ALARM, repairStatus, retryNow, undoAfterFailure, updateBadge } from "./repair.ts";
 import { recordHealth, tweakHealth } from "./health.ts";
 import { isTestTab, isTestTabOf, noteTestTabConsole, pageHandlers, reconcileOrphanedTabs } from "./pages.ts";
-import { deleteTweak, draftJobFor, exportBundle, fingerprintsFor, installDraft, installedHasCapability, listTweaks, purgeTrash, reregisterAll, resolveToken, restoreTweak, restoreVersion, setEnabled, trashed, undo, versionsOf } from "./tweaks.ts";
-import { WORLD_CSP } from "./registry.ts";
+import { deleteTweak, draftJobFor, exportBundle, fingerprintsFor, installDraft, installedHasCapability, listTweaks, logActivity, purgeTrash, reregisterAll, resolveToken, restoreTweak, restoreVersion, setEnabled, trashed, undo, versionsOf } from "./tweaks.ts";
+import { inDefaultWorld, lockDefaultWorld as configureDefaultWorld } from "./registry.ts";
 import { acceptBackgroundPort, acceptPort, acceptTweakPagePort, callerFor, clearTabBlockRules, clearTabMenus, handleCall, onMenuClicked, onNotificationClicked, settingsFor } from "./tweak-ops.ts";
 import { loadForTweak } from "./packages.ts";
 import { v2Handlers } from "./v2-rpc.ts";
@@ -21,6 +21,7 @@ import type { SelfTestStep } from "../shared/rpc.ts";
 import { selfTest } from "./self-test.ts";
 import type { JobCause } from "./repair-policy.ts";
 import { testTabSelfTest } from "./testtab-self-test.ts";
+import { normalizeCapabilities } from "../shared/runtime-api.ts";
 import { worldsSelfTest } from "./worlds-self-test.ts";
 
 const OFFSCREEN_URL = "offscreen.html";
@@ -49,12 +50,21 @@ chrome.runtime.onMessage.addListener((message: { type?: string; url?: string }, 
  */
 async function lockDefaultWorld(): Promise<void> {
   try {
-    await chrome.userScripts.configureWorld({ csp: WORLD_CSP, messaging: true });
+    await configureDefaultWorld();
   } catch (err) {
     console.warn("[riff] could not configure the default user-script world (user scripts off?)", err);
   }
 }
 void lockDefaultWorld();
+
+/** More tweaks on a page than Chrome gives worlds for (SPEC §7.3): logged once per tweak per worker. */
+const sharedNoted = new Set<string>();
+function noteSharedWorld(tweakId: string, stopped: boolean): void {
+  if (sharedNoted.has(tweakId)) return;
+  sharedNoted.add(tweakId);
+  const message = stopped ? "not started on a page with too many tweaks: full access needs a world of its own" : "shared Chrome's default sandbox with other tweaks: the page has more tweaks than Chrome gives sandboxes";
+  void logActivity({ tweakId, kind: "shared-world", message }).catch(() => {});
+}
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   await installId();
@@ -351,7 +361,11 @@ chrome.runtime.onUserScriptMessage.addListener((message: unknown, sender, sendRe
         if (!job || !isTestTabOf(job, sender.tab?.id)) return { disabled: true };
       }
       const c = await callerFor((message as { token?: unknown }).token, sender);
-      return { fingerprints: await fingerprintsFor(who.tweakId), settings: c ? await settingsFor(who.tweakId, c.manifest.settings) : {} };
+      let ownWorld: boolean | undefined;
+      if (c && normalizeCapabilities(c.manifest.capabilities ?? []).has("full-access") && sender.tab?.id !== undefined && sender.documentId)
+        ownWorld = !(await inDefaultWorld(who.tweakId, who.draft, { tabId: sender.tab.id, documentId: sender.documentId }).catch(() => true));
+      if (!who.draft && ((message as { shared?: unknown }).shared === true || ownWorld === false)) noteSharedWorld(who.tweakId, ownWorld === false);
+      return { fingerprints: await fingerprintsFor(who.tweakId), settings: c ? await settingsFor(who.tweakId, c.manifest.settings) : {}, ...(ownWorld ? { ownWorld } : {}) };
     })().then(sendResponse, () => sendResponse({ fingerprints: {} }));
     return true;
   }

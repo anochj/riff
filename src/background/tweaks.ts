@@ -15,7 +15,7 @@ import { primaryApplies, tweakApplies } from "../shared/sites.ts";
 import { jobRecord } from "./jobs.ts";
 import { collectPackages, pinsFor, recordsFor, withTweak } from "./packages.ts";
 import { pageFor } from "./pages.ts";
-import { hooksChannel, register, unregister, worldIdFor, wrapBody, wrapHooksBridge, wrapMain } from "./registry.ts";
+import { bootMarker, hooksChannel, register, unregister, worldIdFor, wrapBody, wrapHooksBridge, wrapMain } from "./registry.ts";
 import { syncSchedules } from "./schedules.ts";
 import { clearBlockRules, clearMenus, clearTweakData } from "./tweak-ops.ts";
 
@@ -270,10 +270,10 @@ async function applyToOpenTab(url: string | undefined, manifest: TweakManifest, 
 async function ensureBooted(tabId: number, manifest: TweakManifest, live: LiveCode, retried = false): Promise<void> {
   if (!(await waitForComplete(tabId, 15_000))) return;
   const worldId = worldIdFor(manifest.id);
-  const [top] = await chrome.userScripts.execute({ target: { tabId }, world: "USER_SCRIPT", worldId, js: [{ code: "[globalThis.__riffBooted ?? null, globalThis.__riffBootedVersion ?? null]" }] });
-  const [id, version] = (top?.result as [string | null, number | null] | undefined) ?? [null, null];
-  if (id === manifest.id && version === manifest.version) return;
-  if (id === manifest.id) {
+  const [top] = await chrome.userScripts.execute({ target: { tabId }, world: "USER_SCRIPT", worldId, js: [{ code: bootMarker(manifest.id) }] });
+  const boot = top?.result as { version: number } | null | undefined;
+  if (boot?.version === manifest.version) return;
+  if (boot) {
     if (retried) return;
     await chrome.tabs.reload(tabId);
     return ensureBooted(tabId, manifest, live, true);

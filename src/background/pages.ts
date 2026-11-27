@@ -9,7 +9,8 @@ import { capabilityLockViolations, hostOfPattern, matchesUrl, partHosts, tierOf 
 import { draftAskInstructions, versionSinks } from "../checker/draft.ts";
 import type { TweakRecord } from "../shared/db.ts";
 import { primaryApplies, tweakApplies } from "../shared/sites.ts";
-import { WORLD_CSP, draftKey, guardForMarker, hooksChannel, worldCsp, wrapBody, wrapHooksBridge, wrapMain, scriptPackages } from "./registry.ts";
+import { WORLD_CSP, bootMarker, configureTweakWorld, draftKey, guardForMarker, hooksChannel, worldCsp, wrapBody, wrapHooksBridge, wrapMain, scriptPackages } from "./registry.ts";
+import { runtimeSource, runtimeThen } from "./runtime-source.ts";
 import { clearJobDoubles, setDraftManifest } from "./tweak-ops.ts";
 import { runHarnessOp } from "./harness-ops.ts";
 import { withTweak } from "./packages.ts";
@@ -182,12 +183,13 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
   // A job that starts on a part's site still needs the primary site to test the whole tweak; the
   // installed primary patterns were approved when it was installed.
   partPatterns.set(jobId, [...parts.flatMap((p) => p.matches), ...(installed && !primaryApplies(installed, startUrl) ? installed.matches : [])]);
-  await chrome.userScripts.configureWorld({ worldId, csp: worldCsp(files.manifest), messaging: true });
+  await configureTweakWorld(worldId, worldCsp(files.manifest));
   const caps = files.manifest.capabilities ?? [];
   const hooks = files.extras?.hooks?.trim() && (caps.includes("page-hook") || caps.includes("main-world-bridge")) ? { source: files.extras.hooks, channel: hooksChannel() } : undefined;
   await registerDraftMain(jobId, files, startUrl, hooks?.channel);
   // Drafts run the builds this Riff ships: the ones installing would pin.
   const packages = await scriptPackages(files.code, files.extras);
+  const runtime = await runtimeSource();
   const script: chrome.userScripts.RegisteredUserScript = {
     id: draftScriptId(jobId),
     // The primary body runs on its own site only: when the job starts on a part's site, that part's
@@ -200,7 +202,7 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
     allFrames: false, // child frames don't carry the marker; they're injected after load (below)
     world: "USER_SCRIPT",
     worldId,
-    js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), undefined, hooks, undefined, packages.tweak), TEST_MARKER, shortId(jobId)) }],
+    js: runtimeThen(runtime, guardForMarker(wrapBody(files.manifest, files.code, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), undefined, hooks, undefined, packages.tweak), TEST_MARKER, shortId(jobId))),
   };
   const scripts = [
     script,
@@ -213,7 +215,7 @@ export async function registerDraft(jobId: string, files: { manifest: TweakManif
         allFrames: false,
         world: "USER_SCRIPT",
         worldId,
-        js: [{ file: "runtime.js" }, { code: guardForMarker(wrapBody({ ...files.manifest, runAt: p.runAt ?? files.manifest.runAt }, files.extras!.parts![p.id]!, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), p.id, hooks, undefined, packages.parts[p.id]), TEST_MARKER, shortId(jobId)) }],
+        js: runtimeThen(runtime, guardForMarker(wrapBody({ ...files.manifest, runAt: p.runAt ?? files.manifest.runAt }, files.extras!.parts![p.id]!, draftTokenFor(jobId, files.manifest.id), draftIdentity(files), p.id, hooks, undefined, packages.parts[p.id]), TEST_MARKER, shortId(jobId))),
       }),
     ),
   ];
@@ -281,10 +283,10 @@ export const draftIdentity = (files: { manifest: TweakManifest; code: string; ex
 /** Which draft the page's world booted: this one (`current`), an older one (`stale`), or none. */
 async function bootedDraft(tab: TestTab, files: { manifest: TweakManifest; code: string; extras?: TweakExtras }): Promise<"current" | "stale" | "none"> {
   const tweakId = files.manifest.id;
-  const [top] = await chrome.userScripts.execute({ target: { tabId: tab.tabId }, world: "USER_SCRIPT", worldId: draftWorldId(tweakId), js: [{ code: "[globalThis.__riffBooted ?? null, globalThis.__riffBootedDraft ?? null]" }] });
-  const [id, key] = (top?.result as [string | null, string | null] | undefined) ?? [null, null];
-  if (id !== tweakId) return "none";
-  return key === draftIdentity(files) ? "current" : "stale";
+  const [top] = await chrome.userScripts.execute({ target: { tabId: tab.tabId }, world: "USER_SCRIPT", worldId: draftWorldId(tweakId), js: [{ code: bootMarker(tweakId, true) }] });
+  const boot = top?.result as { draft: string } | null | undefined;
+  if (!boot) return "none";
+  return boot.draft === draftIdentity(files) ? "current" : "stale";
 }
 
 /** The runtime marks its world when it boots; inject the old way anywhere it didn't. */
@@ -327,7 +329,7 @@ async function ensureDraftRunning(jobId: string, tab: TestTab, files: { manifest
 
 /** Run code in a user-script world on the job's test tab: runtime.js + the wrapped body. */
 async function executeInWorld(tab: TestTab, worldId: string, manifest: TweakManifest, body: string, token: string, allFrames = false, frameIds?: number[], key?: string, hooks?: { source: string; channel: string }, probe = false): Promise<unknown> {
-  await chrome.userScripts.configureWorld({ worldId, csp: worldCsp(manifest), messaging: true });
+  await configureTweakWorld(worldId, worldCsp(manifest));
   const results = await chrome.userScripts.execute({
     target: frameIds ? { tabId: tab.tabId, frameIds } : { tabId: tab.tabId, allFrames },
     world: "USER_SCRIPT",

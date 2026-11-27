@@ -22,6 +22,7 @@ const missing = new Set<string>();
 let fetched: string[] = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (url: string) => {
+  if (String(url) === "chrome-extension://riff/runtime.js") return new Response("/* runtime */");
   const name = /^chrome-extension:\/\/riff\/packages\/(.+)\.js$/.exec(String(url))?.[1];
   if (!name) throw new Error(`unexpected fetch ${url}`);
   fetched.push(name);
@@ -125,7 +126,7 @@ test("scripts carry only what they import at the top, and registering survives a
   expect(Object.keys(packages.tweak)).toEqual(["valibot"]);
   expect(Object.keys(packages.parts.a!)).toEqual(["fflate"]);
   const m = { ...manifest("p"), parts: [{ id: "a", matches: ["https://b.test/*"], entry: "parts/a.js" as const }] };
-  const scripts = scriptsFor(m, USES, "t", { parts: { a: "log(1);" } }, packages);
+  const scripts = scriptsFor(m, USES, "t", "/* runtime */", { parts: { a: "log(1);" } }, packages);
   const header = (s: any) => JSON.parse(/boot\((\{.*\}), "/s.exec(s.js[1].code)![1]!);
   expect(Object.keys(header(scripts[0]).packages)).toEqual(["valibot"]);
   expect(Object.keys(header(scripts[1]).packages)).toEqual(["fflate"]);

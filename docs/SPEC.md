@@ -353,7 +353,8 @@ Types are in `src/shared/manifest.ts`. `validateManifest()` enforces them.
 The harness turns a body into an injectable script:
 
 ```js
-// registered as js: [{ file: "runtime.js" }, { code: <wrapped> }]   (src/background/registry.ts → wrapBody)
+// registered as js: [{ code: <runtime.js source> }, { code: <wrapped> }]   (src/background/registry.ts → wrapBody)
+// never { file: "runtime.js" }: Chrome injects a registered file once per page (§6.4)
 globalThis.__riff?.boot({ id, version, manifest }, async function (riff) {
   "use strict";
   const { find, findAll, onNavigate, act, /* …every runtime name… */ } = riff;
@@ -369,6 +370,7 @@ globalThis.__riff?.boot({ id, version, manifest }, async function (riff) {
 `install` turns a tested draft into a permanent tweak. While building, the agent runs drafts with `userScripts.execute()`: one-off runs in the test tab. Once the tests pass, `install`:
 
 1. **Registers** the tweak with `userScripts.register()`, giving it its `matches`, `runAt`, `allFrames`, and its own `worldId`. It also calls `configureWorld({ worldId, csp, messaging: true })`. From then on, Chrome injects the tweak on every matching page load, across restarts, with no agent involvement.
+   - *Gotcha:* Chrome injects a registered **file** once per frame per extension, whatever the script's world or id (seen on Chrome 141, 153, 156 and 157; `userScripts.execute` is not affected). With `{ file: "runtime.js" }` in every registration, only the first tweak on a page got the runtime and the others silently did nothing. So the runtime is registered as inline `code` (`src/background/runtime-source.ts`). `hooks-runtime.js` may stay a file: all its scripts share the page's world, where the first one's bridge serves the rest.
 2. **Captures golden fingerprints** for each anchor from the real elements in the test tab (§10.2).
 3. **Saves a new version** (manifest, script, tests), so undo and repair have something to roll back to.
 
@@ -412,9 +414,11 @@ The runtime is the only interface tweaks have to the page. It keeps tweaks DRY, 
 4. **Runtime URL policy:** any `href`, `src`, or `srcset` the runtime writes must be same-origin with the page or a `data:` image. S3 found that an `<img>` the world creates is governed by the **world's** CSP (`blocked:csp`), so this layer is defense in depth. It still covers cases S3 didn't test, such as setting `src` on an element the page created.
 5. **One world per tweak, capped:**
    - Each tweak gets its own world, so tweaks can't reach or tamper with each other.
-   - Chrome allows 10 named worlds per document (S3). The service worker therefore gives the **default** user-script world the same strict CSP at startup and on install, so any tweak that overflows into it stays sandboxed.
-   - Registration gives the 9 most recently used matching tweaks on a page their own world. The rest knowingly share the locked default world, and the activity log records that.
-   - The runtime marks its world at boot. If it finds another tweak's marker there, it records a `shared-world` health event instead of failing.
+   - Chrome allows 10 named worlds per document (S3). Scripts are injected in registration order; from the 11th world on they run in the **default** user-script world. Riff gives that world the same strict CSP at startup, on install and before every registration (at startup "Allow User Scripts" may still be off), so a tweak that overflows into it stays sandboxed.
+   - Tweaks in the default world share its globals and the DOM wrappers, but each body still runs in its own SES Compartment and can't reach the others. Images and media from a tweak's `connects` origins don't load there (the default world's CSP allows none).
+   - **Full-access tweaks never run in the default world:** raw `window` could reach the other tweaks' runtimes. Before such a body runs, the service worker checks in the page that the tweak is in its own world; otherwise it isn't started.
+   - The runtime marks its world at boot, per tweak (`__riffBoots`). A tweak that finds another's marker, or a full-access tweak that isn't started, gets a `shared-world` entry in the activity log. Neither counts as a breakage.
+   - The sandbox check ("Several registered tweaks on one page") registers three tweaks on one page and confirms each boots alone in its own locked world.
 
 **Upgrade path:** run bodies in a Hardened JS (SES) `Compartment` whose only endowments are the runtime functions. S3 confirmed this is possible: a world CSP with `script-src 'self' 'unsafe-eval'; connect-src 'none'` allows `eval` and `new Function` while every network probe stays blocked.
 
@@ -841,6 +845,6 @@ riff/
 ## 18. Open questions
 1. Does the SIWC authorize endpoint accept a loopback redirect when nothing is listening (S1)? If not, which is better: a native-messaging helper, or asking OpenAI for an extension redirect?
 2. ~~Can a user-script world CSP allow `unsafe-eval` for SES while still blocking `connect-src`?~~ Yes (S3).
-3. ~~Is there a practical limit on the number of `worldId`s per extension?~~ 10 named worlds per document, with silent fallback to the default world (S3). Open: confirm in a real tweak's page that the fallback world picks up the locked default CSP. Configuration changes only apply to new world instances, so this needs a fresh page.
+3. ~~Is there a practical limit on the number of `worldId`s per extension?~~ 10 named worlds per document, with silent fallback to the default world (S3). Confirmed on Chrome 156 with 13 installed tweaks on one page: 11–13 ran in the default world, locked down, with `fetch` blocked.
 4. How should the destructive-action word lists be localized?
 5. Should `refine` on a tweak that was healed via fallback promotion re-read the promoted selectors as primary? (Proposed: yes; promotion writes a real version.)
