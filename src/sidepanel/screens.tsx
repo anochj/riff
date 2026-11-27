@@ -270,6 +270,9 @@ function TweaksPane({ riff }: { riff: Riff }) {
                   <span className="tw-name">{t.manifest.name}</span>
                   {note ? <span className={`tw-note ${note.tone}`}>{note.text}</span> : <span className="tw-desc">{firstAsk(t)}</span>}
                 </button>
+                <button className="del" aria-label={`Delete ${t.manifest.name}`} title="Delete" disabled={riff.live?.tweakId === t.id} onClick={() => void deleteTweak(riff, t)}>
+                  <Icon.trash />
+                </button>
                 <Switch on={t.enabled} label={t.manifest.name} disabled={riff.live?.tweakId === t.id} onToggle={() => void toggle(riff, t)} />
               </div>
             );
@@ -299,7 +302,7 @@ function TweaksPane({ riff }: { riff: Riff }) {
                         {!t.enabled && <span className="n"> · off</span>}
                         {t.enabled && riff.repairs[t.id]?.state === "failed" && <span className="n rose"> · stopped working</span>}
                       </span>
-                      <button className="og-del" aria-label={`Delete ${t.manifest.name}`} title="Delete" onClick={() => void deleteTweak(riff, t)}>
+                      <button className="del" aria-label={`Delete ${t.manifest.name}`} title="Delete" onClick={() => void deleteTweak(riff, t)}>
                         <Icon.trash />
                       </button>
                     </div>

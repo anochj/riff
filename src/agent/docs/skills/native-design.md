@@ -25,6 +25,7 @@ Put them in CSS custom properties at the top of your style and use only those. A
 
 ## 3. Fit the place
 - **Position.** Put it where the site would: inside the existing toolbar or action row, on its baseline and spacing, at the same icon size. Use a floating `layer` only when there is no natural home (a panel, a toast).
+- **Layout.** If the site has this kind of component, copy its layout. If it doesn't (a lyrics view on a video site), the tokens still come from the site, but the layout comes from the content: see **Signature** in `/docs/skills/design.md` §1.
 - **Voice.** Copy the site's label style (sentence case or Title Case, verb first, icon-only or text) and keep labels short.
 - **Icons.** Draw them as inline SVG in `el("svg", …)` with `currentColor` and the site's stroke weight. Emoji and Unicode symbols look foreign on almost every site.
 

@@ -184,8 +184,9 @@ textarea:focus-visible { outline: none; }
 .site-h { display: flex; align-items: center; gap: 12px; padding: 8px 0 12px; }
 .site-h .name { font: 500 16px/1.4 var(--f); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .site-h .count { font-size: 13px; color: var(--ink-3); }
-.tw { display: flex; align-items: center; gap: 16px; margin: 0 -12px; padding: 12px; border-radius: 12px; transition: background 0.2s; }
-.tw:hover { background: var(--hover); }
+.tw { display: flex; align-items: center; gap: 8px; margin: 0 -12px; padding: 12px; border-radius: 12px; transition: background 0.2s; }
+.tw:hover, .tw:focus-within { background: var(--hover); }
+.tw .sw { margin-left: 8px; }
 .tw-main { flex: 1; min-width: 0; border: 0; background: none; text-align: left; padding: 0; cursor: pointer; color: inherit; font: inherit; }
 .tw-name { display: block; font-size: 16px; line-height: 1.5; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tw.off .tw-name { color: var(--ink-3); }
@@ -202,19 +203,24 @@ textarea:focus-visible { outline: none; }
 .others-b { display: flex; align-items: center; gap: 12px; width: calc(100% + 24px); margin: 32px -12px 0; padding: 12px; border: 0; border-radius: 12px; background: none; color: var(--ink-2); font: 500 15px var(--f); cursor: pointer; text-align: left; transition: background 0.2s, color 0.2s; }
 .others-b:hover { background: var(--hover); color: var(--ink); }
 .others-b .count { flex: 1; font: 400 13px var(--f); color: var(--ink-3); }
-.others { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 0.32s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.32s; }
+/* The collapsing box clips, so it reaches out to the 12px surface line; rows inside bleed back out to it. */
+.others { display: grid; grid-template-rows: 0fr; opacity: 0; margin: 0 -12px; transition: grid-template-rows 0.32s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.32s; }
 .others.open { grid-template-rows: 1fr; opacity: 1; }
-.others-inner { overflow: hidden; min-height: 0; }
+.others-inner { overflow: hidden; min-height: 0; padding: 0 12px; }
 .others .soft { margin: 4px 0 0; }
 .og { margin-top: 16px; }
-.og-h { display: flex; align-items: center; gap: 12px; color: var(--ink-2); padding: 4px 0; }
-.og-t { display: flex; align-items: center; gap: 8px; margin: 0 -12px; padding: 2px 4px 2px 40px; border-radius: 12px; line-height: 1.5; color: var(--ink-3); transition: background 0.2s; }
+.og-h { display: flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 500; padding: 4px 0; }
+/* Names line up under the site name (16px icon + 12px gap); the bin's glyph ends on the 24px line. */
+.og-t { display: flex; align-items: center; gap: 8px; margin: 2px -12px 0; padding: 4px 5px 4px 40px; border-radius: 12px; line-height: 1.5; color: var(--ink-2); transition: background 0.2s; }
 .og-t:hover, .og-t:focus-within { background: var(--hover); }
-.og-name { flex: 1; min-width: 0; padding: 4px 0; }
-.og-del { width: 32px; height: 32px; border: 0; background: none; color: var(--ink-3); display: grid; place-items: center; border-radius: 10px; cursor: pointer; padding: 0; opacity: 0; transition: opacity 0.2s, color 0.2s; }
-.og-t:hover .og-del, .og-del:focus-visible { opacity: 1; }
-.og-del:hover { color: var(--rose); }
-.og-t .n { font-size: 13px; }
+.og-name { flex: 1; min-width: 0; padding: 4px 0; overflow-wrap: anywhere; }
+/* Delete: shown on the row's hover or keyboard focus (always, where there's no hover). */
+.del { width: 32px; height: 32px; border: 0; background: none; color: var(--ink-3); display: grid; place-items: center; border-radius: 10px; cursor: pointer; padding: 0; flex: none; opacity: 0; transition: opacity 0.2s, color 0.2s, background 0.2s; }
+.tw:hover .del, .tw:focus-within .del, .og-t:hover .del, .og-t:focus-within .del { opacity: 1; }
+.del:hover { color: var(--rose); background: rgba(240, 112, 126, 0.1); }
+.del:disabled { opacity: 0 !important; pointer-events: none; }
+@media (hover: none) { .del { opacity: 1; } }
+.og-t .n { font-size: 13px; color: var(--ink-3); }
 .og-t .n.rose { color: var(--rose); }
 .soft { font-size: 13px; color: var(--ink-3); line-height: 1.6; margin: 0; }
 .soft a { color: var(--ink-2); }
