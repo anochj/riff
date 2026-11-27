@@ -7,6 +7,12 @@
  * longest-common-block search is fine.
  */
 export function similarity<T>(a: ArrayLike<T>, b: ArrayLike<T>): number {
+  if (a === b) return 1;
+  if (a.length === b.length) {
+    let equal = true;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { equal = false; break; }
+    if (equal) return 1;
+  }
   const total = a.length + b.length;
   if (total === 0) return 1;
   return (2 * matchedCount(a, 0, a.length, b, 0, b.length)) / total;

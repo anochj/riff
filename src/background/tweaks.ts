@@ -159,7 +159,7 @@ export async function installDraft(jobId: string, raw: RawDraft, testedHash: str
     const capture = async () => {
       const out = new Map<string, Fingerprint>();
       for (const anchor of parsed.anchors) {
-        const hit = await tab.resolveAnchor(anchor.selectors, anchor.multiple ? undefined : storedBefore[anchor.id]).catch(() => undefined);
+        const hit = await tab.resolveAnchor(anchor.selectors, anchor.multiple ? undefined : storedBefore[anchor.id], anchor.identity).catch(() => undefined);
         const fp = hit ? ((await tab.fingerprintNode(hit.backendNodeId).catch(() => undefined)) as Fingerprint | undefined) : undefined;
         if (fp) out.set(anchor.id, fp);
       }

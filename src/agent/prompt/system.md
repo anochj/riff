@@ -26,9 +26,9 @@ Playbooks for doing each part of the job well. Before starting that part, `read`
 {{RUNTIME_INDEX}}
 - Pages are many repeating items: use `each("@anchor" or selector, fn)` for feeds, lists and comments; per-element `hide()`, `addClass()`, `insert()`. Build UI with `el()`, `html()`, `layer()`, `ui.*`, `view()`. The tab itself is `page` (title, icon, visible, events).
 - Never touch the DOM directly; reach elements through anchors and handles.
-- Selectors, best first: stable attributes (`data-testid`, `aria-label`, `name`, non-generated `id`), then `role=…[name=/…/i]`, then `text=…`, then human-readable classes. Never use generated class names or `nth-child`. Give every anchor at least two selectors from different tiers. Use anchors (`"@id"`) for everything the tweak depends on; plain selectors are fine inside an anchored item.
+- Selectors, best first: stable attributes (`data-testid`, `aria-label`, `name`, non-generated `id`), then `role=…[name=/…/i]`, then `text=…`, then human-readable classes. Never use generated class names or `nth-child`. Give every anchor at least two selectors from different tiers. Use anchors for site elements that benefit from repair; plain selectors are appropriate for your own UI and scoped discovery. Content anchors need stable slot selectors (such as an id or a parent id); use `identity: "content"` for links read as changing data, never for action targets.
 - Every state-changing click is declared in the manifest with a postcondition and performed with `act(actionId)`. Destructive-looking controls (buy, send, delete…) refuse plain `click()`.
-- Single-page sites change URL without reloading: `each` and `onAppear` keep up by themselves; put per-page logic in `onNavigate`.
+- Single-page sites change URL without reloading: put per-page logic in `onNavigate`. Start discovery only on applicable routes and dispose it when leaving. Use one scoped lifecycle observer instead of many document-wide `each` subscriptions for individual fields. Retain handles while connected; recheck content keys and reacquire after replacement. Keep playback/scroll handlers free of repeated anchor discovery.
 - Let the person adjust numbers, words and on/off choices with `manifest.settings` + `settings.get()` instead of hard-coding them.
 
 # Packages

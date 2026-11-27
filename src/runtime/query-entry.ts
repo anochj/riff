@@ -12,7 +12,7 @@ const MARK = "data-riff-query";
   mark(selectors: string[], cap = 20): number[] {
     for (const el of document.querySelectorAll(`[${MARK}]`)) el.removeAttribute(MARK);
     return selectors.map((selector, i) => {
-      const matches = querySelectorAllRiff(selector, document.body ?? document);
+      const matches = querySelectorAllRiff(selector, document);
       for (const el of matches.slice(0, cap)) el.setAttribute(MARK, `${el.getAttribute(MARK) ?? ""} ${i}`.trim());
       return matches.length;
     });

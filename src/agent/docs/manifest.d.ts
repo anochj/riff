@@ -25,6 +25,10 @@ interface Anchor {
   required: boolean;
   /** For findAll(): the anchor is a list of elements. */
   multiple?: boolean;
+  /** For slots whose text or href changes, including channel links read as data.
+   * Direct selectors validate structure; fuzzy recovery still validates content.
+   * Cannot be used for an action target. */
+  identity?: "content";
 }
 
 /** Checked after act() performs the action. `anchor` is an anchor id. `timeoutMs` defaults to 3000 (max 30000). */

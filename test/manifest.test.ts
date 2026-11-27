@@ -21,6 +21,13 @@ test("valid manifest has no issues", () => {
   expect(validateManifest(manifest)).toEqual([]);
 });
 
+test("content identity is explicit for changing links and cannot relax action targets", () => {
+  const anchors = [{ ...manifest.anchors[0]!, identity: "content" as const }];
+  expect(validateManifest({ ...manifest, anchors, actions: [] })).toEqual([]);
+  expect(validateManifest({ ...manifest, anchors }).map((i) => i.path)).toContain("actions[0].anchor");
+  expect(validateManifest({ ...manifest, anchors: [{ ...anchors[0], identity: "anything" }] }).map((i) => i.path)).toContain("anchors[0].identity");
+});
+
 test("match patterns", () => {
   expect(isValidMatchPattern("*://hianime.to/watch/*")).toBe(true);
   expect(isValidMatchPattern("https://*.example.com/*")).toBe(true);

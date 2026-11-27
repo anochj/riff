@@ -4,8 +4,9 @@
  *
  * Tweaks get handles and wrapped events, never raw DOM nodes (SPEC §7.2).
  */
-import { decide, familySelector, hasIdentity, relocate, type StoredFingerprints } from "../heal/fingerprint.ts";
-import { fingerprintOf } from "../heal/extract.ts";
+import type { StoredFingerprints } from "../heal/fingerprint.ts";
+import { createAnchorResolver } from "./anchors.ts";
+import { watchDom } from "./scheduler.ts";
 import type { AnchorSpec, Capability, Postcondition, TweakManifest } from "../shared/manifest.ts";
 import type { HealthEvent } from "../shared/rpc.ts";
 import { LIBS_GLOBAL } from "../shared/libs.ts";
@@ -16,7 +17,6 @@ import { closeLayer, cssAllowed, each, el, guardNavigation, handleFor, riffEdita
 import { bootHooks } from "./hooks-sandbox.ts";
 import { makeImage } from "./image.ts";
 import { makeLoadPackage } from "./packages.ts";
-import { querySelectorAllRiff } from "./query.ts";
 import { evaluateBody, safeWebGlobals } from "./sandbox.ts";
 
 type Body = (riff: Record<string, unknown>) => Promise<unknown>;
@@ -42,8 +42,6 @@ const connect = (globalThis as any).chrome?.runtime?.connect?.bind((globalThis a
 
 /** Budget for provisional misses only; confident results, final verdicts and errors are always sent (deduped). */
 const MAX_PROVISIONAL_PER_LOAD = 20;
-/** Relocation scans at most this many candidates per stage (fingerprinting reads layout). */
-const MAX_POOL = 2000;
 /** SPEC §9.3: a required anchor has this long after a navigation before it counts as missing. */
 const ANCHOR_DEADLINE_MS = 8_000;
 let provisionalSent = 0;
@@ -66,12 +64,6 @@ function health(info: BootInfo, e: HealthBody): void {
     sentKeys.delete(key);
     if (provisional) provisionalSent--;
   });
-}
-
-// ── Selectors ────────────────────────────────────────────────────────────────
-
-function queryAll(selector: string, root: ParentNode = document.body ?? document): Element[] {
-  return querySelectorAllRiff(selector, root);
 }
 
 // ── Keys ─────────────────────────────────────────────────────────────────────
@@ -263,55 +255,18 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
   };
 
   type Hit = { el: Element; matchedBy: string; score?: number };
+  const resolver = createAnchorResolver({
+    fingerprints, readOnly: Boolean(info.probe),
+    report({ id, ...event }) {
+      note(id, event.verdict);
+      health(info, { kind: "anchor", subject: id, ...event });
+    },
+  });
+  track(() => resolver.dispose());
   const resolveEls = (spec: AnchorSpec): Hit[] => {
-    const hits = resolveInner(spec);
+    const hits = resolver.resolve(spec);
     note(spec.id, hits.length ? "ok" : "missing");
     return hits;
-  };
-
-  const resolveInner = (spec: AnchorSpec): Hit[] => {
-    const stored = fingerprints?.[spec.id];
-    for (const [i, selector] of spec.selectors.entries()) {
-      const matches = queryAll(selector);
-      if (!matches.length) continue;
-      const matchedBy = i === 0 ? "primary" : `fallback:${i}`;
-      if (!stored || spec.multiple) {
-        // No golden yet (or a multi-anchor): report the first match; the SW only adopts it as golden if unique.
-        if (!spec.multiple) health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", selectorIndex: i, unique: matches.length === 1, fingerprint: fingerprintOf(matches[0]!) });
-        return matches.map((el) => ({ el, matchedBy }));
-      }
-      // Score selector matches too: a selector can silently match the wrong element (SPEC §10.4).
-      const verdict = decide(stored, matches.map((el) => ({ item: el, fingerprint: fingerprintOf(el) })));
-      if (verdict.kind === "confident") {
-        health(info, { kind: "anchor", subject: spec.id, verdict: i === 0 ? "ok" : "fallback", score: verdict.best.score, selectorIndex: i, fingerprint: fingerprintOf(verdict.best.item) });
-        return [{ el: verdict.best.item, matchedBy, score: verdict.best.score }];
-      }
-    }
-    if (stored && (hasIdentity(stored.latest) || hasIdentity(stored.golden))) {
-      // Nothing matched confidently: relocate by fingerprint (Scrapling-style), bounded.
-      // Stage 1: same tag. Stage 2: same tag PLUS same kind of element, judged together, so a
-      // weaker family match can't win over an unresolved same-tag tie (M2 review).
-      const take = (list: ArrayLike<Element>, limit: number) => {
-        const out: { item: Element; fingerprint: ReturnType<typeof fingerprintOf> }[] = [];
-        for (let i = 0; i < list.length && out.length < limit; i++) out.push({ item: list[i]!, fingerprint: fingerprintOf(list[i]!) });
-        return out;
-      };
-      const sameTag = take(document.getElementsByTagName(stored.latest.tag), MAX_POOL);
-      let verdict = relocate(stored, sameTag);
-      if (verdict.kind !== "confident") {
-        const family = [...document.querySelectorAll(familySelector(stored.latest.tag))].filter((el) => el.localName !== stored.latest.tag);
-        verdict = relocate(stored, [...sameTag, ...take(family, MAX_POOL)]);
-      }
-      if (verdict.kind === "confident") {
-        health(info, { kind: "anchor", subject: spec.id, verdict: "healed", score: verdict.best.score, selectorIndex: -1, fingerprint: fingerprintOf(verdict.best.item) });
-        return [{ el: verdict.best.item, matchedBy: "healed", score: verdict.best.score }];
-      }
-      health(info, { kind: "anchor", subject: spec.id, verdict: verdict.kind, detail: verdict.kind === "uncertain" ? verdict.reason : undefined });
-      if (verdict.kind === "uncertain") note(spec.id, "uncertain");
-    } else {
-      health(info, { kind: "anchor", subject: spec.id, verdict: "missing" });
-    }
-    return [];
   };
 
   // Deadline check (SPEC §9.3): a required anchor the tweak looked for but never found confidently
@@ -351,6 +306,8 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
     connects: (manifest.connects ?? []).filter((c) => c !== "self"),
     track,
     resolveAnchor: (id: string) => resolveEls(anchor(id)).map((h) => h.el),
+    anchorSelectors: (id: string) => anchor(id).selectors,
+    onAnchor: (id: string, fn: () => void) => resolver.onChange(id, fn),
     onError(where, err) {
       const detail = `${where}: ${String((err as Error)?.message ?? err)}`.slice(0, 300);
       console.debug(`[riff ${info.id}]`, detail, err);
@@ -423,13 +380,8 @@ async function boot(info: BootInfo, body: string): Promise<unknown> {
           }
         }
       };
-      let pending = 0;
-      const observer = new MutationObserver(() => {
-        clearTimeout(pending);
-        pending = setTimeout(check, 100) as unknown as number;
-      });
-      observer.observe(document.documentElement, { childList: true, subtree: true });
-      track(() => observer.disconnect());
+      track(watchDom(check));
+      track(resolver.onChange(id, check));
       check();
     },
     page: makePage(ctx),

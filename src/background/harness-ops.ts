@@ -66,7 +66,7 @@ async function resolve(tab: TestTab, manifest: TweakManifest, target: HarnessTar
   if (!spec) throw new Error(`unknown anchor "${target.id}"; manifest anchors: ${manifest.anchors.map((a) => a.id).join(", ") || "none"}`);
   // Same resolution as the runtime: refine/repair tests see the element the tweak will use.
   const stored = spec.multiple ? undefined : (await fingerprintsFor(manifest.id))[spec.id];
-  const hit = await tab.resolveAnchor(spec.selectors, stored);
+  const hit = await tab.resolveAnchor(spec.selectors, stored, spec.identity);
   return hit && { id: hit.backendNodeId, matchedBy: hit.matchedBy };
 }
 

@@ -7,6 +7,7 @@
 import type { Capability } from "../shared/manifest.ts";
 import { DESTRUCTIVE_RE } from "../shared/destructive.ts";
 import { querySelectorAllRiff } from "./query.ts";
+import { watchDom, type DomChanges } from "./scheduler.ts";
 
 export type Disposer = () => void;
 
@@ -18,6 +19,8 @@ export interface RuntimeContext {
   track(d: Disposer): Disposer;
   /** Resolve a manifest anchor id (healing included) to elements. */
   resolveAnchor(id: string): Element[];
+  anchorSelectors?(id: string): string[];
+  onAnchor?(id: string, fn: () => void): Disposer;
   /** Report a runtime error to health / the test tab. */
   onError(where: string, err: unknown): void;
   /** Wrap an element (set by the runtime after construction). */
@@ -844,21 +847,30 @@ export function each(ctx: RuntimeContext, target: string, fn: (h: Handle) => voi
       } catch {}
     }
   };
-  let pending: ReturnType<typeof setTimeout> | undefined;
-  const mo = new MutationObserver(() => {
-    if (pending) return;
-    pending = setTimeout(() => {
-      pending = undefined;
-      scan();
-    }, 50);
+  const selectors = target.startsWith("@") ? ctx.anchorSelectors?.(target.slice(1)) : [target];
+  const dependsOnText = !selectors || selectors.some((s) => /^(role|text)=|:/.test(s));
+  const attributes = new Set<string>();
+  for (const selector of selectors ?? []) {
+    if (selector.includes("#")) attributes.add("id");
+    if (selector.includes(".")) attributes.add("class");
+    for (const match of selector.matchAll(/\[([\w-]+)/g)) attributes.add(match[1]!);
+  }
+  const relevant = ({ records, overflow }: DomChanges) => overflow || records.some((r) => {
+    if (r.type === "childList") return true; // additions/removals can affect ancestors and siblings
+    if (dependsOnText) return true;
+    if (r.type === "attributes" && attributes.has(r.attributeName ?? "")) return true;
+    // A control can stop being a confident match when its label changes.
+    let parent = r.target.nodeType === Node.ELEMENT_NODE ? r.target as Element : r.target.parentElement;
+    let depth = 0;
+    for (; parent && depth < 64; parent = parent.parentElement, depth++) if (seen.has(parent)) return true;
+    return Boolean(parent); // unusually deep ancestry: conservatively recheck
   });
-  // Attributes too: an element can start matching when its class or data-* changes (Codex review).
-  mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+  const off = watchDom((changes) => { if (relevant(changes)) scan(); });
+  const offAnchor = target.startsWith("@") ? ctx.onAnchor?.(target.slice(1), scan) : undefined;
   scan();
   return track(ctx, () => {
     stopped = true;
-    mo.disconnect();
-    clearTimeout(pending);
+    off(); offAnchor?.();
     for (const d of seen.values()) {
       try {
         d?.();

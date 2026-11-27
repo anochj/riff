@@ -12,7 +12,7 @@
  */
 import { redactBody } from "../agent/redact.ts";
 import { attributesFromDomSnapshot, compactSnapshot, type AXNode } from "../agent/snapshot.ts";
-import { decide, familySelector, hasIdentity, relocate, type Fingerprint, type StoredFingerprints } from "../heal/fingerprint.ts";
+import { decideSelector, familySelector, hasIdentity, relocate, type Fingerprint, type StoredFingerprints } from "../heal/fingerprint.ts";
 import { withTimeout } from "../shared/timeout.ts";
 
 const MAX_CONSOLE = 200;
@@ -504,7 +504,7 @@ export class TestTab {
    * selector's matches and only accept a confident one, then relocate by fingerprint among
    * same-tag elements; without them, the first selector that matches. (M1 known gap.)
    */
-  async resolveAnchor(selectors: string[], stored?: StoredFingerprints): Promise<{ backendNodeId: number; matchedBy: string; score?: number } | undefined> {
+  async resolveAnchor(selectors: string[], stored?: StoredFingerprints, identity?: "content"): Promise<{ backendNodeId: number; matchedBy: string; score?: number } | undefined> {
     if (!stored) {
       const hit = await this.resolveFirst(selectors);
       return hit && { backendNodeId: hit.backendNodeId, matchedBy: hit.index === 0 ? "primary" : `fallback:${hit.index}` };
@@ -522,19 +522,17 @@ export class TestTab {
     for (const [i, r] of results.entries()) {
       if (!r.backendNodeIds.length) continue;
       // The runtime scores every match; a truncated list can't prove a margin (M2 review).
-      if (r.count > r.backendNodeIds.length) continue;
-      const v = decide(stored, await candidatesFor(r.backendNodeIds));
+      if (r.count > Math.min(r.backendNodeIds.length, 32)) continue;
+      const v = decideSelector(stored, await candidatesFor(r.backendNodeIds), identity);
       if (v.kind === "confident") return { backendNodeId: v.best.item, matchedBy: i === 0 ? "primary" : `fallback:${i}`, score: v.best.score };
     }
     if (!hasIdentity(stored.latest) && !hasIdentity(stored.golden)) return undefined;
     // Relocation, same two stages as the runtime: same tag; then same tag + family judged together.
     const [sameTag] = await this.queryNodes([stored.latest.tag], CAP);
     const sameTagCandidates = await candidatesFor(sameTag?.backendNodeIds ?? []);
-    let v = relocate(stored, sameTagCandidates);
-    if (v.kind !== "confident") {
-      const [family] = await this.queryNodes([`:is(${familySelector(stored.latest.tag)}):not(${stored.latest.tag})`], CAP);
-      v = relocate(stored, [...sameTagCandidates, ...(await candidatesFor(family?.backendNodeIds ?? []))]);
-    }
+    const [family] = await this.queryNodes([`:is(${familySelector(stored.latest.tag)}):not(${stored.latest.tag})`], CAP);
+    if ((sameTag?.count ?? 0) > CAP || (family?.count ?? 0) > CAP) return undefined;
+    const v = relocate(stored, [...sameTagCandidates, ...(await candidatesFor(family?.backendNodeIds ?? []))]);
     return v.kind === "confident" ? { backendNodeId: v.best.item, matchedBy: "healed", score: v.best.score } : undefined;
   }
 

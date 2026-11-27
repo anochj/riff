@@ -558,13 +558,13 @@ Each resolution produces a verdict:
 - **uncertain:** some candidate scores at least `floor` (0.50) but `confident` doesn't hold, including ties. **The tweak does not act.**
 - **missing:** nothing scores at least `floor`.
 
-Unlike Scrapling, which only relocates when a selector matches nothing, a **primary selector match is also scored** against the fingerprint. A selector that silently matches the wrong element is the dangerous case.
+Direct selector matches are validated separately from relocation. A content slot with persistent identity (stable own/parent attributes or a named site component) is scored structurally, excluding changing text and content URLs. Controls retain strict text/label validation; links read as changing data can declare `identity: "content"`, which is forbidden for action targets. Ambiguous candidates remain uncertain. Relocation always retains strict content and identity checks.
 
 **Relocation**, when no selector matches confidently (M2, informed by [Scrapling's issues](research/scrapling.md)):
 - **No identity, no relocation:** a stored element with no name, no text, and no stable attributes is never relocated on structure alone.
 - **Identity floor:** a candidate must keep some of the stored identity. Its name, own text, or stable attribute values must reach a similarity of at least 0.2, which rules out structural look-alikes (Scrapling #574).
-- **Two pools:** first the same tag; then, if nothing is confident, the same kind of element (headings, clickables, text containers, and so on), so a tag change survives (#260). Pools are bounded: 2,000 elements in the runtime and 300 in the test tab.
-- **Same everywhere:** the runtime, the test harness, and `install` use the same resolution.
+- **Bounded recovery:** runtime relocation is asynchronous and cooperative, examining at most 2,000 same-tag and 2,000 family candidates over at most 20,000 visited elements. Background batches target 2 ms with 100 ms between batches; direct lookups never perform this scan synchronously. Candidates are compared together for ambiguity. Failed recovery backs off for 10–60 seconds; direct selectors remain immediately eligible. Navigation cancels stale work. The test tab uses a smaller candidate pool for CDP inspection.
+- **Shared validation:** the runtime, test harness, and `install` use the same direct-match scoring and strict relocation rules. Runtime discovery subscriptions share one document observer and a cooperative scheduler per runtime instance. Mutation-invalidated results are reused within a short window; irrelevant attribute changes can skip subscriptions. Fingerprint text collection is bounded before traversal and avoids layout-dependent `innerText`.
 
 ### 10.5 Fingerprint updates (golden + latest)
 - **golden:** captured at `install` (§6.4). It changes only when a new version is installed, including after a repair.

@@ -112,6 +112,9 @@ export interface AnchorSpec {
   selectors: string[];
   required: boolean;
   multiple?: boolean;
+  /** A content slot (including links read as data), whose text/href changes between items.
+   * Only affects direct selector validation; relocation remains strict. */
+  identity?: "content";
 }
 
 export type Postcondition = { anchor: string; timeoutMs?: number } & (
@@ -285,6 +288,7 @@ export function validateManifest(input: unknown): ValidationIssue[] {
       if (!Array.isArray(a?.selectors) || a.selectors.length < 2)
         add(`${p}.selectors`, "need at least two selectors (primary + fallback)");
       if (typeof a?.required !== "boolean") add(`${p}.required`, "must be boolean");
+      if (a?.identity !== undefined && a.identity !== "content") add(`${p}.identity`, 'must be "content"');
     });
 
   const actionIds = new Set<string>();
@@ -296,6 +300,7 @@ export function validateManifest(input: unknown): ValidationIssue[] {
       else if (actionIds.has(a.id)) add(`${p}.id`, `duplicate action id: ${a.id}`);
       else actionIds.add(a.id);
       if (!anchorIds.has(a?.anchor)) add(`${p}.anchor`, `unknown anchor: ${a?.anchor}`);
+      if (Array.isArray(m.anchors) && m.anchors.some((s) => s?.id === a?.anchor && s.identity === "content")) add(`${p}.anchor`, "action targets cannot use content identity");
       if (!a?.postcondition) add(`${p}.postcondition`, "every state-changing action needs a postcondition");
       else {
         if (!anchorIds.has(a.postcondition.anchor)) add(`${p}.postcondition.anchor`, `unknown anchor: ${a.postcondition.anchor}`);

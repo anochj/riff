@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { advance, decide, score, type Fingerprint } from "../src/heal/fingerprint.ts";
+import { advance, decide, decideSelector, score, type Fingerprint } from "../src/heal/fingerprint.ts";
 
 const dubButton: Fingerprint = {
   tag: "button",
@@ -106,4 +106,16 @@ test("latest can't drift onto an impostor: an unconfident match leaves it alone"
   const stored = { golden: showMore, latest: showMore };
   const v = decide(stored, [{ item: 1, fingerprint: relabel("Show comments") }]);
   expect(advance(stored, v, relabel("Show comments"))).toBe(stored);
+});
+
+test("direct content identity tolerates completely different text; relocation remains strict", () => {
+  const before: Fingerprint = { tag: "h1", role: "heading", name: "OMG NewJeans", text: "OMG NewJeans", attrs: { id: "title" }, classes: [], path: ["body", "main", "h1"], siblings: [] };
+  const after = { ...before, name: "Jesus in LA — Alec Benjamin", text: "Jesus in LA — Alec Benjamin" };
+  const stored = { golden: before, latest: before };
+  expect(decide(stored, [{ item: 1, fingerprint: after }]).kind).not.toBe("confident");
+  expect(decideSelector(stored, [{ item: 1, fingerprint: after }]).kind).toBe("confident");
+  expect(decideSelector(stored, [{ item: 1, fingerprint: after }, { item: 2, fingerprint: after }]).kind).toBe("uncertain");
+  const otherSlot = { ...after, attrs: { id: "unrelated" } };
+  expect(decideSelector(stored, [{ item: 1, fingerprint: otherSlot }]).kind).not.toBe("confident");
+  expect(decideSelector({ golden: showMore, latest: showMore }, [{ item: 1, fingerprint: relabel("Show comments") }]).kind).toBe("uncertain");
 });

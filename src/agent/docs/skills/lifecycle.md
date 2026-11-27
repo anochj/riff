@@ -22,7 +22,7 @@ async function ensure() {
   await makeItRight(player);
 }
 ```
-- Read the current state on every call. A value cached in a variable goes stale when the site swaps content.
+- Read the current content key on every call. Retain connected element handles during playback; reacquire on replacement or navigation. Do not repeatedly discover anchors in timeupdate or scroll handlers.
 - Track progress by **content** (the video id, the URL, the item's id), not by element. A reused element showing new content is new work.
 - Cap retries per content key. If the site undoes your change every time, retrying forever fights the site and slows the page.
 
@@ -34,7 +34,9 @@ Call `ensure` from each trigger you found while exploring (`/docs/skills/explore
 - The site resetting your change: listen for the event that follows the reset (often `loadedmetadata` on each new video) and ensure again.
 - `page.on("visibility")` when the state should be re-checked when the person comes back to the tab.
 
-Wrap triggers that fire often (`observe` with `subtree`, scroll, resize) in `debounce` or `throttle`.
+Observe only the smallest useful subtree and attribute set. Start route-specific subscriptions on entry and dispose them on exit. Prefer one lifecycle observer over an `each()` per field. Wrap frequent triggers in a throttle when continuous mutations must not postpone readiness indefinitely. Debounce is appropriate when work can wait until changes stop.
+
+Anchor lookup first checks selectors; fingerprint recovery is asynchronous and rate limited. A missing result may resolve later, so use `each`/`onAppear` or a bounded readiness check instead of a tight loop. Content slots (title, sidebar, metadata) use stable slot identity on direct matches. For a changing channel link read as data, declare `identity: "content"`; action targets retain strict label checks.
 
 ## 3. Wait for readiness, not for time
 Players, menus and lists become usable after load, at unpredictable times. Wait for the thing that proves readiness: an anchor appearing, an event, or an `act()` postcondition. Don't guess with `wait(2000)`. For multi-step UI (open a menu, wait for its items, click one), poll `$` for the next anchor with a short timeout. If it never comes, stop quietly; the next trigger tries again.

@@ -126,6 +126,37 @@ export function decide<T>(
   return { kind: "confident", best };
 }
 
+/** Direct selector matches have additional evidence that relocation does not have.
+ * Content slots keep their structural identity when their title/channel/items change.
+ * Never use this relaxed comparison to discover a different element by relocation.
+ */
+export function decideSelector<T>(
+  stored: StoredFingerprints,
+  candidates: { item: T; fingerprint: Fingerprint }[],
+  identity?: "content",
+): Verdict<T> {
+  const isControl = [stored.golden, stored.latest, ...candidates.map((c) => c.fingerprint)]
+    .some((f) => f.role && CONTROL_ROLES.has(f.role));
+  if (isControl && identity !== "content") return decide(stored, candidates);
+  const slotKeys = ["id", "data-testid", "data-test", "data-qa", "data-cy", "name", "aria-label"];
+  const sameSlot = (ref: Fingerprint, candidate: Fingerprint) => {
+    if (ref.tag !== candidate.tag || ref.role !== candidate.role) return false;
+    if (slotKeys.some((key) => ref.attrs[key] && ref.attrs[key] === candidate.attrs[key])) return true;
+    if (ref.parent?.tag === candidate.parent?.tag && slotKeys.some((key) => ref.parent?.attrs[key] && ref.parent.attrs[key] === candidate.parent?.attrs[key])) return true;
+    return ref.tag.includes("-"); // a named site component, still subject to structural scoring below
+  };
+  // Text changing is not evidence of identity by itself. Broad class/text selectors without
+  // a persistent slot keep the original conservative behavior.
+  if (candidates.some((c) => !sameSlot(stored.golden, c.fingerprint) || !sameSlot(stored.latest, c.fingerprint))) return decide(stored, candidates);
+  const structural = (f: Fingerprint): Fingerprint => ({
+    ...f, name: undefined, text: undefined,
+    attrs: Object.fromEntries(Object.entries(f.attrs).filter(([k]) => !["href", "title", "alt", ...(identity === "content" ? ["aria-label", "aria-labelledby"] : [])].includes(k))),
+    parent: f.parent && { ...f.parent, text: undefined },
+  });
+  return decide({ golden: structural(stored.golden), latest: structural(stored.latest) },
+    candidates.map((c) => ({ item: c.item, fingerprint: structural(c.fingerprint) })));
+}
+
 // ── Control labels (E2E M2) ─────────────────────────────────────────────────────────────────
 
 /** Roles a tweak clicks or toggles. For these, the label is what makes it *this* control. */

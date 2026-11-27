@@ -49,24 +49,47 @@ export function accessibleName(el: Element): string | undefined {
   if (labelledBy) {
     const text = labelledBy
       .split(/\s+/)
-      .map((id) => el.ownerDocument.getElementById(id)?.textContent ?? "")
+      .slice(0, 8).map((id) => {
+        const target = el.ownerDocument.getElementById(id);
+        return target ? boundedText(target) : "";
+      })
       .join(" ");
     if (text.trim()) return clip(text);
   }
   const alt = el.getAttribute("alt") ?? el.getAttribute("title") ?? el.getAttribute("placeholder");
   if (alt) return clip(alt);
-  const text = (el as HTMLElement).innerText ?? el.textContent ?? "";
+  const text = boundedText(el);
   return text.trim() ? clip(text) : undefined;
 }
 
 function clip(s: string): string {
-  return s.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT);
+  return s.slice(0, MAX_TEXT * 4).replace(/\s+/g, " ").trim().slice(0, MAX_TEXT);
 }
 
 function ownText(el: Element): string | undefined {
   let text = "";
-  for (const node of el.childNodes) if (node.nodeType === Node.TEXT_NODE) text += node.textContent;
+  let visited = 0;
+  for (const node of el.childNodes) {
+    if (node.nodeType === Node.TEXT_NODE) text += (node.textContent ?? "").slice(0, MAX_TEXT - text.length);
+    if (++visited >= 64 || text.length >= MAX_TEXT) break;
+  }
   return text.trim() ? clip(text) : undefined;
+}
+
+/** Bound collection itself, not just its result. No innerText/layout or full subtree strings. */
+export function boundedText(el: Element): string {
+  let text = "", visited = 0;
+  let node: Node | null = el.firstChild;
+  while (node && ++visited <= 64 && text.length < MAX_TEXT) {
+    if (node.nodeType === Node.TEXT_NODE) text += (node.nodeValue ?? "").slice(0, MAX_TEXT - text.length);
+    const skip = node.nodeType === Node.ELEMENT_NODE && ["script", "style", "template", "noscript"].includes((node as Element).localName);
+    if (!skip && node.firstChild) node = node.firstChild;
+    else {
+      while (node && node !== el && !node.nextSibling) node = node.parentNode;
+      node = !node || node === el ? null : node.nextSibling;
+    }
+  }
+  return text;
 }
 
 function stableAttrs(el: Element): Record<string, string> {
@@ -101,7 +124,7 @@ function landmarkOf(el: Element): string | undefined {
 
 export function fingerprintOf(el: Element): Fingerprint {
   const path: string[] = [];
-  for (let p: Element | null = el; p && p.localName !== "html"; p = p.parentElement) {
+  for (let p: Element | null = el; p && p.localName !== "html" && path.length < 15; p = p.parentElement) {
     path.unshift(p.localName);
     if (p.localName === "body") break;
   }
@@ -115,7 +138,7 @@ export function fingerprintOf(el: Element): Fingerprint {
     // Bounded dimensions: similarity is quadratic, and a long list can't make one score expensive (M2 review).
     classes: [...el.classList].filter((c) => !isGeneratedToken(c)).slice(0, 10),
     path: path.slice(-15),
-    siblings: parentEl ? [...parentEl.children].filter((c) => c !== el).slice(0, 30).map((c) => c.localName) : [],
+    siblings: parentEl ? Array.from({ length: Math.min(parentEl.children.length, 31) }, (_, i) => parentEl.children[i]!).filter((c) => c !== el).slice(0, 30).map((c) => c.localName) : [],
     landmark: landmarkOf(el),
   };
   if (parentEl) {
