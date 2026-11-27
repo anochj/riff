@@ -5,6 +5,7 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { checkTweakCode } from "../checker/index.ts";
 import { checkSelector } from "../heal/selector-rules.ts";
+import type { PlanItem } from "../shared/db.ts";
 import { validateManifest, type Capability, type TweakManifest } from "../shared/manifest.ts";
 import { call, type TweakFiles } from "../shared/rpc.ts";
 import { draftCodeIssues } from "../checker/draft.ts";
@@ -54,10 +55,7 @@ export function lintAfterEdit(vfs: Vfs, paths: string[]): string {
   return notes.length ? `\n\nChecks found problems to fix:\n${notes.join("\n")}` : "";
 }
 
-export interface PlanItem {
-  step: string;
-  status: "pending" | "in_progress" | "completed";
-}
+export type { PlanItem };
 
 export interface ToolContext {
   jobId: string;
@@ -187,7 +185,7 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
     {
       name: "update_plan",
       label: "Update plan",
-      description: "Show or update the live checklist. At most one item in_progress.",
+      description: "Show or update the plan the person sees while you work: 3–6 plain-language outcomes. At most one item in_progress.",
       parameters: obj(
         {
           explanation: str("Optional one-line note"),

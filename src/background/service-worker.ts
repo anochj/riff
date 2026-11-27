@@ -114,7 +114,7 @@ chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; 
 
 // The agent host's progress events: kept as the job's trail and pending question, so a reopened
 // panel picks up where it left off and the conversation keeps a summary afterwards.
-chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[] }, sender) => {
+chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; plan?: unknown }, sender) => {
   if (message?.type !== "riff.jobEvent" || sender.id !== chrome.runtime.id || !sender.url?.endsWith(OFFSCREEN_URL)) return false;
   void noteJobEvent(String(message.jobId), message).catch((err) => console.warn("[riff] job event dropped", err));
   return false;
@@ -222,7 +222,7 @@ serve({
   },
   "jobs.current": async () => {
     const j = await runningJob();
-    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, trail: j.trail ?? [], ask: j.ask } : null };
+    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, trail: j.trail ?? [], plan: j.plan, note: j.note, ask: j.ask } : null };
   },
 
   ...pageHandlers,

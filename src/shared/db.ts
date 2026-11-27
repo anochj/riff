@@ -84,6 +84,12 @@ export interface TrailStep {
   detail?: string;
 }
 
+/** One step of Riff's live plan (the `update_plan` tool), shown while a job runs. */
+export interface PlanItem {
+  step: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
 /** Something attached to a message: a photo (with a small thumbnail) or an element picked on the page. */
 export interface MessageAttachment {
   kind: "image" | "pick";

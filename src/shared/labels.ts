@@ -1,4 +1,22 @@
-import type { TrailStep } from "./db.ts";
+import type { PlanItem, TrailStep } from "./db.ts";
+
+const PLAN_STATUSES = new Set(["pending", "in_progress", "completed"]);
+
+/** The agent's plan as the panel may show it: well-formed steps only, capped. Pure, for tests. */
+export function cleanPlan(raw: unknown): PlanItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const plan = raw
+    .filter((p): p is PlanItem => typeof p?.step === "string" && p.step.trim() !== "" && PLAN_STATUSES.has(p?.status))
+    .slice(0, 12)
+    .map((p) => ({ step: p.step.trim().slice(0, 160), status: p.status }));
+  return plan.length ? plan : undefined;
+}
+
+/** Riff's latest progress note, for the live status line; undefined when the event isn't one. */
+export function noteOf(event: { kind?: string; text?: string }): string | undefined {
+  const text = event.kind === "say" ? event.text?.trim() : undefined;
+  return text ? text.slice(0, 400) : undefined;
+}
 
 /**
  * Plain-language names for the agent's tools, shared by the service worker (which records a job's

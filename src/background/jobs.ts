@@ -5,7 +5,8 @@
 import { mergeApproval, type Approval, type TweakManifest } from "../shared/manifest.ts";
 import { closePage } from "./pages.ts";
 import { db, logActivity } from "./tweaks.ts";
-import type { TrailStep, TweakRecord, VersionRecord } from "../shared/db.ts";
+import type { PlanItem, TrailStep, TweakRecord, VersionRecord } from "../shared/db.ts";
+import { cleanPlan, noteOf } from "../shared/labels.ts";
 import type { JobCause } from "./repair-policy.ts";
 import { addMessage, attachmentSummary, extendTrail, lastMessage, plainSummary } from "./conversation.ts";
 
@@ -48,6 +49,9 @@ export interface JobRecord {
   startedAt?: number;
   /** What Riff did so far, in plain words (the panel's Details, and the folded summary afterwards). */
   trail?: TrailStep[];
+  /** Riff's current plan (`update_plan`) and its latest progress note, for the live view. */
+  plan?: PlanItem[];
+  note?: string;
   /** A question Riff is waiting on (the `ask` tool). */
   ask?: { question: string; options: string[]; origins?: string[] };
   /** What the person approved in this job (request_capability): tier, extra sites, site actions. */
@@ -195,12 +199,14 @@ function updateJob(jobId: string, fn: (job: JobRecord) => JobRecord | undefined)
 }
 
 /** An event from the agent host (tool starts, progress notes, questions). */
-export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; origins?: string[] }): Promise<void> {
+export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; origins?: string[]; plan?: unknown }): Promise<void> {
   return updateJob(jobId, (job) => {
     if (job.status !== "running") return undefined;
     if (event.kind === "ask" && event.question) return { ...job, ask: { question: event.question, options: (event.options ?? []).slice(0, 3), ...(event.origins?.length ? { origins: event.origins.slice(0, 20) } : {}) } };
+    if (event.kind === "plan") return { ...job, plan: cleanPlan(event.plan) };
     const trail = extendTrail(job.trail ?? [], event);
-    return trail === job.trail ? undefined : { ...job, trail };
+    const note = noteOf(event) ?? job.note;
+    return trail === job.trail && note === job.note ? undefined : { ...job, trail, note };
   });
 }
 

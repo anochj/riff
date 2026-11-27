@@ -44,9 +44,11 @@ export function skillsIndex(): string {
 
 const JOB_PREAMBLE: Record<JobKind, string> = {
   build: "This run: build a new tweak for the request below.",
-  refine: "This run: change the existing tweak to satisfy the follow-up request. Keep everything else working; its existing tests must still pass.",
+  refine:
+    "This run: change the existing tweak to satisfy the follow-up request. Change only what the follow-up asks, with no extras. " +
+    "Keep everything else working; its existing tests must still pass.",
   repair:
-    "This run: the tweak below stopped working because the site changed. Fix it so the ORIGINAL intent works again. " +
+    "This run: the tweak below stopped working because the site changed. Fix it so the ORIGINAL intent works again, exactly as it was, with no extras. " +
     "Keep the same or fewer capabilities and the same sites. Its tests may only change selectors, never drop assertions. " +
     "No person is watching; do not ask questions.",
 };

@@ -157,6 +157,15 @@ textarea:focus-visible { outline: none; }
 .clock { font-variant-numeric: tabular-nums; color: var(--ink-3); font-size: 13px; }
 .live-sub { display: flex; align-items: center; gap: 16px; padding-left: 52px; }
 .live .steps { padding-left: 52px; }
+.live-doing { font-size: 13px; color: var(--ink-3); }
+.plan { list-style: none; margin: 8px 0 4px; padding: 0 0 0 52px; display: flex; flex-direction: column; gap: 6px; animation: fade 0.25s; }
+.plan-step { display: flex; align-items: baseline; gap: 10px; font-size: 13px; line-height: 1.5; color: var(--ink-3); transition: color 0.3s; }
+.plan-step.in_progress { color: var(--ink); }
+.plan-step.completed { color: var(--ink-2); }
+.plan-mark { flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; transform: translateY(-1px); transition: background 0.3s, border-color 0.3s; }
+.plan-step.in_progress .plan-mark { border-color: var(--koi); background: var(--koi); animation: breathe 1.6s ease-in-out infinite; }
+.plan-step.completed .plan-mark { border-color: var(--ink-3); background: var(--ink-3); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Riff's question: a raised card, no outline */
 .ask { margin: 0 -12px; padding: 16px 12px; background: var(--raised-3); border-radius: 16px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); animation: rise 0.4s cubic-bezier(0.2, 0.8, 0.2, 1); }

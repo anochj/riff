@@ -4,8 +4,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { TrailStep, TweakRecord } from "../shared/db.ts";
-import { extendTrail, TOOL_LABELS } from "../shared/labels.ts";
+import type { PlanItem, TrailStep, TweakRecord } from "../shared/db.ts";
+import { cleanPlan, extendTrail, noteOf, TOOL_LABELS } from "../shared/labels.ts";
 import { call } from "../shared/rpc.ts";
 import { activeSite, FAVICONS_KEY, siteKey, type Site } from "./data.ts";
 import { Onboarding, Settings, Tabbed, Thread, Versions } from "./screens.tsx";
@@ -18,7 +18,11 @@ export interface LiveJob {
   kind: string;
   startedAt: number;
   trail: TrailStep[];
+  /** What Riff is doing this moment, from its current tool ("Testing it"). */
   now: string;
+  /** Riff's latest progress note in its own words; the headline once it has said something. */
+  note?: string;
+  plan?: PlanItem[];
   ask?: { question: string; options: string[]; origins?: string[] };
 }
 
@@ -75,6 +79,7 @@ interface JobEvent {
   name?: string;
   phase?: "start" | "end";
   text?: string;
+  plan?: unknown;
   question?: string;
   options?: string[];
   /** Chrome site access to request if the person allows (request_capability for extra sites). */
@@ -151,6 +156,8 @@ function App() {
       kind: job.kind,
       startedAt: job.startedAt ?? Date.now(),
       trail: job.trail,
+      note: job.note,
+      plan: job.plan,
       ask: job.ask,
       now: job.ask ? "Waiting for you" : prev?.id === job.id ? prev.now : "Working",
     });
@@ -210,9 +217,14 @@ function App() {
         setLive({ ...cur, ask: { question: m.question, options: (m.options ?? []).slice(0, 3), ...(m.origins?.length ? { origins: m.origins.map(String) } : {}) }, now: "Waiting for you" });
         return;
       }
+      if (m.kind === "plan") {
+        setLive({ ...cur, plan: cleanPlan(m.plan) });
+        return;
+      }
       const trail = extendTrail(cur.trail, m);
+      const note = noteOf(m) ?? cur.note;
       const label = m.kind === "tool" && m.phase === "start" && m.name ? TOOL_LABELS[m.name]?.now : undefined;
-      if (trail !== cur.trail || label) setLive({ ...cur, trail, now: cur.ask ? cur.now : (label ?? cur.now) });
+      if (trail !== cur.trail || label || note !== cur.note) setLive({ ...cur, trail, note, now: cur.ask ? cur.now : (label ?? cur.now) });
     };
     chrome.runtime.onMessage.addListener(onMessage);
     // Repair states change on page visits the panel doesn't see.

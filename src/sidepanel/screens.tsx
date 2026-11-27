@@ -1,7 +1,7 @@
 /** The panel's screens. Layout grid: text sits 24px from the edges; surfaces at 12px with 12px padding. */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { MessageRecord, TrashRecord, TweakRecord } from "../shared/db.ts";
-import { versionReason } from "../shared/labels.ts";
+import { TOOL_LABELS, versionReason } from "../shared/labels.ts";
 import { call } from "../shared/rpc.ts";
 import { Composer } from "./composer.tsx";
 import { dayLabel, downloadJson, faviconUrl, firstAsk, plainError, siteKey, siteOfTweak, slug, toJobAttachments, type DraftAttachment } from "./data.ts";
@@ -349,6 +349,9 @@ function Work({ m, open: openByDefault }: { m: MessageRecord; open: boolean }) {
   );
 }
 
+/** Live status words that come from a real tool, as opposed to placeholders like "Working". */
+const TOOL_NOW = new Set(Object.values(TOOL_LABELS).map((l) => l.now));
+
 const clock = (from: number, now: number) => {
   const s = Math.max(0, Math.floor((now - from) / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -368,14 +371,30 @@ function Live({ riff, job }: { riff: Riff; job: LiveJob }) {
       riff.error(plainError(e));
     }
   };
+  // Riff's own words lead once it has said something; the current tool label sits underneath.
+  const fallback = job.kind === "repair" ? "Fixing it after a site change" : job.now;
+  const headline = job.ask ? job.now : (job.note ?? fallback);
+  const doing = !job.ask && job.note && TOOL_NOW.has(job.now) ? `${job.now}…` : undefined;
   return (
     <div className="live" aria-live="polite">
       <div className="live-top">
         <MiniKoi paused={Boolean(job.ask)} />
-        <span className={`live-now${job.ask ? " wait" : ""}`}>{job.kind === "repair" && !job.ask ? "Fixing it after a site change" : job.now}</span>
+        <span className={`live-now${job.ask ? " wait" : ""}`}>{headline}</span>
         <span className="clock">{clock(job.startedAt, now)}</span>
       </div>
+      {job.plan && job.plan.length > 0 && (
+        <ol className="plan" aria-label="Plan">
+          {job.plan.map((p, i) => (
+            <li className={`plan-step ${p.status}`} key={i}>
+              <span className="plan-mark" aria-hidden="true" />
+              <span>{p.step}</span>
+              <span className="sr">{p.status === "completed" ? " (done)" : p.status === "in_progress" ? " (in progress)" : ""}</span>
+            </li>
+          ))}
+        </ol>
+      )}
       <div className="live-sub">
+        {doing && <span className="live-doing">{doing}</span>}
         {job.trail.length > 0 && <button className="quiet" aria-expanded={open} onClick={() => setOpen(!open)}>Details<Icon.chevron open={open} /></button>}
         {job.kind !== "repair" && <button className="quiet" onClick={() => void stop()}>Stop</button>}
       </div>
