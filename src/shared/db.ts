@@ -133,8 +133,9 @@ export interface MessageRecord {
   chosen?: string;
   /** Asks: nobody answered in time, so Riff went on without an answer. */
   expired?: true;
-  /** Work: the plan as it ended. */
+  /** Work: the plan as it ended, and when the job started running (after any wait in the queue). */
   plan?: PlanItem[];
+  startedAt?: number;
   /** Events: the short bold opening ("Fixed on its own.") and its tone. */
   lead?: string;
   tone?: "ok" | "warn" | "bad" | "muted";

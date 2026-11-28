@@ -243,3 +243,14 @@ test("only the newest waiting question can be answered; one that timed out says 
   const legacy = [m("you", 0, { text: "Restyle it" }), m("ask", 2, { text: "First?" }), m("ask", 9, { text: "Second?" })];
   expect(outline(toThread(legacy, { jobId: "j1", pending: [] }, { day })).filter((l) => l.includes("ask"))).toEqual(["  ask: First?", "  ask(open): Second?"]);
 });
+
+test("a job that waited its turn counts its work from when it started, not from the request", () => {
+  const msgs = [
+    m("you", 0, { text: "Hide Shorts" }),
+    m("note", 3602, { text: "Found the shelf." }),
+    step(3620, "Wrote the change"),
+    m("work", 3658, { ok: true, seconds: 58, startedAt: T + 3600 * 1000 }),
+    m("riff", 3658, { text: "Done." }),
+  ];
+  expect(outline(toThread(msgs, undefined, { day }))[3]).toBe("  summary: 58s, 1 steps");
+});

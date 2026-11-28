@@ -59,6 +59,8 @@ export interface JobRecord {
   pending?: PendingNote[];
   /** The person's note Riff read last: its next words answer it. */
   replyTo?: number;
+  /** Running, but the agent host hasn't been handed the job yet: notes wait and go to it once it has. */
+  starting?: true;
 }
 
 /** A note the person sent while Riff works, kept until the agent takes it in. */
@@ -326,7 +328,7 @@ export function noteSteer(jobId: string, text: string, attachments?: JobAttachme
     const next: JobRecord = { ...job, pending: [...(job.pending ?? []), note] };
     await put(next);
     tellLive(next);
-    return { id: note.id, running: job.status === "running" };
+    return { id: note.id, running: job.status === "running" && !job.starting };
   });
 }
 
@@ -392,20 +394,35 @@ async function pumpOnce(): Promise<void> {
     await chrome.alarms.create(RESUME_ALARM, { when: until });
     return;
   }
-  const job = nextJob(await (await db()).all<JobRecord>("jobs"));
-  if (!job) return;
-  await put({ ...job, status: "running", startedAt: Date.now() });
+  const next = nextJob(await (await db()).all<JobRecord>("jobs"));
+  if (!next) return;
+  // In the job's write queue, from its latest record: a note saved while it waited is part of it.
+  const job = await inOrder(next.id, async () => {
+    const latest = await jobRecord(next.id);
+    if (latest?.status !== "queued") return undefined;
+    const started: JobRecord = { ...latest, status: "running", startedAt: Date.now(), starting: true };
+    await put(started);
+    return started;
+  });
+  if (!job) return void pump();
   try {
     await ensureHost();
     const start = await startMessage(job);
     await chrome.runtime.sendMessage({ type: "riff.startJob", job: start });
     broadcast(job.id, { kind: "status", status: "running" });
-    // Notes sent while the job waited went in with its first prompt: they're read.
+    // Notes that waited went in with the first prompt: they're read. Notes that came while it was
+    // starting go to the agent host now that it has the job.
     const waited = (job.pending ?? []).map((n) => n.id);
-    if (waited.length) await inOrder(job.id, async () => {
+    const late = await inOrder(job.id, async () => {
       const latest = await jobRecord(job.id);
-      if (latest) await deliver(latest, waited);
+      if (latest?.status !== "running") return [];
+      const read = await deliver(latest, waited);
+      await put({ ...read, starting: undefined });
+      return read.pending ?? [];
     });
+    for (const n of late) {
+      await chrome.runtime.sendMessage({ type: "riff.steer", jobId: job.id, noteId: n.id, text: n.text + (n.picks ?? ""), ...(n.images ? { images: n.images } : {}) });
+    }
   } catch (err) {
     await finish(job.id, false, `could not start: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -488,7 +505,7 @@ async function recordOutcome(job: JobRecord, ok: boolean, summary: string): Prom
   // The closing marker: how long it took and the final plan, for the fold over this job's work.
   const closing = async (text: string, worked: boolean) => {
     const did = (await jobMessages(job.tweakId, job.id)).some((m) => m.kind === "step" || m.kind === "note");
-    if (did || job.plan?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: worked, seconds, text, ...plan });
+    if (did || job.plan?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: worked, seconds, text, ...plan, ...(job.startedAt ? { startedAt: job.startedAt } : {}) });
   };
   if (job.kind === "repair") {
     if (!ok) return;

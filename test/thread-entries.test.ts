@@ -383,3 +383,41 @@ test("a question that times out closes: the job stops waiting on it and it's mar
   ]);
   await finish(job.id, true, "Done.");
 });
+
+test("notes sent while a job waits its turn or starts all reach Riff", async () => {
+  for (let round = 0; round < 6; round++) {
+    const blocker = await runningJob(`job-gate-${round}`, `twk_gate_${round}`);
+    const queued = await enqueue("build", "Make the header sticky", "https://news.test/", `twk_start_${round}`);
+    // Notes the start has to carry: accepted while the job waited or was being handed over. (A note
+    // accepted once it's running goes to the agent host from the jobs.steer handler, not from here.)
+    const accepted: string[] = [];
+    const ending = finish(blocker.id, false, "failed: done with it");
+    // Notes land before, during and after the queued job's start.
+    for (let i = 0; i < 4; i++) {
+      const text = `note ${round}.${i}`;
+      const note = await noteSteer(queued.id, text);
+      if (note && !note.running) accepted.push(text);
+      await new Promise((r) => setTimeout(r, round));
+    }
+    await ending;
+    for (let i = 0; i < 200 && (await jobRecord(queued.id))?.starting !== undefined; i++) await new Promise((r) => setTimeout(r, 5));
+    const job = await jobRecord(queued.id);
+    expect(job?.status).toBe("running");
+    const prompt: string = sent.find((m) => m.type === "riff.startJob" && m.job.id === queued.id)?.job.prompt ?? "";
+    const steered = sent.filter((m) => m.type === "riff.steer" && m.jobId === queued.id).map((m) => m.text);
+    for (const text of accepted) {
+      // In the first prompt (and so read), or handed to the agent host after it got the job.
+      const inPrompt = prompt.includes(`- ${text}`);
+      expect(inPrompt || steered.includes(text)).toBe(true);
+      expect(inPrompt ? !job!.pending?.some((n) => n.text === text) : job!.pending?.some((n) => n.text === text)).toBe(true);
+    }
+    await finish(queued.id, false, "failed: test over");
+  }
+});
+
+test("while a job is still being handed to Riff, a note waits instead of going straight to it", async () => {
+  const job = await runningJob("job-starting", "twk_starting");
+  await (await db()).put("jobs", { ...(await jobRecord(job.id))!, starting: true });
+  expect((await noteSteer(job.id, "hold on"))?.running).toBe(false);
+  await finish(job.id, false, "failed: test over");
+});

@@ -125,7 +125,8 @@ function riffTurn(messages: MessageRecord[], before: MessageRecord | undefined, 
   // Finished: runs of notes and steps fold into one summary each. Riff's answers to the person's
   // notes, its questions and its reply stay in view. The turn's last summary carries the final plan.
   let run: MessageRecord[] = [];
-  let runStart = before?.at ?? messages[0]!.at;
+  // Work starts when the job started running, not when it was asked for (it may have waited its turn).
+  let runStart = Math.max(before?.at ?? 0, work?.startedAt ?? 0) || messages[0]!.at;
   const fold = (end: number) => {
     if (!run.length) return;
     const steps = run.reduce((n, m) => n + (m.kind === "step" ? (m.count ?? 1) : 0), 0);
