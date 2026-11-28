@@ -116,6 +116,8 @@ chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; 
 // panel picks up where it left off and the conversation keeps a summary afterwards.
 chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; plan?: unknown }, sender) => {
   if (message?.type !== "riff.jobEvent" || sender.id !== chrome.runtime.id || !sender.url?.endsWith(OFFSCREEN_URL)) return false;
+  // Words being written and reasoning headings are for the panel only; the finished note is what's kept.
+  if (message.kind === "stream" || message.kind === "reasoning") return false;
   void noteJobEvent(String(message.jobId), message).catch((err) => console.warn("[riff] job event dropped", err));
   return false;
 });

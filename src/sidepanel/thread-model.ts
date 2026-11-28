@@ -215,10 +215,11 @@ export function planProgress(plan: PlanItem[]): { steps: PlanItem[]; at: number;
   return { steps, at, current: steps[working] ?? steps.find((p) => p.status === "pending") };
 }
 
-/** The status line's words: Riff's question, the step running now, or that it's thinking. */
-export function statusLine(opts: { asking: boolean; repair: boolean; writing: boolean; running?: MessageRecord }): string {
+/** The status line's words: Riff's question, the step running now, its words, what it's thinking about, or just thinking. */
+export function statusLine(opts: { asking: boolean; repair: boolean; writing: boolean; running?: MessageRecord; reasoning?: string }): string {
   if (opts.asking) return "Riff has a question";
   if (opts.running) return `${opts.running.now ?? opts.running.text ?? "Working"}…`;
   if (opts.writing) return "Writing…";
+  if (opts.reasoning) return opts.reasoning;
   return opts.repair ? "Fixing it after a site change…" : "Thinking…";
 }

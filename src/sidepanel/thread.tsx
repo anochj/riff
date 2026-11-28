@@ -426,7 +426,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
     act,
   };
   const running = live ? messages.findLast((m) => m.jobId === live.id && m.kind === "step" && m.state === "running") : undefined;
-  const status = statusLine({ asking, repair: live?.kind === "repair", writing: Boolean(thread.stream), running });
+  const status = statusLine({ asking, repair: live?.kind === "repair", writing: Boolean(thread.stream), running, ...(thread.reasoning ? { reasoning: thread.reasoning } : {}) });
   const placeholder = live ? (asking ? "Or answer in your own words" : "Add a note or ask a question") : tweak ? "Ask for a change to this tweak" : "Send a message to finish this tweak";
 
   return (

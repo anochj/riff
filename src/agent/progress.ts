@@ -58,3 +58,59 @@ export async function readQueuedNotes(agent: NoteQueue, stopped: () => boolean, 
   }
   return runs;
 }
+
+/** The latest bold heading in a reasoning summary ("**Checking the feed**\n\n…"), if any. */
+export function reasoningHeader(summary: string): string | undefined {
+  const all = [...summary.matchAll(/\*\*([^*\n]{2,80})\*\*/g)];
+  const last = all.at(-1)?.[1]?.trim();
+  return last || undefined;
+}
+
+interface LiveTextOptions {
+  intervalMs?: number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
+}
+
+/**
+ * Riff's words as the model writes them, for the panel: the text so far at most every `intervalMs`
+ * (the panel shows it until the finished note lands), and each new reasoning heading once. Nothing
+ * is sent for a message after it ends, so a late tick can't bring finished words back.
+ */
+export function liveText(send: (event: Record<string, unknown>) => void, options: LiveTextOptions = {}): (event: AgentEvent) => void {
+  const interval = options.intervalMs ?? 100;
+  const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = options.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
+  let text = "";
+  let thinking = "";
+  let header: string | undefined;
+  let timer: unknown;
+  const stop = () => {
+    if (timer !== undefined) clearTimer(timer);
+    timer = undefined;
+    text = "";
+    thinking = "";
+  };
+  return (event) => {
+    const role = (event as { message?: { role?: string } }).message?.role;
+    if ((event.type === "message_start" || event.type === "message_end") && role === "assistant") return stop();
+    if (event.type !== "message_update") return;
+    const e = event.assistantMessageEvent;
+    if (e.type === "text_delta") {
+      text += e.delta;
+      if (timer === undefined) {
+        timer = setTimer(() => {
+          timer = undefined;
+          if (text.trim()) send({ kind: "stream", text });
+        }, interval);
+      }
+    } else if (e.type === "thinking_delta") {
+      thinking += e.delta;
+      const h = reasoningHeader(thinking);
+      if (h && h !== header) {
+        header = h;
+        send({ kind: "reasoning", text: h });
+      }
+    }
+  };
+}

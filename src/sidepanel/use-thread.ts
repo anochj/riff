@@ -15,6 +15,8 @@ export interface ThreadState {
   live?: JobLive & { jobId: string };
   /** Riff's words so far in the message it's writing (until the note lands). */
   stream?: string;
+  /** The heading of what Riff is thinking about now, from its reasoning summary. */
+  reasoning?: string;
   reload(): Promise<void>;
 }
 
@@ -31,6 +33,7 @@ export function useThread(tweakId: string, jobId: string | undefined, refresh = 
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [live, setLive] = useState<ThreadState["live"]>();
   const [stream, setStream] = useState<string>();
+  const [reasoning, setReasoning] = useState<string>();
   // Writes that arrive while a load is in flight are applied on top of what it returns.
   const during = useRef<ThreadChange[] | null>(null);
   const jobRef = useRef(jobId);
@@ -59,8 +62,9 @@ export function useThread(tweakId: string, jobId: string | undefined, refresh = 
         if ("message" in change && (change.message.kind === "note" || change.message.kind === "riff") && change.message.jobId === jobRef.current) setStream(undefined);
       } else if (m.type === "riff.jobLive" && m.tweakId === tweakId && m.jobId === jobRef.current) {
         setLive({ ...m.live, jobId: m.jobId });
-      } else if (m.type === "riff.jobEvent" && m.jobId === jobRef.current && m.kind === "stream" && typeof m.text === "string") {
-        setStream(m.text);
+      } else if (m.type === "riff.jobEvent" && m.jobId === jobRef.current && typeof m.text === "string") {
+        if (m.kind === "stream") setStream(m.text);
+        else if (m.kind === "reasoning") setReasoning(m.text);
       }
     };
     chrome.runtime.onMessage.addListener(onMessage);
@@ -70,6 +74,7 @@ export function useThread(tweakId: string, jobId: string | undefined, refresh = 
   // A job starting (or a panel opening mid-job) picks up the dock state; a job ending drops it.
   useEffect(() => {
     setStream(undefined);
+    setReasoning(undefined);
     if (!jobId) return setLive(undefined);
     let current = true;
     void call("jobs.current", {}).then(
@@ -84,5 +89,5 @@ export function useThread(tweakId: string, jobId: string | undefined, refresh = 
     };
   }, [jobId]);
 
-  return { messages, live: jobId && live?.jobId === jobId ? live : undefined, stream, reload };
+  return { messages, live: jobId && live?.jobId === jobId ? live : undefined, stream, reasoning, reload };
 }

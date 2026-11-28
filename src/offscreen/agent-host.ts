@@ -6,7 +6,7 @@ import "./bg-host.ts";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
-import { progressEvents, readQueuedNotes, resultText } from "../agent/progress.ts";
+import { liveText, progressEvents, readQueuedNotes, resultText } from "../agent/progress.ts";
 import type { AskExtra } from "../agent/tools.ts";
 import { modelFromListing } from "../agent/models.ts";
 import { PACKAGE_DOCS, SKILL_DOCS } from "../agent/prompt/index.ts";
@@ -131,6 +131,8 @@ async function runJob(job: StartJob): Promise<void> {
   let installed = false;
   let lockHit = false;
   let lastText = "";
+  // Riff's words as they're written, and its reasoning headings: straight to the panel, never saved.
+  const words = liveText((e) => send(job.id, e));
   const agent = createRiffAgent({
     id: job.id,
     kind: job.kind,
@@ -145,6 +147,7 @@ async function runJob(job: StartJob): Promise<void> {
     runTests: (files) => runTests(job.id, files, job.startUrl),
     onEvent: (event) => {
       relay(job.id, event);
+      words(event);
       if (event.type === "tool_execution_end" && event.toolName === "install") {
         if (!event.isError) installed = true;
         else if (/capability lock/.test(resultText(event.result))) lockHit = true;

@@ -22,7 +22,7 @@ const { enqueue, finish, historyText, jobRecord, noteAnswer, noteJobEvent, noteS
 const { addMessage, threadFor } = await import("../src/background/conversation.ts");
 const { db } = await import("../src/background/tweaks.ts");
 const { mergePlan, stepLabels, stepResult } = await import("../src/shared/labels.ts");
-const { progressEvents, readQueuedNotes } = await import("../src/agent/progress.ts");
+const { liveText, progressEvents, readQueuedNotes, reasoningHeader } = await import("../src/agent/progress.ts");
 import type { JobRecord } from "../src/background/jobs.ts";
 import type { MessageRecord, PlanItem } from "../src/shared/db.ts";
 
@@ -297,4 +297,41 @@ test("notes still queued when Riff finishes are read before the job reports done
   expect(await readQueuedNotes(broken, () => false)).toBe(1);
   const endless = { hasQueuedMessages: () => true, continue: async () => {}, waitForIdle: async () => {} };
   expect(await readQueuedNotes(endless, () => false)).toBe(5);
+});
+
+// ── Words as they're written ─────────────────────────────────────────────────
+
+test("reasoning headings are the latest bold line of the summary", () => {
+  expect(reasoningHeader("**Checking the feed**\n\nThe shelf is a custom element.")).toBe("Checking the feed");
+  expect(reasoningHeader("**Checking the feed**\n\nok\n\n**Planning the hide rule**\n\n")).toBe("Planning the hide rule");
+  expect(reasoningHeader("no heading yet")).toBeUndefined();
+  expect(reasoningHeader("**unfinished")).toBeUndefined();
+});
+
+test("text goes to the panel at most once per tick, and nothing after the message ends", () => {
+  const out: any[] = [];
+  const timers: (() => void)[] = [];
+  const feed = liveText((e) => out.push(e), { setTimer: (fn) => (timers.push(fn), timers.length), clearTimer: (t) => void (timers[(t as number) - 1] = () => {}) });
+  const assistant = { role: "assistant", content: [] };
+  const delta = (type: string, d: string) => feed({ type: "message_update", message: assistant, assistantMessageEvent: { type, delta: d, contentIndex: 0, partial: assistant } } as any);
+  feed({ type: "message_start", message: assistant } as any);
+  delta("thinking_delta", "**Looking at the ");
+  delta("thinking_delta", "feed**\n\nThe shelf…");
+  delta("thinking_delta", " more");
+  delta("text_delta", "Found ");
+  delta("text_delta", "the shelf");
+  expect(timers).toHaveLength(1);
+  timers[0]!();
+  delta("text_delta", ". Hiding it");
+  feed({ type: "message_end", message: assistant } as any);
+  timers.forEach((t) => t());
+  expect(out).toEqual([
+    { kind: "reasoning", text: "Looking at the feed" },
+    { kind: "stream", text: "Found the shelf" },
+  ]);
+  // The next message starts from nothing.
+  feed({ type: "message_start", message: assistant } as any);
+  delta("text_delta", "Done.");
+  timers.at(-1)!();
+  expect(out.at(-1)).toEqual({ kind: "stream", text: "Done." });
 });
