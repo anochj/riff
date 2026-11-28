@@ -228,7 +228,7 @@ serve({
   },
   "jobs.current": async () => {
     const j = await runningJob();
-    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, trail: j.trail ?? [], plan: j.plan, note: j.note, ask: j.ask, pending: liveOf(j).pending } : null };
+    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, plan: j.plan, ask: j.ask, pending: liveOf(j).pending } : null };
   },
 
   ...pageHandlers,

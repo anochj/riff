@@ -1,6 +1,6 @@
 # Thread redesign: a conversation you can watch
 
-Status: planned, not started (2026-11-28).
+Status: built (2026-11-28), phases 1–6 below; the checks in a real Chrome profile are still to do.
 
 ## Why
 
@@ -177,3 +177,13 @@ Each phase ends with `bun run typecheck` and `bun test` passing.
 ## Out of scope
 
 The New tab, tweak list, versions and settings screens (beyond the one setting's meaning). Running more than one job at a time. Showing raw tool names or code.
+
+## As built
+
+Where the build differs from the plan above:
+
+- Reasoning headings go from the agent host straight to the panel, like the streamed text; they aren't kept on `JobLive`. A panel opened mid-job shows "Thinking…" until the next heading.
+- `JobRecord.pending` and `JobRecord.replyTo` carry unread notes and the note Riff answers next. `riff.jobLive` carries plan, pending notes, the open question and the start time.
+- A plan step counts as reworded (not dropped and added) only when it's in the same place and shares a word of four letters or more with the old one.
+- The "Show the steps Riff takes" setting became "Keep finished work open".
+- The view's wording (fold lines, step rows, status line, plan progress) lives in `thread-model.ts` with the layout rules, so it's tested there.

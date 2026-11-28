@@ -78,7 +78,7 @@ export interface ActivityRecord {
   message: string;
 }
 
-/** One step of a job's trail: what Riff did, in plain words, plus the technical detail. */
+/** One step of an older job's trail, kept on its work message before steps had rows of their own. */
 export interface TrailStep {
   label: string;
   detail?: string;
@@ -137,7 +137,7 @@ export interface MessageRecord {
   lead?: string;
   tone?: "ok" | "warn" | "bad" | "muted";
   atts?: MessageAttachment[];
-  /** Work: what happened, and how long it took. */
+  /** Work: how long the job took (and, for older jobs, its trail). */
   steps?: TrailStep[];
   seconds?: number;
   ok?: boolean;

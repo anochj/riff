@@ -40,7 +40,9 @@ Riff is an open-source Chrome extension that changes how websites look and behav
 ### 2.2 Create a tweak
 1. On a site, the user opens the side panel and types a request. They can optionally click **Pick** to select one or more elements on the page. Picked elements are attached to the request as refs.
 2. Riff asks for host permission for this site (`chrome.permissions.request` with an optional host permission), but only if it doesn't already have it.
-3. The agent runs (§5). The panel shows a live checklist (the plan) and short progress notes. The user can type corrections at any time; these are delivered with Pi's `steer()`.
+3. The agent runs (§5). The panel shows the work as a conversation in time order (docs/THREAD_REDESIGN.md): Riff's notes in full, with a row under each for every step it takes and how it went, and its text streaming in as it's written. Above the message box, a status line says what Riff is doing now, and its plan is pinned there as a checklist (it can be folded into a progress bar). When the job ends, its work folds to one line per stretch ("Worked for 58s · 5 steps"); Riff's reply stays in view.
+   - The user can type a note at any time. It waits, shown faint, until the agent reads it (delivered with Pi's `steer()`), then sits in the conversation where Riff read it, with Riff's answer right after. A note sent as Riff finishes is still read; one never read is kept and marked as not read.
+   - The service worker writes the conversation as it happens, one message per note, step, question and reply, and tells the panel about each write, so a panel opened mid-job shows the same thing.
 4. The agent builds the tweak in a **test tab** (§9), not the user's tab.
 5. When the tests pass, the agent calls `install` (§6.4). The tweak goes live, and the user's tab reloads or re-injects to show it.
 6. The panel shows a one-line summary and the tweak card: on/off, undo, details.

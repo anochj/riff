@@ -1,4 +1,4 @@
-import type { PlanItem, TrailStep } from "./db.ts";
+import type { PlanItem } from "./db.ts";
 
 const PLAN_STATUSES = new Set(["pending", "in_progress", "completed"]);
 
@@ -12,15 +12,9 @@ export function cleanPlan(raw: unknown): PlanItem[] | undefined {
   return plan.length ? plan : undefined;
 }
 
-/** Riff's latest progress note, for the live status line; undefined when the event isn't one. */
-export function noteOf(event: { kind?: string; text?: string }): string | undefined {
-  const text = event.kind === "say" ? event.text?.trim() : undefined;
-  return text ? text.slice(0, 400) : undefined;
-}
-
 /**
- * Plain-language names for the agent's tools, shared by the service worker (which records a job's
- * trail) and the side panel (which shows the live status). Tools not listed here stay out of sight.
+ * Plain-language names for the agent's tools: a step row's label while it runs (`now`) and once
+ * it's done (`done`). Tools not listed here stay out of sight.
  */
 export const TOOL_LABELS: Record<string, { now: string; done: string }> = {
   inspect: { now: "Looking at the page", done: "Looked at the page" },
@@ -136,23 +130,6 @@ export function mergePlan(prev: PlanItem[] | undefined, next: PlanItem[] | undef
     out.splice(i, 1);
   }
   return out.slice(0, 12);
-}
-
-/**
- * Add one agent event to a job's trail. Tool starts become plain steps (consecutive repeats fold
- * into one); Riff's progress notes are kept as they are. Pure, for tests.
- */
-export function extendTrail(trail: TrailStep[], event: { kind?: string; name?: string; phase?: string; text?: string }): TrailStep[] {
-  if (event.kind === "tool" && event.phase === "start" && event.name) {
-    const label = TOOL_LABELS[event.name];
-    if (!label || event.name === "ask") return trail;
-    if (trail.at(-1)?.label === label.done) return trail;
-    return [...trail, { label: label.done }];
-  }
-  if (event.kind === "say" && event.text?.trim()) {
-    return [...trail, { label: event.text.trim().slice(0, 400) }];
-  }
-  return trail;
 }
 
 /** Labels for how a version came to exist (VersionRecord.reason). */

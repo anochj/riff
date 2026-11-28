@@ -2,10 +2,8 @@
  * A tweak's conversation: what the person asked, what Riff did, and what happened since.
  * The service worker is the only writer. Messages are plain records; the panel lays them out.
  */
-import type { MessageAttachment, MessageRecord, TrailStep } from "../shared/db.ts";
-import { cleanAsk, extendTrail, stepLabels } from "../shared/labels.ts";
-
-export { extendTrail };
+import type { MessageAttachment, MessageRecord } from "../shared/db.ts";
+import { cleanAsk, stepLabels } from "../shared/labels.ts";
 import { db } from "./tweaks.ts";
 
 /** Tell an open side panel about a written or removed message. Nobody listening is fine. */

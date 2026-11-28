@@ -403,10 +403,10 @@ export function Settings({ riff, onSignedOut }: { riff: Riff; onSignedOut(): Pro
         <div className="group">
           <div className="row">
             <div className="grow">
-              <div className="row-t">Show the steps Riff takes</div>
-              <div className="row-s">For the curious. Hidden by default.</div>
+              <div className="row-t">Keep finished work open</div>
+              <div className="row-s">Riff's steps stay unfolded after it's done. You always see them while it works.</div>
             </div>
-            <Switch on={riff.showSteps} label="Show the steps Riff takes" onToggle={() => riff.setShowSteps(!riff.showSteps)} />
+            <Switch on={riff.showSteps} label="Keep finished work open" onToggle={() => riff.setShowSteps(!riff.showSteps)} />
           </div>
           <div className="row">
             <div className="grow">

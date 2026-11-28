@@ -1,25 +1,9 @@
 import { expect, test } from "bun:test";
 import { IDBFactory } from "fake-indexeddb";
-import { attachmentSummary, extendTrail, plainSummary } from "../src/background/conversation.ts";
+import { attachmentSummary, plainSummary } from "../src/background/conversation.ts";
 import { picksText } from "../src/background/jobs.ts";
 import { Store, type MessageRecord } from "../src/shared/db.ts";
-import { cleanPlan, noteOf, versionReason } from "../src/shared/labels.ts";
-
-test("the trail turns tool starts into plain steps and folds repeats", () => {
-  let trail = extendTrail([], { kind: "tool", name: "inspect", phase: "start" });
-  trail = extendTrail(trail, { kind: "tool", name: "inspect", phase: "start" });
-  trail = extendTrail(trail, { kind: "tool", name: "inspect", phase: "end" });
-  trail = extendTrail(trail, { kind: "say", text: "  Found the video at the top.  " });
-  trail = extendTrail(trail, { kind: "tool", name: "apply_patch", phase: "start" });
-  trail = extendTrail(trail, { kind: "tool", name: "update_plan", phase: "start" });
-  expect(trail).toEqual([{ label: "Looked at the page" }, { label: "Found the video at the top." }, { label: "Wrote the change" }]);
-});
-
-test("questions and unknown tools stay out of the trail", () => {
-  const trail = extendTrail([], { kind: "tool", name: "ask", phase: "start" });
-  expect(extendTrail(trail, { kind: "tool", name: "mystery", phase: "start" })).toBe(trail);
-  expect(trail).toEqual([]);
-});
+import { cleanPlan, versionReason } from "../src/shared/labels.ts";
 
 test("the live plan keeps well-formed steps only", () => {
   const plan = cleanPlan([
@@ -37,12 +21,6 @@ test("the live plan keeps well-formed steps only", () => {
   expect(cleanPlan("nope")).toBeUndefined();
   expect(cleanPlan([])).toBeUndefined();
   expect(cleanPlan(Array.from({ length: 20 }, (_, i) => ({ step: `s${i}`, status: "pending" })))).toHaveLength(12);
-});
-
-test("the status line takes Riff's latest note, not tool events", () => {
-  expect(noteOf({ kind: "say", text: "  Found the list. Now hiding replies.  " })).toBe("Found the list. Now hiding replies.");
-  expect(noteOf({ kind: "say", text: "   " })).toBeUndefined();
-  expect(noteOf({ kind: "tool", text: "x" })).toBeUndefined();
 });
 
 test("failure summaries lose their machine prefixes", () => {

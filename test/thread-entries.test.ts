@@ -112,7 +112,7 @@ test("over the cap, the oldest struck-through steps go first", () => {
 // ── The conversation a job writes ────────────────────────────────────────────
 
 async function runningJob(id: string, tweakId: string): Promise<JobRecord> {
-  const job: JobRecord = { id, kind: "build", status: "running", request: "Hide Shorts", startUrl: "https://video.test/", tweakId, createdAt: Date.now(), updatedAt: Date.now(), startedAt: Date.now(), trail: [] };
+  const job: JobRecord = { id, kind: "build", status: "running", request: "Hide Shorts", startUrl: "https://video.test/", tweakId, createdAt: Date.now(), updatedAt: Date.now(), startedAt: Date.now() };
   await (await db()).put("jobs", job);
   await addMessage({ tweakId, jobId: id, kind: "you", text: "Hide Shorts" });
   return job;

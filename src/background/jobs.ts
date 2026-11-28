@@ -6,10 +6,10 @@ import { mergeApproval, type Approval, type TweakManifest } from "../shared/mani
 import { closePage } from "./pages.ts";
 import { MODEL_KEY } from "../shared/model-choice.ts";
 import { db, logActivity } from "./tweaks.ts";
-import type { PlanItem, TrailStep, TweakRecord, VersionRecord } from "../shared/db.ts";
-import { cleanAsk, cleanPlan, mergePlan, noteOf, type JobAsk } from "../shared/labels.ts";
+import type { PlanItem, TweakRecord, VersionRecord } from "../shared/db.ts";
+import { cleanAsk, cleanPlan, mergePlan, type JobAsk } from "../shared/labels.ts";
 import type { JobCause } from "./repair-policy.ts";
-import { addMessage, attachmentSummary, extendTrail, jobMessages, lastMessage, markAnswered, plainSummary, removeMessage, settleSteps, threadEvent, threadFor, type ThreadEvent } from "./conversation.ts";
+import { addMessage, attachmentSummary, jobMessages, lastMessage, markAnswered, plainSummary, removeMessage, settleSteps, threadEvent, threadFor, type ThreadEvent } from "./conversation.ts";
 import type { MessageAttachment, MessageRecord } from "../shared/db.ts";
 
 export type JobKind = "build" | "refine" | "repair";
@@ -49,11 +49,8 @@ export interface JobRecord {
   cause?: JobCause;
   attachments?: JobAttachments;
   startedAt?: number;
-  /** What Riff did so far, in plain words (the panel's Details, and the folded summary afterwards). */
-  trail?: TrailStep[];
-  /** Riff's current plan (`update_plan`) and its latest progress note, for the live view. */
+  /** Riff's plan (`update_plan`, merged so left-out steps stay), for the dock. What Riff did and said is in the conversation. */
   plan?: PlanItem[];
-  note?: string;
   /** A question Riff is waiting on (the `ask` tool). */
   ask?: JobAsk;
   /** What the person approved in this job (request_capability): tier, extra sites, site actions. */
@@ -282,11 +279,6 @@ export function noteJobEvent(jobId: string, event: ThreadEvent & { origins?: str
     let changed: JobRecord | undefined;
     if (event.kind === "ask" && event.question) changed = { ...job, ask: cleanAsk(event) };
     else if (event.kind === "plan") changed = { ...job, plan: mergePlan(job.plan, cleanPlan(event.plan)) };
-    else {
-      const trail = extendTrail(job.trail ?? [], event);
-      const note = noteOf(event) ?? job.note;
-      if (trail !== job.trail || note !== job.note) changed = { ...job, trail, note };
-    }
     // Riff's first words after reading the person's note answer it.
     const replyTo = event.kind === "say" && event.text?.trim() ? job.replyTo : undefined;
     if (replyTo !== undefined) changed = { ...(changed ?? job), replyTo: undefined };
@@ -392,7 +384,7 @@ async function pumpOnce(): Promise<void> {
   }
   const job = nextJob(await (await db()).all<JobRecord>("jobs"));
   if (!job) return;
-  await put({ ...job, status: "running", startedAt: Date.now(), trail: [] });
+  await put({ ...job, status: "running", startedAt: Date.now() });
   try {
     await ensureHost();
     const start = await startMessage(job);
@@ -473,23 +465,27 @@ async function recordOutcome(job: JobRecord, ok: boolean, summary: string): Prom
   const seconds = job.startedAt ? Math.max(1, Math.round((Date.now() - job.startedAt) / 1000)) : undefined;
   await settleSteps(job.tweakId, job.id);
   const plan = job.plan?.length ? { plan: job.plan } : {};
+  // The closing marker: how long it took and the final plan, for the fold over this job's work.
+  const closing = async (text: string, worked: boolean) => {
+    const did = (await jobMessages(job.tweakId, job.id)).some((m) => m.kind === "step" || m.kind === "note");
+    if (did || job.plan?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: worked, seconds, text, ...plan });
+  };
   if (job.kind === "repair") {
     if (!ok) return;
     const tweak = await (await db()).get<TweakRecord>("tweaks", job.tweakId);
-    await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail, text: "Repaired and tested", ...plan });
+    await closing("Repaired and tested", true);
     await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "event", tone: "ok", lead: "Fixed on its own.", text: "The site changed; Riff updated the tweak and it works again.", undoTo: tweak && tweak.version > 1 ? tweak.version - 1 : undefined });
     return;
   }
   if (!ok && job.cause === "reply") {
-    // Riff answered instead of changing the page. Its last note is the reply itself; don't repeat it in Details.
-    const steps = (job.trail ?? []).filter((s, i, all) => !(i === all.length - 1 && summary.startsWith(s.label.slice(0, 200))));
+    // Riff answered instead of changing the page. Its last note is the reply itself: written once, as the reply.
     await dropReplyNote(job, summary);
-    if (steps.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: true, seconds, steps, text: "Looked into it", ...plan });
+    await closing("Looked into it", true);
     await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "riff", text: summary });
     return;
   }
   if (ok) await dropReplyNote(job, summary);
-  if (job.trail?.length || job.plan?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail ?? [], text: ok ? (job.kind === "build" ? "Built and tested" : "Updated and tested") : "Stopped partway", ...plan });
+  await closing(ok ? (job.kind === "build" ? "Built and tested" : "Updated and tested") : "Stopped partway", ok);
   if (ok) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "riff", text: summary });
   else await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "event", tone: "bad", lead: "Couldn't finish.", text: plainSummary(summary) });
 }
