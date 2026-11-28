@@ -58,7 +58,7 @@ textarea:focus-visible { outline: none; }
 .panel { height: 100%; display: flex; flex-direction: column; position: relative; overflow: clip; }
 .screen { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .layer { position: relative; z-index: 1; }
-.pond { position: absolute; top: 0; left: 0; image-rendering: pixelated; pointer-events: none; z-index: 0; opacity: 0.85; transition: opacity 0.45s ease; }
+.pond { position: absolute; top: 0; left: 0; pointer-events: none; z-index: 0; opacity: 0.85; transition: opacity 0.45s ease; }
 .pond.dim { opacity: 0; }
 
 /* motion: screens deeper in slide from the right, going back slides from the left; the tabs cross-slide */
@@ -71,7 +71,7 @@ textarea:focus-visible { outline: none; }
 .pane.left { opacity: 0; transform: translateX(-24px); visibility: hidden; }
 .pane.right { opacity: 0; transform: translateX(24px); visibility: hidden; }
 .mark { display: block; }
-.minikoi { display: block; width: 40px; height: 20px; image-rendering: pixelated; flex: none; }
+.minikoi { display: block; width: 40px; height: 20px; flex: none; }
 .grow { flex: 1; min-width: 0; }
 
 /* ── Top bar: 52px. 36px icon buttons 8px in, so their glyphs land on the 16px edge. ───────────── */

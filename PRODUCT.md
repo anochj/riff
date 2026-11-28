@@ -35,13 +35,13 @@ Riff doesn't just generate a script and walk away: every tweak is tested before 
 - Undo goes back a version; deleted tweaks can be restored for 7 days.
 - Default break policy: auto-repair; notify only if the repair fails.
 - Open source (MIT).
-- Logo: not decided. A colourful yin-yang of two koi, possibly pixel art, is under consideration.
+- Logo: not decided. A colourful yin-yang of two koi is under consideration. The placeholder mark, also used as the extension icon, is two long-finned koi, one light and one dark, spiralling into each other on a water-blue disc.
 
 ## Brand Commitments
 
 - Name: Riff.
 - Dark theme, with a palette drawn from koi: oranges, blacks, whites, yellows (user-pinned).
-- Inspired by Japan and koi without mimicking them: no clichés (cherry blossoms, wave prints, fans, torii), no Japanese text as decoration, no illustration or texture behind the interface. Two small pixel-art koi swimming on the start screen's plain dark background are the user's own idea and are allowed (user-pinned).
+- Inspired by Japan and koi without mimicking them: no clichés (cherry blossoms, wave prints, fans, torii), no Japanese text as decoration, no illustration or texture behind the interface. Two small koi swimming on the start screen's plain dark background are the user's own idea and are allowed (user-pinned). Since Nov 2026 they're drawn as natural, long-finned koi with flowing see-through fins, replacing the earlier pixel art (user's choice).
 - Minimal, spacious, premium, calm; not technical-looking (user-pinned).
 
 ## Evidence on Hand

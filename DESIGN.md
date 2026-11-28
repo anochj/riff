@@ -134,7 +134,7 @@ components:
 
 ## Overview
 
-Riff's side panel is a quiet pond at night: mostly dark water and words, with two small pixel koi drifting behind the start screen. It shows only what the person needs right now. Health is quiet when things work and speaks up in words when they don't. Its structure follows Apple's: a segmented control for the two tabs, inset grouped lists for anything that's a list or a setting, capsule buttons for small actions, consistent edges and concentric corners. There are no status dots, outlines or containers inside containers. The theme borrows Japan and koi through colour, a rounded Japanese typeface and the fish themselves. It never uses clichés or decorative Japanese text.
+Riff's side panel is a quiet pond at night: mostly dark water and words, with two small koi drifting behind the start screen. It shows only what the person needs right now. Health is quiet when things work and speaks up in words when they don't. Its structure follows Apple's: a segmented control for the two tabs, inset grouped lists for anything that's a list or a setting, capsule buttons for small actions, consistent edges and concentric corners. There are no status dots, outlines or containers inside containers. The theme borrows Japan and koi through colour, a rounded Japanese typeface and the fish themselves. It never uses clichés or decorative Japanese text.
 
 The panel is an Operate surface: a working tool first. The world contributes palette, type, density and one signature move, the koi. It never changes the layout or the controls.
 
@@ -226,7 +226,10 @@ Elevation comes from lighter surfaces first and soft offset shadows second. Surf
 - Riff's messages render Markdown as elements (never raw HTML): paragraphs 12px apart, **bold** at 700, lists with ink-3 markers, inline code on a faint wash, code blocks and tables reaching out to the 12px surface line. Tables are 13px with hairline rows and scroll sideways when narrow. One-line places (the live status, Details) show the same text without markup.
 
 ### Pond (signature)
-- Two 18×9 pixel koi, scaled 4× with `image-rendering: pixelated`, on slow looping paths across the start and first-run screens. A fish fades to 12% while it's under text (`.calm`). Animation stops for reduced motion.
+- Two long-finned koi on slow looping paths across the start and first-run screens: a light kohaku (white with red patches) and a dark showa (charcoal `#313841` with red and a little white). Bodies are flat colour and about 80px long, drawn as smooth shapes at full screen resolution. Each body is a spine that bends through its turns, and its wave runs on through a long forked tail. The fins are see-through and cool white: long pectoral fans, small pelvic fins, a thin dorsal fin and the tail. They fade from their root to their tips, with fine rays, and the tail grows out of the body's own colour. A fish fades to 12% while it's under text (`.calm`). Animation stops for reduced motion.
+- The same white koi, 30px long with shorter fins, swims beside "Riff is working" and holds still while Riff waits for you.
+- The placeholder mark is the two koi in a double spiral, yin-yang style, on a water-blue disc (`#3e566c`), light enough for the dark koi and dark enough for the white one. Their heads sit near the middle, each in the other's curl, and their tails stream round the rim. Fins get rays from 48px. Below 40px the mark keeps only plumper bodies, tails and the dark koi's red, so it still reads at toolbar size.
+- The extension icon is the same mark: full bleed at 16 and 32px, with a little padding at 48 and 128px.
 
 ## Do's and Don'ts
 
