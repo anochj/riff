@@ -6,7 +6,7 @@ import "./bg-host.ts";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
-import { progressEvents, resultText } from "../agent/progress.ts";
+import { progressEvents, readQueuedNotes, resultText } from "../agent/progress.ts";
 import type { AskExtra } from "../agent/tools.ts";
 import { modelFromListing } from "../agent/models.ts";
 import { PACKAGE_DOCS, SKILL_DOCS } from "../agent/prompt/index.ts";
@@ -61,7 +61,17 @@ chrome.runtime.onMessage.addListener((message: { type?: string }, _sender, sendR
 export const TURN_RETRY_DELAYS_MS = [5_000, 20_000, 60_000];
 
 /** The one job this host runs. Reserved before any await, so steering during start-up isn't lost. */
-let current: { id: string; agent?: Agent; pendingSteer: string[]; aborted: boolean; answer?: (text: string) => void } | undefined;
+let current: { id: string; agent?: Agent; pendingSteer: StartupNote[]; aborted: boolean; answer?: (text: string) => void } | undefined;
+
+/** A note that arrived before the agent existed: it goes in with the first prompt. */
+interface StartupNote {
+  id?: string;
+  text: string;
+  images: { type: "image"; data: string; mimeType: string }[];
+}
+
+/** The person's notes handed to pi, by message object (pi passes the same object back when Riff reads it). */
+const noteIds = new WeakMap<object, string>();
 
 /** How long Riff waits on an unanswered question before using its own judgment. */
 export const ASK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -74,6 +84,11 @@ const send = (jobId: string, event: Record<string, unknown>) =>
 /** Plain-language progress for the panel: Riff's words, and each tool call with how it went. */
 function relay(jobId: string, event: AgentEvent): void {
   for (const e of progressEvents(event)) send(jobId, e);
+  // Riff just read one of the person's notes: the panel places it here in the conversation.
+  if (event.type === "message_end" && (event.message as { role?: string }).role === "user") {
+    const noteId = noteIds.get(event.message as object);
+    if (noteId) send(jobId, { kind: "delivered", noteId });
+  }
 }
 
 /** The text of a finished assistant message, or "" for anything else. */
@@ -150,8 +165,10 @@ async function runJob(job: StartJob): Promise<void> {
     if (slot.aborted) throw new Error("cancelled");
     // Notes the person sent while the job was starting go in with the first prompt.
     const notes = slot.pendingSteer.splice(0);
-    const text = notes.length ? `${job.prompt}\n\nAlso, from the person while you were starting:\n${notes.map((n) => `- ${n}`).join("\n")}` : job.prompt;
-    await agent.prompt(text, job.images?.map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType })));
+    const text = notes.length ? `${job.prompt}\n\nAlso, from the person while you were starting:\n${notes.map((n) => `- ${n.text}`).join("\n")}` : job.prompt;
+    const images = [...(job.images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType })), ...notes.flatMap((n) => n.images)];
+    for (const n of notes) if (n.id) send(job.id, { kind: "delivered", noteId: n.id });
+    await agent.prompt(text, images.length ? images : undefined);
     await agent.waitForIdle();
     // A transient model error ("servers overloaded") ends the run; drop the failed reply and carry on.
     for (const delay of TURN_RETRY_DELAYS_MS) {
@@ -164,6 +181,8 @@ async function runJob(job: StartJob): Promise<void> {
       await agent.continue();
       await agent.waitForIdle();
     }
+    // Notes sent as Riff wrote its last message are still queued: read them before finishing.
+    if (!agent.state.errorMessage) await readQueuedNotes(agent, () => slot.aborted);
     const error = agent.state.errorMessage;
     // Installed means live, even if a later turn (the wrap-up) failed.
     const ok = installed;
@@ -201,13 +220,20 @@ chrome.runtime.onMessage.addListener((message: StartJobMessage | { type?: string
   } else if (message?.type === "riff.steer" && current && (message as { jobId?: string }).jobId === current.id) {
     const text = String((message as { text?: string }).text ?? "");
     if (!text) return false;
+    const noteId = (message as { noteId?: unknown }).noteId;
+    const id = typeof noteId === "string" ? noteId : undefined;
     if (current.answer) {
+      // A note while Riff waits on its question is the answer; it's read now.
       current.answer(text);
+      if (id) send(current.id, { kind: "delivered", noteId: id });
       return false;
     }
     const images = ((message as { images?: { data: string; mimeType: string }[] }).images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType }));
-    if (current.agent) current.agent.steer({ role: "user", content: [{ type: "text", text }, ...images], timestamp: Date.now() });
-    else current.pendingSteer.push(text);
+    if (current.agent) {
+      const note = { role: "user" as const, content: [{ type: "text" as const, text }, ...images], timestamp: Date.now() };
+      if (id) noteIds.set(note, id);
+      current.agent.steer(note);
+    } else current.pendingSteer.push({ ...(id ? { id } : {}), text, images });
   } else if (message?.type === "riff.answer" && current && (message as { jobId?: string }).jobId === current.id) {
     const text = String((message as { text?: string }).text ?? "");
     if (text && current.answer) current.answer(text);

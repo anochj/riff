@@ -32,3 +32,29 @@ export function progressEvents(event: AgentEvent): Record<string, unknown>[] {
   }
   return [];
 }
+
+/** The parts of pi's Agent that reading late notes needs. */
+interface NoteQueue {
+  hasQueuedMessages(): boolean;
+  continue(): Promise<void>;
+  waitForIdle(): Promise<void>;
+}
+
+/**
+ * A note sent while Riff writes its last message lands in the queue after the loop's last look, and
+ * pi would end the run without reading it. Run again while notes are queued, so every note is read.
+ * Bounded, and it stops when the job is stopped. Returns how many extra runs it took.
+ */
+export async function readQueuedNotes(agent: NoteQueue, stopped: () => boolean, max = 5): Promise<number> {
+  let runs = 0;
+  while (runs < max && !stopped() && agent.hasQueuedMessages()) {
+    runs++;
+    try {
+      await agent.continue();
+      await agent.waitForIdle();
+    } catch {
+      break;
+    }
+  }
+  return runs;
+}

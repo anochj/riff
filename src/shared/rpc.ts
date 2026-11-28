@@ -6,7 +6,7 @@ import type { ListedModel } from "../auth/openai.ts";
 import type { HarnessOp } from "../background/harness-ops.ts";
 import type { QueryResult } from "../background/test-tab.ts";
 import type { Fingerprint } from "../heal/fingerprint.ts";
-import type { JobAttachments } from "../background/jobs.ts";
+import type { JobAttachments, JobLive } from "../background/jobs.ts";
 import type { MessageRecord, PlanItem, TrailStep, TrashRecord, TweakRecord } from "./db.ts";
 import type { TweakManifest } from "./manifest.ts";
 import { withTimeout } from "./timeout.ts";
@@ -122,7 +122,7 @@ export interface RpcMethods {
   "jobs.cancel": { params: { jobId: string }; result: {} };
   "jobs.current": {
     params: {};
-    result: { job: { id: string; kind: string; request: string; tweakId: string; startedAt?: number; trail: TrailStep[]; plan?: PlanItem[]; note?: string; ask?: { question: string; options: string[]; origins?: string[] } } | null };
+    result: { job: { id: string; kind: string; request: string; tweakId: string; startedAt?: number; trail: TrailStep[]; plan?: PlanItem[]; note?: string; ask?: { question: string; options: string[]; origins?: string[] }; pending?: JobLive["pending"] } | null };
   };
 }
 

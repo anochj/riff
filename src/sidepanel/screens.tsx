@@ -11,6 +11,7 @@ import { Mark, MiniKoi, Pond } from "./koi.tsx";
 import { Markdown, plainText } from "./markdown.tsx";
 import { TweakAbout } from "./tweak-about.tsx";
 import type { LiveJob, RepairState, Riff } from "./main.tsx";
+import type { JobLive } from "../background/jobs.ts";
 
 // ── Shared pieces ────────────────────────────────────────────────────────────
 
@@ -492,6 +493,29 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
     void load();
   }, [id, riff.refresh]);
 
+  // Interim, until the new thread view: reload on each write, and show notes Riff hasn't read yet.
+  const [pending, setPending] = useState<JobLive["pending"]>([]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onMessage = (m: { type?: string; tweakId?: string; live?: JobLive }, sender: chrome.runtime.MessageSender) => {
+      if (sender.id !== chrome.runtime.id || m?.tweakId !== id) return;
+      if (m.type === "riff.jobLive" && m.live) setPending(m.live.pending);
+      if (m.type === "riff.thread") {
+        clearTimeout(timer);
+        timer = setTimeout(() => void load(), 150);
+      }
+    };
+    chrome.runtime.onMessage.addListener(onMessage);
+    return () => {
+      clearTimeout(timer);
+      chrome.runtime.onMessage.removeListener(onMessage);
+    };
+  }, [id]);
+  useEffect(() => {
+    if (!live) return setPending([]);
+    void call("jobs.current", {}).then((r) => setPending(r.job?.tweakId === id ? (r.job.pending ?? []) : []), () => {});
+  }, [id, live?.id]);
+
   // Follow the newest message.
   useEffect(() => {
     const el = scroller.current;
@@ -676,6 +700,13 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
         })}
         {live && <Live riff={riff} job={live} />}
         {live?.ask && <Ask riff={riff} job={live} />}
+        {live && pending.map((n) => (
+          <div className="mine pending" key={n.id}>
+            {n.atts && <Thumbs atts={n.atts} />}
+            <p>{n.text}</p>
+            <span className="pending-l">Riff reads this after the current step</span>
+          </div>
+        ))}
       </div>
       <div className="dock">
         <Composer value={draft} onChange={setDraft} attachments={atts} onAttachments={setAtts} onSend={send} onStop={stop} placeholder={placeholder} site={riff.site} onError={riff.error} picker={{ models: riff.models, choice: riff.model, onChoose: riff.setModel }} />

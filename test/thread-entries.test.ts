@@ -18,11 +18,11 @@ const sent: any[] = [];
   tabs: { query: async () => [] },
 };
 
-const { finish, noteAnswer, noteJobEvent, noteSteer, setAgentHostStarter } = await import("../src/background/jobs.ts");
+const { enqueue, finish, historyText, jobRecord, noteAnswer, noteJobEvent, noteSteer, setAgentHostStarter } = await import("../src/background/jobs.ts");
 const { addMessage, threadFor } = await import("../src/background/conversation.ts");
 const { db } = await import("../src/background/tweaks.ts");
 const { mergePlan, stepLabels, stepResult } = await import("../src/shared/labels.ts");
-const { progressEvents } = await import("../src/agent/progress.ts");
+const { progressEvents, readQueuedNotes } = await import("../src/agent/progress.ts");
 import type { JobRecord } from "../src/background/jobs.ts";
 import type { MessageRecord, PlanItem } from "../src/shared/db.ts";
 
@@ -141,7 +141,8 @@ test("a job's conversation is written as it happens, in order", async () => {
   await ev({ kind: "tool", name: "run_tests", phase: "end", callId: "c5", failed: true, result: "1 of 3 checks failed" });
   await ev({ kind: "tool", name: "run_tests", phase: "start", callId: "c6" });
   await ev({ kind: "tool", name: "run_tests", phase: "end", callId: "c6", failed: false, result: "All 3 checks passed" });
-  await noteSteer(job.id, "Also in search");
+  const steer = await noteSteer(job.id, "Also in search");
+  await ev({ kind: "delivered", noteId: steer!.id });
   await ev({ kind: "ask", question: "Hide the sidebar tab too?", options: ["Yes", "No"] });
   await noteAnswer(job.id, "No");
   await ev({ kind: "plan", plan: [p("Find the shelf", "completed"), p("Hide it", "completed"), p("Hide them in search", "completed"), p("Test it all", "completed")] });
@@ -205,4 +206,95 @@ test("events for a job that isn't running write nothing", async () => {
   const before = (await threadFor(job.tweakId)).length;
   await noteJobEvent(job.id, { kind: "say", text: "too late" });
   expect((await threadFor(job.tweakId)).length).toBe(before);
+});
+
+// ── Notes the person sends while Riff works ──────────────────────────────────
+
+test("a note waits until Riff reads it, then sits where Riff read it, with Riff's answer right after", async () => {
+  const job = await runningJob("job-steer", "twk_steer");
+  const ev = (e: Record<string, unknown>) => noteJobEvent(job.id, e);
+  await ev({ kind: "say", text: "Found the shelf." });
+  await ev({ kind: "tool", name: "inspect", phase: "start", callId: "s1" });
+  const note = await noteSteer(job.id, "Also in search");
+  expect(note?.running).toBe(true);
+  // Not in the conversation yet: shown as pending in the dock.
+  expect((await threadFor(job.tweakId)).some((m) => m.text === "Also in search")).toBe(false);
+  const live = sent.filter((m) => m.type === "riff.jobLive" && m.jobId === job.id).at(-1);
+  expect(live.live.pending).toEqual([{ id: note!.id, text: "Also in search" }]);
+  await ev({ kind: "tool", name: "inspect", phase: "end", callId: "s1", failed: false });
+  await ev({ kind: "tool", name: "write", phase: "start", callId: "s2" });
+  await ev({ kind: "tool", name: "write", phase: "end", callId: "s2", failed: false });
+  await ev({ kind: "delivered", noteId: note!.id });
+  await ev({ kind: "say", text: "Got it, search results too." });
+  await ev({ kind: "say", text: "Done: hidden on the feed and in search." });
+  await finish(job.id, true, "Done: hidden on the feed and in search.");
+
+  const thread = await threadFor(job.tweakId);
+  const you = thread.find((m) => m.kind === "you" && m.text === "Also in search")!;
+  expect(thread.map(shape)).toEqual([
+    { kind: "you", text: "Hide Shorts" },
+    { kind: "note", text: "Found the shelf." },
+    { kind: "step", text: "Looked at the page", state: "ok", count: 1 },
+    { kind: "step", text: "Wrote the change", state: "ok", count: 1 },
+    { kind: "you", text: "Also in search" },
+    { kind: "note", text: "Got it, search results too.", replyTo: you.id },
+    { kind: "work", text: "Built and tested" },
+    { kind: "riff", text: "Done: hidden on the feed and in search." },
+  ]);
+  expect((await jobRecord(job.id))?.pending).toBeUndefined();
+  // Later jobs see what Riff said to the note.
+  expect(historyText(thread)).toContain("Person: Also in search\nRiff: Got it, search results too.");
+});
+
+test("a note Riff never read is kept where the job ended, marked as not read", async () => {
+  const job = await runningJob("job-unread", "twk_unread");
+  await noteSteer(job.id, "Make it blue too");
+  await finish(job.id, true, "Done.");
+  const thread = (await threadFor(job.tweakId)).map(shape);
+  expect(thread.slice(-3)).toEqual([
+    { kind: "riff", text: "Done." },
+    { kind: "you", text: "Make it blue too" },
+    { kind: "event", text: "Riff finished before it saw this. Send it again if you still want it." },
+  ]);
+});
+
+test("a note to a job still waiting its turn goes in with its first prompt", async () => {
+  const blocker = await runningJob("job-blocker", "twk_blocker");
+  const queued = await enqueue("build", "Make the header sticky", "https://news.test/", "twk_queued");
+  expect(queued.status).toBe("queued");
+  const note = await noteSteer(queued.id, "Only on the home page");
+  expect(note?.running).toBe(false);
+  await finish(blocker.id, false, "failed: done with it");
+  let started: JobRecord | undefined;
+  for (let i = 0; i < 200 && started?.status !== "running"; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+    started = await jobRecord(queued.id);
+  }
+  expect(started?.status).toBe("running");
+  const start = sent.find((m) => m.type === "riff.startJob" && m.job.id === queued.id);
+  expect(start.job.prompt).toContain("Also, from the person before you started:\n- Only on the home page");
+  for (let i = 0; i < 200 && (await jobRecord(queued.id))?.pending?.length; i++) await new Promise((r) => setTimeout(r, 5));
+  expect((await threadFor("twk_queued")).map(shape)).toEqual([
+    { kind: "you", text: "Make the header sticky" },
+    { kind: "you", text: "Only on the home page" },
+  ]);
+  await finish(queued.id, false, "failed: test over");
+});
+
+test("notes still queued when Riff finishes are read before the job reports done", async () => {
+  let queued = 2;
+  const calls: string[] = [];
+  const agent = {
+    hasQueuedMessages: () => queued > 0,
+    continue: async () => void (calls.push("continue"), queued--),
+    waitForIdle: async () => void calls.push("idle"),
+  };
+  expect(await readQueuedNotes(agent, () => false)).toBe(2);
+  expect(calls).toEqual(["continue", "idle", "continue", "idle"]);
+  queued = 3;
+  expect(await readQueuedNotes(agent, () => true)).toBe(0);
+  const broken = { ...agent, continue: async () => Promise.reject(new Error("Cannot continue")) };
+  expect(await readQueuedNotes(broken, () => false)).toBe(1);
+  const endless = { hasQueuedMessages: () => true, continue: async () => {}, waitForIdle: async () => {} };
+  expect(await readQueuedNotes(endless, () => false)).toBe(5);
 });

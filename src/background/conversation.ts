@@ -58,13 +58,14 @@ const NOTE_MAX = 4000;
 /**
  * Write one agent event into the conversation, as it happens: Riff's words become a note, each tool
  * call a step row (a repeat of the row just above folds in as a count), a question an ask. A failed
- * call always gets its own row, so a retry reads as progress. Callers keep a job's events in order.
+ * call always gets its own row, so a retry reads as progress. A note that answers the person's note
+ * links to it (`replyTo`). Callers keep a job's events in order.
  */
-export async function threadEvent(job: { id: string; tweakId: string }, event: ThreadEvent): Promise<void> {
+export async function threadEvent(job: { id: string; tweakId: string }, event: ThreadEvent, link: { replyTo?: number } = {}): Promise<void> {
   const base = { tweakId: job.tweakId, jobId: job.id };
   if (event.kind === "say") {
     const text = event.text?.trim();
-    if (text) await addMessage({ ...base, kind: "note", text: text.slice(0, NOTE_MAX) });
+    if (text) await addMessage({ ...base, kind: "note", text: text.slice(0, NOTE_MAX), ...(link.replyTo !== undefined ? { replyTo: link.replyTo } : {}) });
     return;
   }
   if (event.kind === "ask" && event.question) {

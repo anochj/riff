@@ -4,7 +4,7 @@
  */
 import { serve, type HealthEvent } from "../shared/rpc.ts";
 import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
-import { cancel as cancelJob, enqueue, failOrphanedJobs, finish, jobRecord, noteAnswer, noteJobEvent, noteSteer, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook } from "./jobs.ts";
+import { cancel as cancelJob, enqueue, liveOf, failOrphanedJobs, finish, jobRecord, noteAnswer, noteJobEvent, noteSteer, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook } from "./jobs.ts";
 import { addMessage, threadFor } from "./conversation.ts";
 import { suggestionsFor } from "./suggest.ts";
 import { IDLE_SECONDS, kick as kickRepairs, noteHealth, onJobFinished, onToggledByPerson, registerNotificationHandlers, REPAIR_ALARM, repairStatus, retryNow, undoAfterFailure, updateBadge } from "./repair.ts";
@@ -206,9 +206,13 @@ serve({
       await chrome.runtime.sendMessage({ type: "riff.answer", jobId, text });
       return {};
     }
-    await noteSteer(jobId, text, attachments);
+    // The note waits as pending; the agent host says when Riff reads it. A queued job reads it at the start.
+    const note = await noteSteer(jobId, text, attachments);
+    // The job ended as the note was sent: say so, and the panel keeps the draft to send again.
+    if (!note) throw new Error("Riff just finished. Send your message again to continue.");
+    if (!note.running) return {};
     const images = attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
-    await chrome.runtime.sendMessage({ type: "riff.steer", jobId, text: text + picksNote(attachments?.picks), images });
+    await chrome.runtime.sendMessage({ type: "riff.steer", jobId, noteId: note.id, text: text + picksNote(attachments?.picks), images });
     return {};
   },
   "jobs.answer": async ({ jobId, text }) => {
@@ -222,7 +226,7 @@ serve({
   },
   "jobs.current": async () => {
     const j = await runningJob();
-    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, trail: j.trail ?? [], plan: j.plan, note: j.note, ask: j.ask } : null };
+    return { job: j ? { id: j.id, kind: j.kind, request: j.request, tweakId: j.tweakId, startedAt: j.startedAt, trail: j.trail ?? [], plan: j.plan, note: j.note, ask: j.ask, pending: liveOf(j).pending } : null };
   },
 
   ...pageHandlers,

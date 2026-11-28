@@ -10,7 +10,7 @@ import type { PlanItem, TrailStep, TweakRecord, VersionRecord } from "../shared/
 import { cleanAsk, cleanPlan, mergePlan, noteOf, type JobAsk } from "../shared/labels.ts";
 import type { JobCause } from "./repair-policy.ts";
 import { addMessage, attachmentSummary, extendTrail, jobMessages, lastMessage, markAnswered, plainSummary, removeMessage, settleSteps, threadEvent, threadFor, type ThreadEvent } from "./conversation.ts";
-import type { MessageRecord } from "../shared/db.ts";
+import type { MessageAttachment, MessageRecord } from "../shared/db.ts";
 
 export type JobKind = "build" | "refine" | "repair";
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
@@ -58,6 +58,43 @@ export interface JobRecord {
   ask?: JobAsk;
   /** What the person approved in this job (request_capability): tier, extra sites, site actions. */
   approval?: Approval;
+  /** Notes the person sent that Riff hasn't read yet, oldest first. */
+  pending?: PendingNote[];
+  /** The person's note Riff read last: its next words answer it. */
+  replyTo?: number;
+}
+
+/** A note the person sent while Riff works, kept until the agent takes it in. */
+export interface PendingNote {
+  id: string;
+  text: string;
+  atts?: MessageAttachment[];
+  /** Photos, sent with the note (dropped once it's read). */
+  images?: { mimeType: string; data: string }[];
+  /** The picked elements, described for the agent. */
+  picks?: string;
+}
+
+/** What the side panel's dock shows about the running job. */
+export interface JobLive {
+  plan?: PlanItem[];
+  pending: { id: string; text: string; atts?: MessageAttachment[] }[];
+  ask?: JobAsk;
+  startedAt?: number;
+}
+
+export function liveOf(job: JobRecord): JobLive {
+  return {
+    ...(job.plan ? { plan: job.plan } : {}),
+    pending: (job.pending ?? []).map(({ id, text, atts }) => ({ id, text, ...(atts ? { atts } : {}) })),
+    ...(job.ask ? { ask: job.ask } : {}),
+    ...(job.startedAt ? { startedAt: job.startedAt } : {}),
+  };
+}
+
+/** Tell an open side panel the dock changed. */
+function tellLive(job: JobRecord): void {
+  void chrome.runtime.sendMessage({ type: "riff.jobLive", jobId: job.id, tweakId: job.tweakId, live: liveOf(job) }).catch(() => {});
 }
 
 /** What the agent host needs to run a job (sent in `riff.startJob`). */
@@ -156,6 +193,7 @@ export function historyText(messages: MessageRecord[], maxChars = 6000): string 
     else if (m.kind === "riff") lines.push(`Riff: ${t}`);
     else if (m.kind === "ask") lines.push(`Riff asked: ${t}`);
     else if (m.kind === "answer") lines.push(`Person answered: ${t}`);
+    else if (m.kind === "note" && m.replyTo !== undefined) lines.push(`Riff: ${t}`);
     else if (m.kind === "event" && m.tone === "bad") lines.push(`(An earlier attempt stopped: ${t})`);
   }
   const kept: string[] = [];
@@ -216,9 +254,9 @@ export async function enqueue(kind: JobKind, request: string, startUrl: string, 
 
 const updates = new Map<string, Promise<void>>();
 /** Run one job's writes (its record and its conversation) one at a time, in the order they arrive. */
-function inOrder(jobId: string, fn: () => Promise<void>): Promise<void> {
+function inOrder<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
   const next = (updates.get(jobId) ?? Promise.resolve()).then(fn);
-  updates.set(jobId, next.catch(() => {}));
+  updates.set(jobId, next.then(() => {}, () => {}));
   return next;
 }
 
@@ -232,11 +270,15 @@ function updateJob(jobId: string, fn: (job: JobRecord) => JobRecord | undefined)
   });
 }
 
-/** An event from the agent host (tool starts and ends, Riff's words, questions, the plan). */
-export function noteJobEvent(jobId: string, event: ThreadEvent & { origins?: string[]; plan?: unknown }): Promise<void> {
+/** An event from the agent host (tool starts and ends, Riff's words, questions, the plan, notes read). */
+export function noteJobEvent(jobId: string, event: ThreadEvent & { origins?: string[]; plan?: unknown; noteId?: string }): Promise<void> {
   return inOrder(jobId, async () => {
     const job = await jobRecord(jobId);
     if (!job || job.status !== "running") return;
+    if (event.kind === "delivered") {
+      if (event.noteId) await deliver(job, [event.noteId]);
+      return;
+    }
     let changed: JobRecord | undefined;
     if (event.kind === "ask" && event.question) changed = { ...job, ask: cleanAsk(event) };
     else if (event.kind === "plan") changed = { ...job, plan: mergePlan(job.plan, cleanPlan(event.plan)) };
@@ -245,18 +287,50 @@ export function noteJobEvent(jobId: string, event: ThreadEvent & { origins?: str
       const note = noteOf(event) ?? job.note;
       if (trail !== job.trail || note !== job.note) changed = { ...job, trail, note };
     }
+    // Riff's first words after reading the person's note answer it.
+    const replyTo = event.kind === "say" && event.text?.trim() ? job.replyTo : undefined;
+    if (replyTo !== undefined) changed = { ...(changed ?? job), replyTo: undefined };
     if (changed) await put(changed);
-    await threadEvent(job, event);
+    if (changed && (changed.ask !== job.ask || changed.plan !== job.plan)) tellLive(changed);
+    await threadEvent(job, event, replyTo !== undefined ? { replyTo } : {});
   });
 }
 
-/** The person's note while a job runs. */
-export function noteSteer(jobId: string, text: string, attachments?: JobAttachments): Promise<void> {
+/** Notes the agent has now read go into the conversation, at this point in it. */
+async function deliver(job: JobRecord, ids: string[]): Promise<JobRecord> {
+  const read = (job.pending ?? []).filter((n) => ids.includes(n.id));
+  if (!read.length) return job;
+  let replyTo = job.replyTo;
+  for (const n of read) replyTo = (await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "you", text: n.text, ...(n.atts ? { atts: n.atts } : {}) })).id;
+  const next: JobRecord = { ...job, pending: (job.pending ?? []).filter((n) => !ids.includes(n.id)), replyTo };
+  await put(next);
+  tellLive(next);
+  return next;
+}
+
+/**
+ * The person's note while a job runs. It waits as pending (shown faint at the bottom) until the agent
+ * reads it; then it's written into the conversation where Riff read it. Returns its id, and whether
+ * the job is running (so the note goes to the agent now) or still queued (it goes in at the start).
+ */
+export function noteSteer(jobId: string, text: string, attachments?: JobAttachments): Promise<{ id: string; running: boolean } | undefined> {
   return inOrder(jobId, async () => {
     const job = await jobRecord(jobId);
-    if (!job) return;
-    await addMessage({ tweakId: job.tweakId, jobId, kind: "you", text, atts: attachmentSummary(attachments?.images, attachments?.picks) });
+    if (!job || (job.status !== "running" && job.status !== "queued")) return undefined;
+    const atts = attachmentSummary(attachments?.images, attachments?.picks);
+    const images = attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
+    const picks = picksText(attachments?.picks);
+    const note: PendingNote = { id: crypto.randomUUID(), text, ...(atts ? { atts } : {}), ...(images?.length ? { images } : {}), ...(picks ? { picks } : {}) };
+    const next: JobRecord = { ...job, pending: [...(job.pending ?? []), note] };
+    await put(next);
+    tellLive(next);
+    return { id: note.id, running: job.status === "running" };
   });
+}
+
+/** Notes the agent never read: written where the job ended, so nothing the person said is lost. */
+async function writeUnread(job: JobRecord): Promise<void> {
+  for (const n of job.pending ?? []) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "you", text: n.text, ...(n.atts ? { atts: n.atts } : {}) });
 }
 
 /** The person answered Riff's question: mark the question, keep the answer, and clear the pending question. */
@@ -267,7 +341,9 @@ export function noteAnswer(jobId: string, answer: string): Promise<void> {
     // The question was written when Riff asked; older jobs (and a lost write) still get it here.
     if (!(await markAnswered(job.tweakId, jobId, answer)) && job.ask) await addMessage({ tweakId: job.tweakId, jobId, kind: "ask", text: job.ask.question, options: job.ask.options, chosen: answer.slice(0, 300) });
     await addMessage({ tweakId: job.tweakId, jobId, kind: "answer", text: answer });
-    await put({ ...((await jobRecord(jobId)) ?? job), ask: undefined });
+    const next = { ...((await jobRecord(jobId)) ?? job), ask: undefined };
+    await put(next);
+    tellLive(next);
   });
 }
 
@@ -322,6 +398,12 @@ async function pumpOnce(): Promise<void> {
     const start = await startMessage(job);
     await chrome.runtime.sendMessage({ type: "riff.startJob", job: start });
     broadcast(job.id, { kind: "status", status: "running" });
+    // Notes sent while the job waited went in with its first prompt: they're read.
+    const waited = (job.pending ?? []).map((n) => n.id);
+    if (waited.length) await inOrder(job.id, async () => {
+      const latest = await jobRecord(job.id);
+      if (latest) await deliver(latest, waited);
+    });
   } catch (err) {
     await finish(job.id, false, `could not start: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -345,11 +427,13 @@ async function startMessage(job: JobRecord): Promise<StartJob> {
   }
   const base = job.kind === "repair" && originalManifest ? repairPrompt(originalManifest.intent, job.request, job.startUrl, tweakDir) : buildPrompt(job.kind, job.request, job.startUrl, tweakDir, job.tweakId);
   const earlier = job.kind === "repair" ? [] : (await threadFor(job.tweakId).catch(() => [] as MessageRecord[])).filter((m) => !(m.jobId === job.id && m.kind === "you" && m.text === job.request));
-  const prompt = base + historyText(earlier) + picksText(job.attachments?.picks);
-  const images = job.attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
+  const notes = job.pending ?? [];
+  const waited = notes.length ? ["", "Also, from the person before you started:", ...notes.map((n) => `- ${n.text}${n.picks ? n.picks.replace(/\n/g, "\n  ") : ""}`)].join("\n") : "";
+  const prompt = base + historyText(earlier) + picksText(job.attachments?.picks) + waited;
+  const images = [...(job.attachments?.images ?? []), ...notes.flatMap((n) => n.images ?? [])].map((i) => ({ mimeType: i.mimeType, data: i.data }));
   // Repairs run with nobody watching, so a pinned model never spends limits in the background.
   const model = job.kind === "repair" ? undefined : ((await chrome.storage.local.get(MODEL_KEY))[MODEL_KEY] as string | undefined);
-  return { id: job.id, kind: job.kind, startUrl: job.startUrl, tweakDir, prompt, files, originalManifest, originalTests: files[`${tweakDir}/tests.js`], images, ...(model ? { model } : {}) };
+  return { id: job.id, kind: job.kind, startUrl: job.startUrl, tweakDir, prompt, files, originalManifest, originalTests: files[`${tweakDir}/tests.js`], ...(images.length ? { images } : {}), ...(model ? { model } : {}) };
 }
 
 export async function finish(jobId: string, ok: boolean, summary: string, cause?: JobCause): Promise<void> {
@@ -370,9 +454,13 @@ export async function finish(jobId: string, ok: boolean, summary: string, cause?
   const latest = (await jobRecord(jobId)) ?? job;
   // A reply is a finished turn of the conversation, not a failure (nothing was meant to be installed).
   const replied = !ok && cause === "reply";
-  const done: JobRecord = { ...latest, status: ok || replied ? "done" : "failed", summary, cause, ask: undefined };
+  const done: JobRecord = { ...latest, status: ok || replied ? "done" : "failed", summary, cause, ask: undefined, pending: undefined };
   await put(done);
   await recordOutcome(done, ok, summary).catch((err) => console.warn("[riff] could not record the outcome", err));
+  if (latest.pending?.length && job.kind !== "repair") {
+    await writeUnread(latest).catch(() => {});
+    await addMessage({ tweakId: job.tweakId, jobId, kind: "event", tone: "muted", lead: "Not read.", text: "Riff finished before it saw this. Send it again if you still want it." }).catch(() => {});
+  }
   await closePage(jobId).catch(() => {});
   await logActivity({ tweakId: job.tweakId, kind: `job-${ok ? "done" : "failed"}`, message: summary.slice(0, 500) });
   broadcast(jobId, { kind: "status", status: done.status, summary, tweakId: job.tweakId, jobKind: job.kind, ...(replied ? { replied: true } : {}) });
@@ -424,7 +512,8 @@ export async function queueIdle(): Promise<boolean> {
 export async function cancel(jobId: string, summary: string): Promise<void> {
   const job = await jobRecord(jobId);
   if (!job || (job.status !== "queued" && job.status !== "running")) return;
-  await put({ ...job, status: "cancelled", summary, ask: undefined });
+  await put({ ...job, status: "cancelled", summary, ask: undefined, pending: undefined });
+  if (job.kind !== "repair") await writeUnread(job).catch(() => {});
   // After any event write already in flight, so no row is left spinning.
   await inOrder(jobId, () => settleSteps(job.tweakId, jobId)).catch(() => {});
   if (job.kind !== "repair") await addMessage({ tweakId: job.tweakId, jobId, kind: "event", tone: "muted", lead: "Stopped.", text: job.kind === "build" ? "Nothing on the page changed." : "The tweak is unchanged." }).catch(() => {});
