@@ -4,7 +4,7 @@
  */
 import { serve, type HealthEvent } from "../shared/rpc.ts";
 import { accessToken, beginSignIn, completeSignIn, installId, isSignedIn, registerAuthListeners, signOut } from "./auth.ts";
-import { cancel as cancelJob, enqueue, liveOf, failOrphanedJobs, finish, jobRecord, noteAnswer, noteJobEvent, noteSteer, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook } from "./jobs.ts";
+import { cancel as cancelJob, enqueue, liveOf, failOrphanedJobs, finish, jobRecord, noteAnswer, noteJobEvent, noteSteer, pausedUntil, pump, recoverAfterRestart, RESUME_ALARM, running as runningJob, setAgentHostStarter, setJobFinishedHook, type JobAttachments } from "./jobs.ts";
 import { addMessage, threadFor } from "./conversation.ts";
 import { suggestionsFor } from "./suggest.ts";
 import { IDLE_SECONDS, kick as kickRepairs, noteHealth, onJobFinished, onToggledByPerson, registerNotificationHandlers, REPAIR_ALARM, repairStatus, retryNow, undoAfterFailure, updateBadge } from "./repair.ts";
@@ -141,6 +141,23 @@ chrome.tabs.onUpdated.addListener((_id, info, tab) => {
 void purgeTrash().catch((err) => console.warn("[riff] trash purge failed", err));
 
 /** Picked elements, appended to a note the person sends mid-job. */
+async function answer(jobId: string, text: string): Promise<{}> {
+  await noteAnswer(jobId, text);
+  await chrome.runtime.sendMessage({ type: "riff.answer", jobId, text });
+  return {};
+}
+
+/** The person's note: it waits as pending; the agent host says when Riff reads it. A queued job reads it at the start. */
+async function steer(jobId: string, text: string, attachments?: JobAttachments): Promise<{}> {
+  const note = await noteSteer(jobId, text, attachments);
+  // The job ended as the note was sent: say so, and the panel keeps the draft to send again.
+  if (!note) throw new Error("Riff just finished. Send your message again to continue.");
+  if (!note.running) return {};
+  const images = attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
+  await chrome.runtime.sendMessage({ type: "riff.steer", jobId, noteId: note.id, text: text + picksNote(attachments?.picks), images });
+  return {};
+}
+
 function picksNote(picks: { label: string; selector: string; text: string }[] = []): string {
   if (!picks.length) return "";
   return `\n\n(They pointed at: ${picks.map((p) => `${p.label} — ${p.selector}`).join("; ")}.)`;
@@ -203,24 +220,14 @@ serve({
   "jobs.steer": async ({ jobId, text, attachments }) => {
     const job = await jobRecord(jobId);
     // A note sent while Riff waits on its question is the answer.
-    if (job?.ask) {
-      await noteAnswer(jobId, text);
-      await chrome.runtime.sendMessage({ type: "riff.answer", jobId, text });
-      return {};
-    }
-    // The note waits as pending; the agent host says when Riff reads it. A queued job reads it at the start.
-    const note = await noteSteer(jobId, text, attachments);
-    // The job ended as the note was sent: say so, and the panel keeps the draft to send again.
-    if (!note) throw new Error("Riff just finished. Send your message again to continue.");
-    if (!note.running) return {};
-    const images = attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
-    await chrome.runtime.sendMessage({ type: "riff.steer", jobId, noteId: note.id, text: text + picksNote(attachments?.picks), images });
-    return {};
+    if (job?.ask) return answer(jobId, text);
+    return steer(jobId, text, attachments);
   },
   "jobs.answer": async ({ jobId, text }) => {
-    await noteAnswer(jobId, text);
-    await chrome.runtime.sendMessage({ type: "riff.answer", jobId, text });
-    return {};
+    const job = await jobRecord(jobId);
+    // The question closed (it timed out) before the click landed: what they chose goes to Riff as a note.
+    if (!job?.ask) return steer(jobId, text);
+    return answer(jobId, text);
   },
   "jobs.cancel": async ({ jobId }) => {
     await cancelJob(jobId, "stopped: you stopped it");

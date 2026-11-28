@@ -112,7 +112,11 @@ function askOne(slot: NonNullable<typeof current>, jobId: string, question: stri
   const origins = extra?.origins;
   const details = extra?.details?.some(Boolean) ? extra.details : undefined;
   return new Promise((resolve) => {
-    const timer = setTimeout(() => settle("The person didn't answer within 10 minutes. Use your best judgment, and say which you chose."), ASK_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      // The question is closed: the panel stops offering it, and later notes are notes again.
+      send(jobId, { kind: "ask-closed" });
+      settle("The person didn't answer within 10 minutes. Use your best judgment, and say which you chose.");
+    }, ASK_TIMEOUT_MS);
     function settle(text: string) {
       clearTimeout(timer);
       if (slot.answer === reply) slot.answer = undefined;

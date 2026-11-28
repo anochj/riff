@@ -105,9 +105,20 @@ export async function settleSteps(tweakId: string, jobId: string): Promise<void>
   }
 }
 
+/** The job's question still waiting on the person, if any. */
+async function openAsk(tweakId: string, jobId: string): Promise<MessageRecord | undefined> {
+  return (await jobMessages(tweakId, jobId)).findLast((m) => m.kind === "ask" && m.chosen === undefined && !m.expired);
+}
+
+/** Nobody answered Riff's question in time: it's closed, and Riff goes on without an answer. */
+export async function markExpired(tweakId: string, jobId: string): Promise<void> {
+  const ask = await openAsk(tweakId, jobId);
+  if (ask) await updateMessage({ ...ask, expired: true });
+}
+
 /** The person answered: mark the question with their choice. False when there's no open question to mark. */
 export async function markAnswered(tweakId: string, jobId: string, answer: string): Promise<boolean> {
-  const ask = (await jobMessages(tweakId, jobId)).findLast((m) => m.kind === "ask" && m.chosen === undefined);
+  const ask = await openAsk(tweakId, jobId);
   if (!ask) return false;
   await updateMessage({ ...ask, chosen: answer.slice(0, 300) });
   return true;

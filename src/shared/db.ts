@@ -131,6 +131,8 @@ export interface MessageRecord {
   options?: string[];
   details?: string[];
   chosen?: string;
+  /** Asks: nobody answered in time, so Riff went on without an answer. */
+  expired?: true;
   /** Work: the plan as it ended. */
   plan?: PlanItem[];
   /** Events: the short bold opening ("Fixed on its own.") and its tone. */

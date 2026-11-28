@@ -222,3 +222,24 @@ test("the status line: a question first, then the running step, then writing or 
   expect(statusLine({ asking: false, repair: false, writing: false })).toBe("Thinking…");
   expect(statusLine({ asking: false, repair: true, writing: false })).toBe("Fixing it after a site change…");
 });
+
+test("only the newest waiting question can be answered; one that timed out says so", () => {
+  const msgs = [
+    m("you", 0, { text: "Restyle it" }),
+    m("ask", 2, { text: "Dark or light?", options: ["Dark", "Light"], expired: true }),
+    m("note", 600, { text: "No answer, so going with dark." }),
+    m("ask", 620, { text: "Which accent?", options: ["Koi", "Gold"] }),
+  ];
+  expect(outline(toThread(msgs, { jobId: "j1", pending: [] }, { day }))).toEqual([
+    "— Today —",
+    "you: Restyle it",
+    "riff(live) {",
+    "  ask: Dark or light?",
+    "  note: No answer, so going with dark.",
+    "  ask(open): Which accent?",
+    "}",
+  ]);
+  // An older unanswered question without the mark (an earlier build) isn't answerable either.
+  const legacy = [m("you", 0, { text: "Restyle it" }), m("ask", 2, { text: "First?" }), m("ask", 9, { text: "Second?" })];
+  expect(outline(toThread(legacy, { jobId: "j1", pending: [] }, { day })).filter((l) => l.includes("ask"))).toEqual(["  ask: First?", "  ask(open): Second?"]);
+});

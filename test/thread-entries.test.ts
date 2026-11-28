@@ -335,3 +335,51 @@ test("text goes to the panel at most once per tick, and nothing after the messag
   timers.at(-1)!();
   expect(out.at(-1)).toEqual({ kind: "stream", text: "Done." });
 });
+
+// ── Review fixes: finishing and notes, questions that time out ───────────────
+
+test("a note sent as the job finishes is either kept or refused, never lost", async () => {
+  for (const noteFirst of [true, false]) {
+    const job = await runningJob(`job-race-${noteFirst}`, `twk_race_${noteFirst}`);
+    // Both start at once; whichever enters the job's write queue first, the note can't vanish.
+    const [a, b] = noteFirst ? await Promise.all([noteSteer(job.id, "late note"), finish(job.id, true, "Done.")]) : await Promise.all([finish(job.id, true, "Done."), noteSteer(job.id, "late note")]);
+    const note = (noteFirst ? a : b) as Awaited<ReturnType<typeof noteSteer>>;
+    const kept = (await threadFor(job.tweakId)).some((m) => m.kind === "you" && m.text === "late note");
+    expect(note === undefined || kept).toBe(true);
+    expect((await jobRecord(job.id))?.status).toBe("done");
+  }
+});
+
+test("stopping keeps a note that arrived just before, and refuses one after", async () => {
+  const { cancel } = await import("../src/background/jobs.ts");
+  const job = await runningJob("job-stop-race", "twk_stop_race");
+  const [note] = await Promise.all([noteSteer(job.id, "one more thing"), cancel(job.id, "stopped: you stopped it")]);
+  expect(note?.running).toBe(true);
+  expect((await threadFor(job.tweakId)).map(shape).slice(-2)).toEqual([
+    { kind: "you", text: "one more thing" },
+    { kind: "event", text: "Nothing on the page changed." },
+  ]);
+  expect(await noteSteer(job.id, "too late")).toBeUndefined();
+});
+
+test("a question that times out closes: the job stops waiting on it and it's marked unanswered", async () => {
+  const job = await runningJob("job-ask-timeout", "twk_ask_timeout");
+  const ev = (e: Record<string, unknown>) => noteJobEvent(job.id, e);
+  await ev({ kind: "ask", question: "Dark or light?", options: ["Dark", "Light"] });
+  expect((await jobRecord(job.id))?.ask?.question).toBe("Dark or light?");
+  await ev({ kind: "ask-closed" });
+  expect((await jobRecord(job.id))?.ask).toBeUndefined();
+  const live = sent.filter((m) => m.type === "riff.jobLive" && m.jobId === job.id).at(-1);
+  expect(live.live.ask).toBeUndefined();
+  // A note now is a note again: it waits to be read, and the closed question isn't marked with it.
+  const note = await noteSteer(job.id, "Actually, make it blue");
+  expect(note?.running).toBe(true);
+  await ev({ kind: "ask", question: "Which blue?", options: ["Navy", "Sky"] });
+  await noteAnswer(job.id, "Navy");
+  const asks = (await threadFor(job.tweakId)).filter((m) => m.kind === "ask");
+  expect(asks.map((m) => ({ text: m.text, chosen: m.chosen, expired: m.expired }))).toEqual([
+    { text: "Dark or light?", chosen: undefined, expired: true },
+    { text: "Which blue?", chosen: "Navy", expired: undefined },
+  ]);
+  await finish(job.id, true, "Done.");
+});

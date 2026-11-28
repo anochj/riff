@@ -108,13 +108,15 @@ function riffTurn(messages: MessageRecord[], before: MessageRecord | undefined, 
   const work = messages.find((m) => m.kind === "work");
 
   if (isLive) {
+    // Only the newest question still waiting is answerable; an earlier one has closed.
+    const waiting = messages.findLast((m) => m.kind === "ask");
     for (const m of messages) {
       if (m.kind === "note") parts.push({ type: "note", key: keyOf(m), message: m, reply: m.replyTo !== undefined });
       else if (m.kind === "step") {
         const last = parts.at(-1);
         if (last?.type === "steps") last.rows.push(m);
         else parts.push({ type: "steps", key: `steps-${keyOf(m)}`, rows: [m] });
-      } else if (m.kind === "ask") parts.push({ type: "ask", key: keyOf(m), message: m, open: m.chosen === undefined });
+      } else if (m.kind === "ask") parts.push({ type: "ask", key: keyOf(m), message: m, open: m === waiting && m.chosen === undefined && !m.expired });
       else if (m.kind === "riff") parts.push({ type: "reply", key: keyOf(m), message: m, last: m === lastReply });
     }
     return { type: "riff", key: `riff-${keyOf(messages[0]!)}`, ...(jobId ? { jobId } : {}), live: true, parts };

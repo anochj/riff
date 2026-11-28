@@ -77,7 +77,7 @@ const IDEAS_KEY = "riff.ui.ideas";
 interface JobEvent {
   type: "riff.jobEvent";
   jobId: string;
-  kind: "status" | "say" | "tool" | "plan" | "error" | "ask";
+  kind: "status" | "say" | "tool" | "plan" | "error" | "ask" | "ask-closed" | "stream" | "reasoning" | "delivered";
   status?: string;
   name?: string;
   phase?: "start" | "end";
@@ -230,6 +230,7 @@ function App() {
       }
       // The conversation itself comes from the service worker (thread.tsx); here only the question matters.
       if (cur?.id === m.jobId && m.kind === "ask" && m.question) setLive({ ...cur, ask: cleanAsk(m) });
+      else if (cur?.id === m.jobId && m.kind === "ask-closed" && cur.ask) setLive({ ...cur, ask: undefined });
     };
     chrome.runtime.onMessage.addListener(onMessage);
     // Repair states change on page visits the panel doesn't see.

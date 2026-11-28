@@ -228,6 +228,7 @@ function TurnPart({ part, jobId, ctx }: { part: Part; jobId?: string; ctx: TurnC
       <div className="asked">
         <div className="ask-h"><Mark size={14} />Riff asked</div>
         <Markdown className="said" text={m.text ?? ""} />
+        {m.expired && <p className="ask-f">No answer in time, so Riff went with its best judgment.</p>}
       </div>
     );
   }

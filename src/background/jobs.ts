@@ -9,7 +9,7 @@ import { db, logActivity } from "./tweaks.ts";
 import type { PlanItem, TweakRecord, VersionRecord } from "../shared/db.ts";
 import { cleanAsk, cleanPlan, mergePlan, type JobAsk } from "../shared/labels.ts";
 import type { JobCause } from "./repair-policy.ts";
-import { addMessage, attachmentSummary, jobMessages, lastMessage, markAnswered, plainSummary, removeMessage, settleSteps, threadEvent, threadFor, type ThreadEvent } from "./conversation.ts";
+import { addMessage, attachmentSummary, jobMessages, lastMessage, markAnswered, markExpired, plainSummary, removeMessage, settleSteps, threadEvent, threadFor, type ThreadEvent } from "./conversation.ts";
 import type { MessageAttachment, MessageRecord } from "../shared/db.ts";
 
 export type JobKind = "build" | "refine" | "repair";
@@ -276,6 +276,16 @@ export function noteJobEvent(jobId: string, event: ThreadEvent & { origins?: str
       if (event.noteId) await deliver(job, [event.noteId]);
       return;
     }
+    if (event.kind === "ask-closed") {
+      // The question timed out: notes the person sends now are notes, not answers to it.
+      if (job.ask) {
+        const next = { ...job, ask: undefined };
+        await put(next);
+        tellLive(next);
+      }
+      await markExpired(job.tweakId, job.id);
+      return;
+    }
     let changed: JobRecord | undefined;
     if (event.kind === "ask" && event.question) changed = { ...job, ask: cleanAsk(event) };
     else if (event.kind === "plan") changed = { ...job, plan: mergePlan(job.plan, cleanPlan(event.plan)) };
@@ -442,12 +452,22 @@ export async function finish(jobId: string, ok: boolean, summary: string, cause?
     const until = await pauseForUsageLimit();
     if (!ok) summary = `ChatGPT usage limit reached. Riff will try again after ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`;
   } else if (ok) await clearPause();
-  await updates.get(jobId);
-  const latest = (await jobRecord(jobId)) ?? job;
   // A reply is a finished turn of the conversation, not a failure (nothing was meant to be installed).
   const replied = !ok && cause === "reply";
-  const done: JobRecord = { ...latest, status: ok || replied ? "done" : "failed", summary, cause, ask: undefined, pending: undefined };
-  await put(done);
+  // In the job's write queue, so a note can't land between reading the job and marking it done:
+  // it's either in `pending` here (and kept as unread) or refused because the job has ended.
+  const settled = await inOrder(jobId, async () => {
+    const latest = await jobRecord(jobId);
+    if (!latest || latest.status !== "running") return undefined;
+    const done: JobRecord = { ...latest, status: ok || replied ? "done" : "failed", summary, cause, ask: undefined, pending: undefined };
+    await put(done);
+    return { latest, done };
+  });
+  if (!settled) {
+    await closePage(jobId).catch(() => {});
+    return;
+  }
+  const { latest, done } = settled;
   await recordOutcome(done, ok, summary).catch((err) => console.warn("[riff] could not record the outcome", err));
   if (latest.pending?.length && job.kind !== "repair") {
     await writeUnread(latest).catch(() => {});
@@ -506,9 +526,14 @@ export async function queueIdle(): Promise<boolean> {
  * install (installDraft requires a running job). No finish hook runs; the caller settles its state.
  */
 export async function cancel(jobId: string, summary: string): Promise<void> {
-  const job = await jobRecord(jobId);
-  if (!job || (job.status !== "queued" && job.status !== "running")) return;
-  await put({ ...job, status: "cancelled", summary, ask: undefined, pending: undefined });
+  // In the job's write queue, like finish: a note is either in `pending` here or refused.
+  const job = await inOrder(jobId, async () => {
+    const j = await jobRecord(jobId);
+    if (!j || (j.status !== "queued" && j.status !== "running")) return undefined;
+    await put({ ...j, status: "cancelled", summary, ask: undefined, pending: undefined });
+    return j;
+  });
+  if (!job) return;
   if (job.kind !== "repair") await writeUnread(job).catch(() => {});
   // After any event write already in flight, so no row is left spinning.
   await inOrder(jobId, () => settleSteps(job.tweakId, jobId)).catch(() => {});
