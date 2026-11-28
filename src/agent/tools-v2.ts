@@ -158,7 +158,7 @@ export function createV2Tools(ctx: ToolContext, page: () => Promise<unknown>, re
     {
       name: "docs_search",
       label: "Search docs",
-      description: "Search Riff's SDK docs and cookbook recipes (/docs) for a topic, e.g. 'favicon', 'feed filter', 'site action', 'background schedule'. Returns the most relevant sections.",
+      description: "Search Riff's SDK docs and cookbook recipes (/docs) for a topic, e.g. 'favicon', 'ask batching', 'site action', 'background schedule'. Returns the most relevant sections.",
       parameters: obj({ query: str("Words to look for") }, ["query"]),
       async execute(_id, { query }: { query: string }) {
         const words = String(query).toLowerCase().split(/\W+/).filter((w) => w.length > 2);

@@ -279,16 +279,7 @@ Data from MAIN crosses back structured-cloned and is treated as untrusted page d
 
 ### 5.2 Prompt and docs
 - **Tier ladder in the prompt:** use the lowest tier that works. Go to tier 2 only for state, page JS or site writes. Request tier 3 only when the SDK truly can't do it, and say in API terms what was missing.
-- **A cookbook** under `/docs/recipes/`, about 40 worked patterns, each with a test. For example:
-  - per-item filter with settings
-  - inject a count from an API
-  - export to clipboard/markdown
-  - autopager
-  - favicon status dot
-  - wrap a site action in a bulk button
-  - read React list state and render a board
-  - background price watcher
-  - two-site rating overlay
+- **A cookbook** in `/docs/recipes.md`, found through `docs_search`. It holds only what the model can't know from training: which capability, manifest field, file and test mock a kind of tweak needs (batched `ask`, `connects`, site actions, app state, page hooks, schedules, parts, modules, on-demand packages). Patterns that are ordinary JavaScript over an API in `runtime.d.ts` (filters, title counts, keyboard navigation, autopager) were removed on 2026-11-28: Pi's minimal-prompt approach, Anthropic's advice to add guidance only for observed failures, and SkillsBench (curated skills help most where pretraining knowledge is thin) all point that way. Add a recipe when a test run shows the agent getting a Riff-specific part wrong, not in advance.
 - **Discovery playbook:** for re-use and repurpose requests, record the real interaction first (`record`), then pick the most stable layer: DOM → embedded JSON → app state → site API.
 
 ### 5.3 Jobs

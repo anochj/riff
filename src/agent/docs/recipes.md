@@ -1,17 +1,6 @@
 # Riff recipes
 
-Worked patterns for common requests. Each lists its capabilities, the parts that matter, and a test. Adapt the selectors to the real page (inspect, query).
-
-## Feed filter with a setting (hide posts below N points)
-Capabilities: `style`, `dom.write`. Manifest: anchor `post` (multiple), anchor `score`; settings `[{ "id": "minPoints", "label": "Hide posts below", "type": "number", "default": 50 }]`.
-```js
-const min = settings.get("minPoints");
-each("@post", (post) => {
-  const n = parseInt(post.$(".score")?.text() ?? "0", 10);
-  if (n < min) return post.hide();
-});
-```
-Test: `await expect(anchor("post")).toBeVisible();` plus a lower-score item hidden.
+Worked patterns for the parts of Riff that plain JavaScript doesn't cover: which capability, manifest field, file and test mock a kind of tweak needs. Each lists its capabilities, the parts that matter, and a test. Adapt the selectors to the real page (inspect, query). For anything else, `/docs/runtime.d.ts` has the API.
 
 ## Badge on each item (AI comment detector, slop finder)
 Capabilities: `dom.write`, `ai`. Batch items: one `ask` per screenful, not per item.
@@ -27,25 +16,6 @@ each("@comment", (c) => { pending.set(c, c); flush(); });
 ```
 Test: `mock.ask([true, false, true]);` then expect a badge to exist.
 
-## Favicon status dot (working → done → cleared on return)
-Capabilities: `dom.write`, `image`. Anchor `stopButton` (shown while the model streams).
-```js
-const original = page.icon;
-const dot = (color) => image.compose(original, [{ circle: { x: 0.76, y: 0.76, r: 0.22, color, stroke: "#fff" } }]);
-let state = "idle";
-const set = async (s) => { state = s; page.icon = s === "idle" ? null : await dot(s === "working" ? "#9aa0a6" : "#34c759"); };
-let blink;
-every(500, async () => {
-  const working = Boolean(find("stopButton"));
-  if (working && state !== "working") { await set("working"); blink = every(600, async () => { page.icon = state === "working" ? await dot(Date.now() % 1200 < 600 ? "#9aa0a6" : "#dadce0") : page.icon; }); }
-  if (!working && state === "working") { blink?.(); await set(page.visible ? "idle" : "done"); }
-});
-page.on("visibility", (e) => e.visible && state === "done" && set("idle"));
-```
-
-## Count in the tab title (unread, timer)
-Capabilities: `dom.write`. `const base = page.title; every(1000, () => { const n = $$("@unread").length; page.title = n ? \`(${n}) ${base}\` : base; });`
-
 ## Insert data from another site (price history, dislike count)
 Capabilities: `dom.write`, `network`. Manifest `connects: ["https://returnyoutubedislikeapi.com"]`.
 ```js
@@ -57,69 +27,6 @@ onNavigate(async () => {
 });
 ```
 Test: `mock.net("https://returnyoutubedislikeapi.com/*", { body: { dislikes: 1234 } });`
-
-## Export to clipboard / file (chat exporter, table → CSV)
-Capabilities: `dom.write`, `clipboard`, `download`.
-```js
-onAppear("toolbar", (bar) => bar.insert("append", ui.button({ label: "Export", onClick: async () => {
-  const md = $$("@message").map((m) => `**${m.attr("data-role")}**\n\n${m.text()}`).join("\n\n---\n\n");
-  await clipboard.write(md);
-  await download("chat.md", { text: md, type: "text/markdown" });
-  ui.toast("Copied and saved");
-} })));
-```
-Test: click the button, then `await expect(tweak).toHaveCalled("download", { filename: "chat.md" });`
-
-## Rewrite text and links (rename, strip tracking)
-Capabilities: `dom.write`.
-```js
-each("a[href*='utm_']", (a) => { const u = new URL(a.attr("href"), url().href); [...u.searchParams.keys()].filter((k) => k.startsWith("utm_")).forEach((k) => u.searchParams.delete(k)); a.setAttr("href", u.href); });
-each("@brand", (h) => h.setText(h.text().replace(/\bX\b/g, "Twitter")));
-```
-
-## Panel / modal / focus timer
-Capabilities: `dom.write`, `storage`.
-```js
-const box = layer({ at: "bottom-right", css: ".p{background:#fff;padding:10px;border-radius:10px;box-shadow:0 4px 16px #0003}" });
-const panel = el("div", { class: "p" });
-box.insert("append", panel);
-view(panel, { left: 25 * 60 }, (s, set) => { setTimeout(() => s.left > 0 && set({ left: s.left - 1 }), 1000); return el("b", null, `${Math.floor(s.left / 60)}:${String(s.left % 60).padStart(2, "0")}`); });
-```
-Blocking modal: `layer({ modal: true })`. Shared across tabs: `store.watch("endsAt", …)`.
-
-## Unlock copy / right-click / text selection
-Capabilities: `style`. `addStyle("*{user-select:text!important}"); for (const t of ["copy", "contextmenu", "selectstart"]) page.on(t, (e) => e.stopImmediatePropagation(), { capture: true });`
-
-## Keyboard navigation between items
-Capabilities: `keyboard`, `dom.write`, `style`.
-```js
-let i = -1;
-addStyle(".riff-current{outline:2px solid #4c8bf5;outline-offset:2px}");
-const go = (d) => { const items = $$("@post"); items[i]?.removeClass("riff-current"); i = Math.max(0, Math.min(items.length - 1, i + d)); items[i]?.addClass("riff-current"); items[i]?.scrollIntoView(); };
-onKey("j", { down: (e) => !e.inTextField && go(1) });
-onKey("k", { down: (e) => !e.inTextField && go(-1) });
-```
-
-## Autopager (append the next page)
-Capabilities: `dom.write`, `network`, `connects: ["self"]`.
-```js
-let next = $("a[rel=next]")?.attr("href");
-const sentinel = el("div");
-find("list").insert("after", sentinel);
-sentinel.onVisible(async (v) => {
-  if (!v || !next) return;
-  const doc = parse(await net.get(new URL(next, url().href).href, { as: "html" }));
-  doc.$$(".item").forEach((item) => find("list").insert("append", item.html()));
-  next = doc.$("a[rel=next]")?.attr("href");
-});
-```
-
-## Media: speed on hold, skip intros, mute ads
-Capabilities: `keyboard`, `media`. `const v = () => find("player") && media(find("player")); onKey("Space", { down: () => v() && (v().playbackRate = 2), up: () => v() && (v().playbackRate = 1) }, { preventDefault: true });`
-Ad: `each("@adBadge", () => { const m = v(); if (m) { m.muted = true; return () => (m.muted = false); } });`
-
-## Block requests (trackers, autoplay scripts)
-Capabilities: `block`. `block([{ urlFilter: "||doubleclick.net^" }, { urlFilter: "*/autoplay.js", types: ["script"] }]);`
 
 ## Re-use a site feature in bulk (site action)
 Capabilities: `dom.write`, `site-actions` (+ request_capability). Find the real request: `record` a single "Mark read" click, then read its URL/body in the result.
@@ -244,3 +151,4 @@ onAppear("toolbar", (bar) => bar.insert("append", ui.button({ label: "Export to 
 } })));
 ```
 Test: click the button, then `await expect(tweak).toHaveCalled("download", { filename: "table.xlsx" });`
+Text formats need no package: `await download("chat.md", { text: md, type: "text/markdown" })`, and `clipboard.write(md)` (capability `clipboard`) from the same click.
