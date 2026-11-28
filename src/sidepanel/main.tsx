@@ -4,13 +4,14 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { PlanItem, TrailStep, TweakRecord } from "../shared/db.ts";
-import { cleanAsk, cleanPlan, extendTrail, noteOf, TOOL_LABELS, type JobAsk } from "../shared/labels.ts";
+import type { TweakRecord } from "../shared/db.ts";
+import { cleanAsk, type JobAsk } from "../shared/labels.ts";
 import type { ListedModel } from "../auth/openai.ts";
 import { AUTO, choiceAvailable, MODEL_KEY } from "../shared/model-choice.ts";
 import { call } from "../shared/rpc.ts";
 import { activeSite, FAVICONS_KEY, siteKey, type Site } from "./data.ts";
-import { Onboarding, Settings, Tabbed, Thread, Versions } from "./screens.tsx";
+import { Onboarding, Settings, Tabbed, Versions } from "./screens.tsx";
+import { Thread } from "./thread.tsx";
 
 export type Screen = { name: "new" } | { name: "tweaks" } | { name: "thread"; id: string; title?: string; back: "new" | "tweaks" } | { name: "versions"; id: string; back: "new" | "tweaks" } | { name: "settings" };
 
@@ -19,12 +20,7 @@ export interface LiveJob {
   tweakId: string;
   kind: string;
   startedAt: number;
-  trail: TrailStep[];
-  /** What Riff is doing this moment, from its current tool ("Testing it"). */
-  now: string;
-  /** Riff's latest progress note in its own words; the headline once it has said something. */
-  note?: string;
-  plan?: PlanItem[];
+  /** Riff's open question (the New tab says so; the thread shows it). */
   ask?: JobAsk;
 }
 
@@ -162,18 +158,7 @@ function App() {
   const adoptCurrent = useCallback(async () => {
     const { job } = await call("jobs.current", {}).catch(() => ({ job: null }));
     if (!job) return setLive(undefined);
-    const prev = liveRef.current;
-    setLive({
-      id: job.id,
-      tweakId: job.tweakId,
-      kind: job.kind,
-      startedAt: job.startedAt ?? Date.now(),
-      trail: job.trail,
-      note: job.note,
-      plan: job.plan,
-      ask: job.ask,
-      now: job.ask ? "Waiting for you" : prev?.id === job.id ? prev.now : "Working",
-    });
+    setLive({ id: job.id, tweakId: job.tweakId, kind: job.kind, startedAt: job.startedAt ?? Date.now(), ...(job.ask ? { ask: job.ask } : {}) });
   }, [setLive]);
 
   useEffect(() => {
@@ -243,19 +228,8 @@ function App() {
         }
         return;
       }
-      if (!cur || cur.id !== m.jobId) return;
-      if (m.kind === "ask" && m.question) {
-        setLive({ ...cur, ask: cleanAsk(m), now: "Waiting for you" });
-        return;
-      }
-      if (m.kind === "plan") {
-        setLive({ ...cur, plan: cleanPlan(m.plan) });
-        return;
-      }
-      const trail = extendTrail(cur.trail, m);
-      const note = noteOf(m) ?? cur.note;
-      const label = m.kind === "tool" && m.phase === "start" && m.name ? TOOL_LABELS[m.name]?.now : undefined;
-      if (trail !== cur.trail || label || note !== cur.note) setLive({ ...cur, trail, note, now: cur.ask ? cur.now : (label ?? cur.now) });
+      // The conversation itself comes from the service worker (thread.tsx); here only the question matters.
+      if (cur?.id === m.jobId && m.kind === "ask" && m.question) setLive({ ...cur, ask: cleanAsk(m) });
     };
     chrome.runtime.onMessage.addListener(onMessage);
     // Repair states change on page visits the panel doesn't see.

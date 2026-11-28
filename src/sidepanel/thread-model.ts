@@ -187,3 +187,38 @@ export function applyChange(messages: MessageRecord[], change: ThreadChange): Me
   if (at >= 0) return messages.map((x, i) => (i === at ? m : x));
   return [...messages, m].sort(order);
 }
+
+// ── Words the screen uses ─────────────────────────────────────────────────────
+
+/** "58s", "1m 48s". */
+export const duration = (seconds: number) => (seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${seconds % 60 ? ` ${seconds % 60}s` : ""}`);
+
+/** The fold's line: "Worked for 58s · 5 steps", or "Stopped after…" when the job didn't finish. */
+export function summaryLine(p: Extract<Part, { type: "summary" }>): string {
+  const time = `${p.ok === false ? "Stopped after" : "Worked for"} ${duration(p.seconds)}`;
+  return p.steps ? `${time} · ${p.steps} ${p.steps === 1 ? "step" : "steps"}` : time;
+}
+
+/** One step row's words: what's happening now, or what happened and how it went. */
+export function stepLine(row: MessageRecord): string {
+  if (row.state === "running") return `${row.now ?? row.text ?? "Working"}…`;
+  const times = (row.count ?? 1) > 1 ? ` ${row.count} times` : "";
+  return `${row.text ?? ""}${times}${row.result ? ` · ${row.result}` : ""}`;
+}
+
+/** Folded plan: one segment per step, the current step, and where Riff is. */
+export function planProgress(plan: PlanItem[]): { steps: PlanItem[]; at: number; current?: PlanItem } {
+  const steps = plan.filter((p) => !p.dropped);
+  const working = steps.findIndex((p) => p.status === "in_progress");
+  const done = steps.filter((p) => p.status === "completed").length;
+  const at = working >= 0 ? working + 1 : done;
+  return { steps, at, current: steps[working] ?? steps.find((p) => p.status === "pending") };
+}
+
+/** The status line's words: Riff's question, the step running now, or that it's thinking. */
+export function statusLine(opts: { asking: boolean; repair: boolean; writing: boolean; running?: MessageRecord }): string {
+  if (opts.asking) return "Riff has a question";
+  if (opts.running) return `${opts.running.now ?? opts.running.text ?? "Working"}…`;
+  if (opts.writing) return "Writing…";
+  return opts.repair ? "Fixing it after a site change…" : "Thinking…";
+}

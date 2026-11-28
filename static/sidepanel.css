@@ -184,8 +184,10 @@ textarea:focus-visible { outline: none; }
 .mchoice:hover .choice-go { transform: none; }
 
 /* ── Conversation: free text on the 20px line ──────────────────────────────────────────────────── */
-.conv { flex: 1; overflow-y: auto; padding: 8px 20px 24px; display: flex; flex-direction: column; gap: 20px; min-height: 0; }
-.item { display: flex; flex-direction: column; gap: 20px; }
+.conv { flex: 1; overflow-y: auto; min-height: 0; }
+.conv-in { padding: 8px 20px 24px; display: flex; flex-direction: column; gap: 20px; }
+/* One Riff turn: its notes, the steps under each, its question, its reply. */
+.turn { display: flex; flex-direction: column; gap: 10px; }
 .day { font: 500 12px/1.3 var(--f); color: var(--ink-3); text-align: center; padding-top: 4px; }
 .mine { align-self: flex-end; max-width: 82%; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; animation: rise 0.3s var(--ease); }
 .mine p { margin: 0; background: var(--raised-2); border-radius: 18px 18px 6px 18px; padding: 8px 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -218,32 +220,57 @@ textarea:focus-visible { outline: none; }
 .md th { font-weight: 600; color: var(--ink-3); text-align: left; padding: 0 12px 6px 0; white-space: nowrap; }
 .md td { padding: 8px 12px 8px 0; vertical-align: top; color: var(--ink-2); box-shadow: inset 0 1px 0 var(--sep); }
 .md td:first-child { color: var(--ink); }
-.quiet { border: 0; background: none; padding: 0; color: var(--ink-3); font: 13px/1.5 var(--f); display: inline-flex; gap: 4px; align-items: center; cursor: pointer; transition: color 0.2s; }
-.quiet:hover { color: var(--ink-2); }
-.quiet.static { margin: 0; cursor: default; }
+/* Riff's words as they're written: a soft caret after the last line. */
+.said.streaming > :last-child::after { content: ""; display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -0.15em; border-radius: 2px; background: var(--koi); animation: breathe 1s ease-in-out infinite; }
+
+/* Step rows under a note: what Riff did and how it went. */
+.rows { list-style: none; margin: -2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; animation: fade 0.25s; }
+.srow { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.45; color: var(--ink-3); overflow-wrap: anywhere; }
+.srow > svg { flex: none; margin-top: 2px; }
+.srow.st-failed { color: var(--rose); }
+.srow.st-failed > svg { margin: 5px 2px 0; }
+.srow.st-running { color: var(--ink-2); }
+.spin { flex: none; width: 12px; height: 12px; margin: 4px 2px 0; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--fill-2); border: 1.5px solid transparent; border-top-color: var(--koi); animation: spin 0.8s linear infinite; }
+.dash { flex: none; width: 10px; height: 1.5px; margin: 9px 3px 0; border-radius: 1px; background: currentColor; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Finished work, folded to one line; open, its notes and steps hang off a hairline. */
+.fold { border: 0; background: none; padding: 0; color: var(--ink-3); font: 13px/1.5 var(--f); display: inline-flex; gap: 4px; align-items: center; cursor: pointer; transition: color 0.2s; }
+.fold:hover { color: var(--ink-2); }
+.fold.static { margin: 0; cursor: default; }
+.fold-body { margin-top: 10px; padding-left: 12px; display: flex; flex-direction: column; gap: 10px; box-shadow: inset 1px 0 0 var(--sep); animation: fade 0.25s; }
+.quiet-note { font-size: 14px; color: var(--ink-2); }
 .chev { transition: transform 0.25s var(--ease); }
 .chev.open { transform: rotate(90deg); }
-.steps { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; animation: fade 0.25s; }
-.step { font-size: 13px; color: var(--ink-2); line-height: 1.45; overflow-wrap: anywhere; }
-.step code { display: block; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0; color: var(--ink-3); margin-top: 2px; }
 
-/* Riff at work. Everything sits on the text line; the koi and the clock trail the first line. */
-.live { display: flex; flex-direction: column; gap: 10px; animation: rise 0.3s var(--ease); }
-.live-top { display: flex; align-items: flex-start; gap: 12px; }
-.live-now { flex: 1; min-width: 0; color: var(--ink); line-height: 1.47; }
-.live-now.wait { color: var(--gold); }
-.live-meta { flex: none; display: flex; align-items: center; gap: 4px; height: 22px; }
+/* The plan: crossed off as Riff goes; new steps tagged; left-out steps struck and dimmed. */
+.checklist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; animation: fade 0.25s; }
+.ck { display: flex; align-items: baseline; gap: 9px; font-size: 13px; line-height: 1.45; color: var(--ink-3); transition: color 0.3s; }
+.ck-box { flex: none; display: grid; place-items: center; width: 13px; height: 13px; border-radius: 4px; box-shadow: inset 0 0 0 1.5px currentColor; transform: translateY(2px); transition: background 0.3s; }
+.ck-box svg { width: 11px; height: 11px; }
+.ck.in_progress { color: var(--ink); font-weight: 500; }
+.ck.in_progress .ck-box { color: var(--koi); animation: breathe 1.6s ease-in-out infinite; }
+.ck.completed .ck-box { background: var(--ink-3); color: var(--ground); box-shadow: none; }
+.ck.completed .ck-t, .ck.dropped .ck-t { text-decoration: line-through; text-decoration-color: var(--ink-3); }
+.ck.dropped { opacity: 0.55; }
+.ck-new { font: 600 11px/1.4 var(--f); color: var(--koi-hi); }
+
+/* The dock's status: what Riff is doing now, the clock, and the plan (or its bar, folded). */
+.status { display: flex; flex-direction: column; gap: 10px; margin-bottom: 8px; padding: 10px var(--inset) 12px; background: var(--raised); border-radius: 14px; animation: rise 0.3s var(--ease); }
+.status-l { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 22px; border: 0; background: none; padding: 0; color: var(--ink-2); font: 13px/1.4 var(--f); text-align: left; }
+button.status-l { cursor: pointer; }
+.status-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-t.wait { color: var(--gold); }
+.status-l .chev { transform: rotate(-90deg); color: var(--ink-3); }
+.status-l .chev.open { transform: rotate(90deg); }
 .clock { font-variant-numeric: tabular-nums; color: var(--ink-3); font-size: 13px; min-width: 30px; text-align: right; }
-.live-sub { display: flex; align-items: center; gap: 16px; }
-.live .steps { margin-top: 0; }
-.live-doing { font-size: 13px; color: var(--ink-3); }
-.plan { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; animation: fade 0.25s; }
-.plan-step { display: flex; align-items: baseline; gap: 10px; font-size: 13px; line-height: 1.45; color: var(--ink-3); transition: color 0.3s; }
-.plan-step.in_progress { color: var(--ink); }
-.plan-step.completed { color: var(--ink-2); }
-.plan-mark { flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; transform: translateY(-1px); transition: background 0.3s, border-color 0.3s; }
-.plan-step.in_progress .plan-mark { border-color: var(--koi); background: var(--koi); animation: breathe 1.6s ease-in-out infinite; }
-.plan-step.completed .plan-mark { border-color: var(--ink-3); background: var(--ink-3); }
+.pbar { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--ink-2); animation: fade 0.25s; }
+.pbar-segs { flex: none; display: flex; gap: 3px; width: 72px; }
+.pseg { flex: 1; height: 4px; border-radius: 2px; background: var(--fill-2); transition: background 0.3s; }
+.pseg.completed { background: var(--ink-3); }
+.pseg.in_progress { background: var(--koi); animation: breathe 1.6s ease-in-out infinite; }
+.pbar-now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.pbar-n { flex: none; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Riff's question: a raised card. Short answers are buttons; ideas are a list of choices. */
@@ -284,6 +311,9 @@ textarea:focus-visible { outline: none; }
 .event.warn b { color: var(--gold); }
 .event.bad b { color: var(--rose); }
 .event + .link { margin-top: 6px; }
+/* Something that happened with nobody talking (a repair, a restore): a quiet centered line. */
+.event-line { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 0 8px; }
+.event-line .event { font-size: 13px; }
 .after { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .notice { margin: 0 var(--gutter) 8px; padding: 12px var(--inset) 14px; border-radius: 14px; background: rgba(240, 112, 126, 0.1); color: var(--ink); font-size: 14px; line-height: 1.45; animation: fade 0.3s; }
 .notice .acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

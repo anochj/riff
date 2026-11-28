@@ -180,3 +180,45 @@ test("writes apply by id: new ones in order, updates in place, removals", () => 
   expect(applyChange(list, { removed: 999 })).toBe(list);
   expect(applyChange(list, { message: { tweakId: "t", at: 0, kind: "you" } })).toBe(list);
 });
+
+// ── Words on screen ──────────────────────────────────────────────────────────
+
+import { duration, planProgress, statusLine, stepLine, summaryLine } from "../src/sidepanel/thread-model.ts";
+
+test("folds say how long and how much, and say so when the job stopped", () => {
+  const base = { type: "summary" as const, key: "k", rows: [], open: false };
+  expect(summaryLine({ ...base, seconds: 58, steps: 5 })).toBe("Worked for 58s · 5 steps");
+  expect(summaryLine({ ...base, seconds: 108, steps: 1 })).toBe("Worked for 1m 48s · 1 step");
+  expect(summaryLine({ ...base, seconds: 120, steps: 0 })).toBe("Worked for 2m");
+  expect(summaryLine({ ...base, seconds: 9, steps: 2, ok: false })).toBe("Stopped after 9s · 2 steps");
+  expect(duration(60)).toBe("1m");
+});
+
+test("step rows say what's happening now, or what happened and how it went", () => {
+  const row = (extra: Partial<MessageRecord>): MessageRecord => ({ tweakId: "t", at: 0, kind: "step", text: "Tested it", now: "Testing it", ...extra });
+  expect(stepLine(row({ state: "running" }))).toBe("Testing it…");
+  expect(stepLine(row({ state: "ok", result: "All 3 checks passed" }))).toBe("Tested it · All 3 checks passed");
+  expect(stepLine(row({ state: "ok", count: 3 }))).toBe("Tested it 3 times");
+  expect(stepLine(row({ state: "failed", result: "1 of 3 checks failed" }))).toBe("Tested it · 1 of 3 checks failed");
+});
+
+test("the folded plan counts only steps still in it, and points at the one in progress", () => {
+  const plan = [
+    { step: "A", status: "completed" as const },
+    { step: "B", status: "completed" as const },
+    { step: "C", status: "in_progress" as const },
+    { step: "D", status: "pending" as const },
+    { step: "E", status: "pending" as const, dropped: true as const },
+  ];
+  expect(planProgress(plan)).toEqual({ steps: plan.slice(0, 4), at: 3, current: plan[2] });
+  expect(planProgress([{ step: "A", status: "completed" }, { step: "B", status: "pending" }])).toMatchObject({ at: 1, current: { step: "B" } });
+});
+
+test("the status line: a question first, then the running step, then writing or thinking", () => {
+  const running: MessageRecord = { tweakId: "t", at: 0, kind: "step", text: "Tested it", now: "Testing it", state: "running" };
+  expect(statusLine({ asking: true, repair: false, writing: true, running })).toBe("Riff has a question");
+  expect(statusLine({ asking: false, repair: false, writing: true, running })).toBe("Testing it…");
+  expect(statusLine({ asking: false, repair: false, writing: true })).toBe("Writing…");
+  expect(statusLine({ asking: false, repair: false, writing: false })).toBe("Thinking…");
+  expect(statusLine({ asking: false, repair: true, writing: false })).toBe("Fixing it after a site change…");
+});
