@@ -66,3 +66,19 @@ export function versionReason(reason: string): string {
   if (back) return `Went back to version ${back[1]}`;
   return "Updated";
 }
+
+/** Riff's question: answers (recommended first), an optional line under each, and sites to grant on "Allow". */
+export interface JobAsk {
+  question: string;
+  options: string[];
+  details?: string[];
+  origins?: string[];
+}
+
+/** A question as the agent host reported it, bounded for storage and the panel. */
+export function cleanAsk(event: { question?: string; options?: unknown; details?: unknown; origins?: unknown }): JobAsk {
+  const options = (Array.isArray(event.options) ? event.options : []).map((o) => String(o).slice(0, 80)).slice(0, 5);
+  const details = Array.isArray(event.details) ? options.map((_, i) => String((event.details as unknown[])[i] ?? "").slice(0, 160)) : [];
+  const origins = Array.isArray(event.origins) ? event.origins.map(String).slice(0, 20) : [];
+  return { question: String(event.question ?? "").slice(0, 300), options, ...(details.some(Boolean) ? { details } : {}), ...(origins.length ? { origins } : {}) };
+}

@@ -4,11 +4,13 @@
  */
 import { mergeApproval, type Approval, type TweakManifest } from "../shared/manifest.ts";
 import { closePage } from "./pages.ts";
+import { MODEL_KEY } from "../shared/model-choice.ts";
 import { db, logActivity } from "./tweaks.ts";
 import type { PlanItem, TrailStep, TweakRecord, VersionRecord } from "../shared/db.ts";
-import { cleanPlan, noteOf } from "../shared/labels.ts";
+import { cleanAsk, cleanPlan, noteOf, type JobAsk } from "../shared/labels.ts";
 import type { JobCause } from "./repair-policy.ts";
-import { addMessage, attachmentSummary, extendTrail, lastMessage, plainSummary } from "./conversation.ts";
+import { addMessage, attachmentSummary, extendTrail, lastMessage, plainSummary, threadFor } from "./conversation.ts";
+import type { MessageRecord } from "../shared/db.ts";
 
 export type JobKind = "build" | "refine" | "repair";
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
@@ -53,7 +55,7 @@ export interface JobRecord {
   plan?: PlanItem[];
   note?: string;
   /** A question Riff is waiting on (the `ask` tool). */
-  ask?: { question: string; options: string[]; origins?: string[] };
+  ask?: JobAsk;
   /** What the person approved in this job (request_capability): tier, extra sites, site actions. */
   approval?: Approval;
 }
@@ -70,6 +72,8 @@ export interface StartJob {
   /** tests.js of the version a refine or repair started from. */
   originalTests?: string;
   images?: { mimeType: string; data: string }[];
+  /** The person's model choice ("auto" or a model id). Repairs leave it out and run on Auto. */
+  model?: string;
 }
 
 let ensureHost: () => Promise<void> = async () => {};
@@ -139,6 +143,31 @@ export function buildPrompt(kind: JobKind, request: string, startUrl: string, tw
   return [`Follow-up request for the tweak in ${tweakDir}/: ${request}`, ``, `Page: ${startUrl}`].join("\n");
 }
 
+/**
+ * The conversation before this job, so a follow-up ("the second one", "make it darker") reads in context.
+ * The newest messages win when it's long; the job's own request is already in the prompt.
+ */
+export function historyText(messages: MessageRecord[], maxChars = 6000): string {
+  const lines: string[] = [];
+  for (const m of messages) {
+    const t = (m.text ?? "").trim().slice(0, 1500);
+    if (!t) continue;
+    if (m.kind === "you") lines.push(`Person: ${t}`);
+    else if (m.kind === "riff") lines.push(`Riff: ${t}`);
+    else if (m.kind === "ask") lines.push(`Riff asked: ${t}`);
+    else if (m.kind === "answer") lines.push(`Person answered: ${t}`);
+    else if (m.kind === "event" && m.tone === "bad") lines.push(`(An earlier attempt stopped: ${t})`);
+  }
+  const kept: string[] = [];
+  let size = 0;
+  for (const line of lines.reverse()) {
+    if (size + line.length > maxChars) break;
+    kept.unshift(line);
+    size += line.length + 1;
+  }
+  return kept.length ? ["", "Earlier in this conversation (oldest first; for context, the request above is the newest):", ...kept].join("\n") : "";
+}
+
 /** SPEC §11.2: the repair agent gets the original intent, what broke, and the page it broke on. */
 export function repairPrompt(intent: string, problem: string, startUrl: string, tweakDir: string): string {
   return [
@@ -199,10 +228,10 @@ function updateJob(jobId: string, fn: (job: JobRecord) => JobRecord | undefined)
 }
 
 /** An event from the agent host (tool starts, progress notes, questions). */
-export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; origins?: string[]; plan?: unknown }): Promise<void> {
+export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; details?: string[]; origins?: string[]; plan?: unknown }): Promise<void> {
   return updateJob(jobId, (job) => {
     if (job.status !== "running") return undefined;
-    if (event.kind === "ask" && event.question) return { ...job, ask: { question: event.question, options: (event.options ?? []).slice(0, 3), ...(event.origins?.length ? { origins: event.origins.slice(0, 20) } : {}) } };
+    if (event.kind === "ask" && event.question) return { ...job, ask: cleanAsk(event) };
     if (event.kind === "plan") return { ...job, plan: cleanPlan(event.plan) };
     const trail = extendTrail(job.trail ?? [], event);
     const note = noteOf(event) ?? job.note;
@@ -299,9 +328,12 @@ async function startMessage(job: JobRecord): Promise<StartJob> {
     originalManifest = version.manifest;
   }
   const base = job.kind === "repair" && originalManifest ? repairPrompt(originalManifest.intent, job.request, job.startUrl, tweakDir) : buildPrompt(job.kind, job.request, job.startUrl, tweakDir, job.tweakId);
-  const prompt = base + picksText(job.attachments?.picks);
+  const earlier = job.kind === "repair" ? [] : (await threadFor(job.tweakId).catch(() => [] as MessageRecord[])).filter((m) => !(m.jobId === job.id && m.kind === "you" && m.text === job.request));
+  const prompt = base + historyText(earlier) + picksText(job.attachments?.picks);
   const images = job.attachments?.images?.map((i) => ({ mimeType: i.mimeType, data: i.data }));
-  return { id: job.id, kind: job.kind, startUrl: job.startUrl, tweakDir, prompt, files, originalManifest, originalTests: files[`${tweakDir}/tests.js`], images };
+  // Repairs run with nobody watching, so a pinned model never spends limits in the background.
+  const model = job.kind === "repair" ? undefined : ((await chrome.storage.local.get(MODEL_KEY))[MODEL_KEY] as string | undefined);
+  return { id: job.id, kind: job.kind, startUrl: job.startUrl, tweakDir, prompt, files, originalManifest, originalTests: files[`${tweakDir}/tests.js`], images, ...(model ? { model } : {}) };
 }
 
 export async function finish(jobId: string, ok: boolean, summary: string, cause?: JobCause): Promise<void> {
@@ -320,12 +352,14 @@ export async function finish(jobId: string, ok: boolean, summary: string, cause?
   } else if (ok) await clearPause();
   await updates.get(jobId);
   const latest = (await jobRecord(jobId)) ?? job;
-  const done: JobRecord = { ...latest, status: ok ? "done" : "failed", summary, cause, ask: undefined };
+  // A reply is a finished turn of the conversation, not a failure (nothing was meant to be installed).
+  const replied = !ok && cause === "reply";
+  const done: JobRecord = { ...latest, status: ok || replied ? "done" : "failed", summary, cause, ask: undefined };
   await put(done);
   await recordOutcome(done, ok, summary).catch((err) => console.warn("[riff] could not record the outcome", err));
   await closePage(jobId).catch(() => {});
   await logActivity({ tweakId: job.tweakId, kind: `job-${ok ? "done" : "failed"}`, message: summary.slice(0, 500) });
-  broadcast(jobId, { kind: "status", status: ok ? "done" : "failed", summary, tweakId: job.tweakId, jobKind: job.kind });
+  broadcast(jobId, { kind: "status", status: done.status, summary, tweakId: job.tweakId, jobKind: job.kind, ...(replied ? { replied: true } : {}) });
   await onFinished(done, ok, cause).catch((err) => console.warn("[riff] job-finished hook failed", err));
   void pump();
 }
@@ -338,6 +372,13 @@ async function recordOutcome(job: JobRecord, ok: boolean, summary: string): Prom
     const tweak = await (await db()).get<TweakRecord>("tweaks", job.tweakId);
     await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail, text: "Repaired and tested" });
     await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "event", tone: "ok", lead: "Fixed on its own.", text: "The site changed; Riff updated the tweak and it works again.", undoTo: tweak && tweak.version > 1 ? tweak.version - 1 : undefined });
+    return;
+  }
+  if (!ok && job.cause === "reply") {
+    // Riff answered instead of changing the page. Its last note is the reply itself; don't repeat it in Details.
+    const steps = (job.trail ?? []).filter((s, i, all) => !(i === all.length - 1 && summary.startsWith(s.label.slice(0, 200))));
+    if (steps.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: true, seconds, steps, text: "Looked into it" });
+    await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "riff", text: summary });
     return;
   }
   if (job.trail?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail, text: ok ? (job.kind === "build" ? "Built and tested" : "Updated and tested") : "Stopped partway" });

@@ -1,7 +1,12 @@
-/** The message box: text, attachments behind "+", and the orange send arrow. */
+/**
+ * The message box: text, attachments behind "+", the model pill, and the orange send arrow. While
+ * Riff works and the box is empty, the arrow becomes Stop; typing turns it back into Send (a note to Riff).
+ */
 import { useEffect, useRef, useState, type ClipboardEvent } from "react";
 import { imageAttachment, pickOnPage, plainError, readFile, screenshot, type DraftAttachment, type Site } from "./data.ts";
+import { choiceLabel, hasChoice } from "../shared/model-choice.ts";
 import { Icon } from "./icons.tsx";
+import { ModelMenu, type ModelPicker } from "./model-menu.tsx";
 
 export interface ComposerProps {
   value: string;
@@ -9,14 +14,19 @@ export interface ComposerProps {
   attachments: DraftAttachment[];
   onAttachments(list: DraftAttachment[]): void;
   onSend(): void;
+  /** Given while a job can be stopped: shows Stop in place of Send when there's nothing to send. */
+  onStop?(): void;
   placeholder: string;
   site?: Site;
   onError(message: string): void;
   autoFocus?: boolean;
+  /** Which model Riff uses; the pill only shows when the plan offers a choice. */
+  picker?: ModelPicker;
 }
 
-export function Composer({ value, onChange, attachments, onAttachments, onSend, placeholder, site, onError, autoFocus }: ComposerProps) {
-  const [menu, setMenu] = useState(false);
+export function Composer({ value, onChange, attachments, onAttachments, onSend, onStop, placeholder, site, onError, autoFocus, picker }: ComposerProps) {
+  const [menu, setMenuState] = useState<"add" | "model" | null>(null);
+  const setMenu = (open: false | "add" | "model") => setMenuState(open || null);
   const input = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -41,7 +51,11 @@ export function Composer({ value, onChange, attachments, onAttachments, onSend, 
     const away = (e: MouseEvent) => {
       if (!wrap.current?.contains(e.target as Node)) setMenu(false);
     };
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setMenu(false);
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMenu(false);
+      input.current?.focus();
+    };
     document.addEventListener("mousedown", away);
     document.addEventListener("keydown", esc);
     return () => {
@@ -97,6 +111,7 @@ export function Composer({ value, onChange, attachments, onAttachments, onSend, 
   };
 
   const canSend = value.trim().length > 0;
+  const showStop = Boolean(onStop) && !canSend && attachments.length === 0;
 
   return (
     <div className="field" ref={wrap}>
@@ -130,14 +145,39 @@ export function Composer({ value, onChange, attachments, onAttachments, onSend, 
         }}
       />
       <div className="frow">
-        <button className={`ibtn${menu ? " on" : ""}`} aria-label="Add a photo or pick something on the page" aria-expanded={menu} onClick={() => setMenu(!menu)}>
-          <Icon.plus />
-        </button>
-        <button className="send" aria-label="Send" disabled={!canSend} onClick={onSend}>
-          <Icon.send />
-        </button>
+        <div className="fl">
+          <button className={`add${menu === "add" ? " on" : ""}`} aria-label="Add a photo or pick something on the page" aria-expanded={menu === "add"} onClick={() => setMenu(menu === "add" ? false : "add")}>
+            <Icon.plus />
+          </button>
+          {picker && hasChoice(picker.models) && (
+            <button className={`mpill${menu === "model" ? " on" : ""}`} aria-label={`Model: ${choiceLabel(picker.models, picker.choice)}`} aria-haspopup="menu" aria-expanded={menu === "model"} onClick={() => setMenu(menu === "model" ? false : "model")}>
+              <span className="mpill-l">{choiceLabel(picker.models, picker.choice)}</span>
+              <Icon.down />
+            </button>
+          )}
+        </div>
+        {showStop ? (
+          <button className="send stop" aria-label="Stop" title="Stop" onClick={onStop}>
+            <Icon.stop />
+          </button>
+        ) : (
+          <button className="send" aria-label="Send" disabled={!canSend} onClick={onSend}>
+            <Icon.send />
+          </button>
+        )}
       </div>
-      {menu && (
+      {menu === "model" && picker && (
+        <ModelMenu
+          models={picker.models}
+          choice={picker.choice}
+          onChoose={(choice) => {
+            picker.onChoose(choice);
+            setMenu(false);
+            input.current?.focus();
+          }}
+        />
+      )}
+      {menu === "add" && (
         <div className="menu up" role="menu">
           <button className="mi" role="menuitem" onClick={takeScreenshot}><Icon.camera />Screenshot this page</button>
           <button className="mi" role="menuitem" onClick={choosePhoto}><Icon.photo />Choose a photo</button>

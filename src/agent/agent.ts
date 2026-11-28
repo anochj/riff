@@ -10,7 +10,7 @@ import { call } from "../shared/rpc.ts";
 import { matchesUrl, type TweakManifest } from "../shared/manifest.ts";
 import { gate } from "./gate.ts";
 import { systemPrompt, type JobKind } from "./prompt/index.ts";
-import { createTools, type PlanItem, type ToolContext } from "./tools.ts";
+import { createTools, type AskExtra, type PlanItem, type ToolContext } from "./tools.ts";
 import { draftFiles, draftHash, type Vfs } from "./vfs.ts";
 import type { WebSearch } from "./web-search.ts";
 
@@ -56,7 +56,7 @@ export interface RiffJob {
   onEvent(event: AgentEvent): void;
   onPlan(plan: PlanItem[]): void;
   /** Ask the person (build and refine jobs only; repairs run unattended). */
-  ask?(question: string, options: string[], extra?: { origins?: string[] }): Promise<string>;
+  ask?(question: string, options: string[], extra?: AskExtra): Promise<string>;
 }
 
 export function createRiffAgent(job: RiffJob): Agent {
@@ -68,7 +68,7 @@ export function createRiffAgent(job: RiffJob): Agent {
   const budget = job.kind === "repair" ? BUDGET : PROJECT_BUDGET;
   const exhausted = () => turns >= budget.maxTurns || toolCalls >= budget.maxToolCalls || Date.now() - started - waitedMs >= budget.maxWallMs;
   const ask = job.ask
-    ? async (question: string, options: string[], extra?: { origins?: string[] }) => {
+    ? async (question: string, options: string[], extra?: AskExtra) => {
         const t0 = Date.now();
         try {
           return await job.ask!(question, options, extra);

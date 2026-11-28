@@ -99,7 +99,7 @@ function rank(variant: string): number {
   return i === -1 ? VARIANT_ORDER.length : i;
 }
 
-const NON_CHAT = /(embedding|tts|whisper|transcribe|audio|realtime|image|dall-e|moderation|search|computer-use|babbage|davinci)/i;
+export const NON_CHAT = /(embedding|tts|whisper|transcribe|audio|realtime|image|dall-e|moderation|search|computer-use|babbage|davinci)/i;
 
 /** First chat-capable model in listing order (already sorted by priority); used only for the smoke test. */
 export function pickChatModel(models: ListedModel[]): ListedModel | undefined {

@@ -72,7 +72,7 @@ export interface ToolContext {
   search?: WebSearch;
   /** Ask the person a question and wait for the answer (absent in jobs nobody watches). */
   /** `origins`: Chrome site access the panel requests when the person picks "Allow". */
-  ask?(question: string, options: string[], extra?: { origins?: string[] }): Promise<string>;
+  ask?(question: string, options: string[], extra?: AskExtra): Promise<string>;
 }
 
 /** Parse the draft manifest from the VFS (page probes need its anchors and capabilities). */
@@ -110,6 +110,23 @@ const obj = (properties: Record<string, Schema>, required: string[] = []): Schem
 });
 const str = (description: string): Schema => ({ type: "string", description });
 
+/** What else a question can carry: Chrome sites to grant on "Allow", and a line under each option. */
+export interface AskExtra {
+  origins?: string[];
+  details?: string[];
+}
+
+/** The ask tool's options, as strings or { label, detail }: trimmed, deduplicated, at most 5. */
+export function askOptions(raw: unknown): { label: string; detail?: string }[] {
+  const out: { label: string; detail?: string }[] = [];
+  for (const o of Array.isArray(raw) ? raw : []) {
+    const label = String(typeof o === "object" && o ? (o as { label?: unknown }).label ?? "" : o).trim().slice(0, 80);
+    const detail = typeof o === "object" && o ? String((o as { detail?: unknown }).detail ?? "").trim().slice(0, 160) : "";
+    if (label && !out.some((x) => x.label === label)) out.push(detail ? { label, detail } : { label });
+  }
+  return out.slice(0, 5);
+}
+
 export function createTools(ctx: ToolContext): AgentTool<any>[] {
   let opened: Promise<unknown> | undefined;
   /** Open the job's test tab once, at the page the job started from. */
@@ -123,16 +140,22 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
           name: "ask",
           label: "Ask the person",
           description:
-            "Ask the person ONE short question when their request could mean very different things and guessing wrong would waste their time. Offer 2 or 3 short answers, the one you recommend first. Waits for their reply. Use at most once per job.",
+            "Ask the person a question and wait for their reply. Use it whenever you want the person to choose: between readings of an ambiguous request, or between ideas or directions you came up with (\"give me ideas\" means: offer the ideas here, as options). Each option is a short label (2–5 words) with an optional one-line detail; put the one you recommend first. 2–5 options. Never list choices in a plain message instead.",
           parameters: obj(
             {
               question: str("One short, plain question, no jargon"),
-              options: { type: "array", items: { type: "string" }, description: "2 or 3 short answers, recommended first" },
+              options: {
+                type: "array",
+                description: "2–5 answers, recommended first",
+                items: obj({ label: str("The answer itself, 2–5 words"), detail: str("Optional: one short line on what it means or looks like") }, ["label"]),
+              },
             },
             ["question", "options"],
           ),
-          async execute(_id, { question, options }: { question: string; options: string[] }) {
-            const answer = await ctx.ask!(String(question).slice(0, 300), (Array.isArray(options) ? options : []).map(String).slice(0, 3));
+          async execute(_id, { question, options }: { question: string; options: unknown[] }) {
+            const list = askOptions(options);
+            const details = list.map((o) => o.detail ?? "");
+            const answer = await ctx.ask!(String(question).slice(0, 300), list.map((o) => o.label), details.some(Boolean) ? { details } : undefined);
             return text(answer);
           },
         },

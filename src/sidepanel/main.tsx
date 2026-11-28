@@ -5,7 +5,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { PlanItem, TrailStep, TweakRecord } from "../shared/db.ts";
-import { cleanPlan, extendTrail, noteOf, TOOL_LABELS } from "../shared/labels.ts";
+import { cleanAsk, cleanPlan, extendTrail, noteOf, TOOL_LABELS, type JobAsk } from "../shared/labels.ts";
+import type { ListedModel } from "../auth/openai.ts";
+import { AUTO, choiceAvailable, MODEL_KEY } from "../shared/model-choice.ts";
 import { call } from "../shared/rpc.ts";
 import { activeSite, FAVICONS_KEY, siteKey, type Site } from "./data.ts";
 import { Onboarding, Settings, Tabbed, Thread, Versions } from "./screens.tsx";
@@ -23,7 +25,7 @@ export interface LiveJob {
   /** Riff's latest progress note in its own words; the headline once it has said something. */
   note?: string;
   plan?: PlanItem[];
-  ask?: { question: string; options: string[]; origins?: string[] };
+  ask?: JobAsk;
 }
 
 export type RepairState = { state: "idle" | "waiting" | "queued" | "running" | "failed"; message?: string };
@@ -44,6 +46,10 @@ export interface Riff {
   showSteps: boolean;
   /** Personalised ideas on the New tab (sends the page's title and outline to the cheap model). */
   ideas: boolean;
+  /** Models on the person's plan (live listing, by priority); empty until it loads. */
+  models: ListedModel[];
+  /** "auto" or the id of the model they picked. */
+  model: string;
   refresh: number;
   /** Icons seen for sites with tweaks, by site (no www). */
   favicons: Record<string, string>;
@@ -55,6 +61,7 @@ export interface Riff {
   error(message: string): void;
   setShowSteps(on: boolean): void;
   setIdeas(on: boolean): void;
+  setModel(choice: string): void;
 }
 
 type Status = "loading" | "needs-user-scripts" | "signed-out" | "ready";
@@ -82,10 +89,14 @@ interface JobEvent {
   plan?: unknown;
   question?: string;
   options?: string[];
+  /** A line under each option, when Riff offers ideas rather than plain answers. */
+  details?: string[];
   /** Chrome site access to request if the person allows (request_capability for extra sites). */
   origins?: string[];
   tweakId?: string;
   jobKind?: string;
+  /** The job ended on Riff's reply rather than a change. */
+  replied?: boolean;
 }
 
 function App() {
@@ -99,6 +110,8 @@ function App() {
   const [justFinished, setJustFinished] = useState<Riff["justFinished"]>();
   const [showSteps, setShowStepsState] = useState(false);
   const [ideas, setIdeasState] = useState(true);
+  const [models, setModels] = useState<ListedModel[]>([]);
+  const [model, setModelState] = useState(AUTO);
   const [refresh, setRefresh] = useState(0);
   const [toast, setToast] = useState<Toast>();
   const [favicons, setFavicons] = useState<Record<string, string>>({});
@@ -165,13 +178,16 @@ function App() {
 
   useEffect(() => {
     void checkStatus();
-    void chrome.storage.local.get([STEPS_KEY, FAVICONS_KEY, IDEAS_KEY]).then((r) => {
+    void chrome.storage.local.get([STEPS_KEY, FAVICONS_KEY, IDEAS_KEY, MODEL_KEY]).then((r) => {
       setShowStepsState(Boolean(r[STEPS_KEY]));
+      if (typeof r[MODEL_KEY] === "string") setModelState(r[MODEL_KEY]);
       setIdeasState(r[IDEAS_KEY] !== false);
       setFavicons((r[FAVICONS_KEY] ?? {}) as Record<string, string>);
     });
     const onStorage = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-      if (area === "local" && changes[FAVICONS_KEY]) setFavicons((changes[FAVICONS_KEY].newValue ?? {}) as Record<string, string>);
+      if (area !== "local") return;
+      if (changes[FAVICONS_KEY]) setFavicons((changes[FAVICONS_KEY].newValue ?? {}) as Record<string, string>);
+      if (changes[MODEL_KEY]) setModelState((changes[MODEL_KEY].newValue as string | undefined) ?? AUTO);
     };
     chrome.storage.onChanged.addListener(onStorage);
     const onAuth = (m: { type?: string }) => {
@@ -183,6 +199,20 @@ function App() {
       chrome.storage.onChanged.removeListener(onStorage);
     };
   }, [checkStatus]);
+
+  // The plan's models, for the picker. Signed out, there's nothing to list.
+  useEffect(() => {
+    if (status !== "ready") return;
+    void call("models.list", {}).then((r) => setModels(r.models), () => {});
+  }, [status]);
+
+  // A model picked earlier that's no longer on the plan quietly goes back to Auto.
+  useEffect(() => {
+    if (models.length && !choiceAvailable(models, model)) {
+      setModelState(AUTO);
+      void chrome.storage.local.remove(MODEL_KEY);
+    }
+  }, [models, model]);
 
   useEffect(() => {
     if (status !== "ready") return;
@@ -205,7 +235,8 @@ function App() {
         if (m.status === "done" || m.status === "failed") {
           if (cur?.id === m.jobId) {
             setLive(undefined);
-            if (cur.kind !== "repair") setJustFinished({ tweakId: cur.tweakId, kind: cur.kind, ok: m.status === "done" });
+            // A reply (ideas, an answer) installs nothing, so there's nothing to keep or undo.
+            if (cur.kind !== "repair") setJustFinished({ tweakId: cur.tweakId, kind: cur.kind, ok: m.status === "done" && !m.replied });
           }
           void reload();
           setRefresh((n) => n + 1);
@@ -214,7 +245,7 @@ function App() {
       }
       if (!cur || cur.id !== m.jobId) return;
       if (m.kind === "ask" && m.question) {
-        setLive({ ...cur, ask: { question: m.question, options: (m.options ?? []).slice(0, 3), ...(m.origins?.length ? { origins: m.origins.map(String) } : {}) }, now: "Waiting for you" });
+        setLive({ ...cur, ask: cleanAsk(m), now: "Waiting for you" });
         return;
       }
       if (m.kind === "plan") {
@@ -248,6 +279,8 @@ function App() {
     justFinished,
     showSteps,
     ideas,
+    models,
+    model,
     refresh,
     favicons,
     go: (s) => {
@@ -271,6 +304,10 @@ function App() {
     setIdeas: (on) => {
       setIdeasState(on);
       void chrome.storage.local.set({ [IDEAS_KEY]: on });
+    },
+    setModel: (choice) => {
+      setModelState(choice);
+      void (choice === AUTO ? chrome.storage.local.remove(MODEL_KEY) : chrome.storage.local.set({ [MODEL_KEY]: choice }));
     },
   };
 

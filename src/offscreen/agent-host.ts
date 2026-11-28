@@ -6,13 +6,15 @@ import "./bg-host.ts";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
+import type { AskExtra } from "../agent/tools.ts";
 import { modelFromListing } from "../agent/models.ts";
 import { PACKAGE_DOCS, SKILL_DOCS } from "../agent/prompt/index.ts";
 import { memoryVfs } from "../agent/vfs.ts";
-import { pickChatModel, type ListedModel } from "../auth/openai.ts";
+import type { ListedModel } from "../auth/openai.ts";
 import type { StartJob } from "../background/jobs.ts";
 import { classifyFailure, USAGE_LIMIT_RE } from "../background/repair-policy.ts";
 import { Store } from "../shared/db.ts";
+import { resolveChoice } from "../shared/model-choice.ts";
 import { call } from "../shared/rpc.ts";
 import { agentSelfTest } from "./agent-self-test.ts";
 import { runTests } from "./harness-host.ts";
@@ -30,23 +32,23 @@ async function loadDocs(): Promise<Record<string, string>> {
   return Object.fromEntries(entries);
 }
 
-/** The top usable model from the live listing (sorted by priority); never hard-coded. */
-async function resolveListing(): Promise<ListedModel> {
+/** The person's pick from the live listing, else Auto (the newest Sol); never hard-coded. */
+async function resolveListing(choice?: string): Promise<ListedModel> {
   const { models } = await call("models.list", {});
-  const entry = pickChatModel(models);
+  const entry = resolveChoice(models, choice);
   if (!entry) throw new Error("no usable chat model for this ChatGPT account");
   return entry;
 }
 
-async function resolveModel(): Promise<Model<Api>> {
-  return modelFromListing(await resolveListing());
+async function resolveModel(choice?: string): Promise<Model<Api>> {
+  return modelFromListing(await resolveListing(choice));
 }
 
 // Spike S2 diagnostics, requested by the service worker.
 chrome.runtime.onMessage.addListener((message: { type?: string }, _sender, sendResponse) => {
   if (message?.type !== "riff.agentSelfTest") return false;
   resolveListing()
-    .then(agentSelfTest)
+    .then((entry) => agentSelfTest(entry))
     .then(
       (steps) => sendResponse({ ok: true, steps }),
       (err: unknown) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }),
@@ -87,17 +89,26 @@ function relay(jobId: string, event: AgentEvent): void {
   }
 }
 
+/** The text of a finished assistant message, or "" for anything else. */
+function finalText(m: unknown): string {
+  const a = m as AssistantMessage | undefined;
+  if (a?.role !== "assistant" || a.stopReason === "error" || a.stopReason === "aborted") return "";
+  return a.content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join(" ").trim();
+}
+
 /** Show the person Riff's question and wait for the reply (or a note, which counts as one). */
 /** Questions are asked one at a time (Codex review: two at once lost the first answer slot). */
 let askQueue: Promise<unknown> = Promise.resolve();
 
-function askPerson(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[], origins?: string[]): Promise<string> {
-  const run = askQueue.then(() => askOne(slot, jobId, question, options, origins));
+function askPerson(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[], extra?: AskExtra): Promise<string> {
+  const run = askQueue.then(() => askOne(slot, jobId, question, options, extra));
   askQueue = run.catch(() => {});
   return run;
 }
 
-function askOne(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[], origins?: string[]): Promise<string> {
+function askOne(slot: NonNullable<typeof current>, jobId: string, question: string, options: string[], extra?: AskExtra): Promise<string> {
+  const origins = extra?.origins;
+  const details = extra?.details?.some(Boolean) ? extra.details : undefined;
   return new Promise((resolve) => {
     const timer = setTimeout(() => settle("The person didn't answer within 10 minutes. Use your best judgment, and say which you chose."), ASK_TIMEOUT_MS);
     function settle(text: string) {
@@ -107,7 +118,7 @@ function askOne(slot: NonNullable<typeof current>, jobId: string, question: stri
     }
     const reply = (text: string) => settle(`The person answered: ${text}`);
     slot.answer = reply;
-    send(jobId, { kind: "ask", question, options, ...(origins?.length ? { origins } : {}) });
+    send(jobId, { kind: "ask", question, options, ...(origins?.length ? { origins } : {}), ...(details ? { details } : {}) });
   });
 }
 
@@ -125,7 +136,7 @@ async function runJob(job: StartJob): Promise<void> {
     tweakDir: job.tweakDir,
     originalManifest: job.originalManifest,
     originalTests: job.originalTests,
-    model: await resolveModel(),
+    model: await resolveModel(job.model),
     vfs,
     passedDraftHash: () => passed,
     setPassedDraftHash: (hash) => (passed = hash),
@@ -145,7 +156,7 @@ async function runJob(job: StartJob): Promise<void> {
     },
     onPlan: (plan) => send(job.id, { kind: "plan", plan }),
     // Repairs run with nobody watching, so they never ask.
-    ask: job.kind === "repair" ? undefined : (question, options, extra) => askPerson(slot, job.id, question, options, extra?.origins),
+    ask: job.kind === "repair" ? undefined : (question, options, extra) => askPerson(slot, job.id, question, options, extra),
   });
   slot.agent = agent;
   try {
@@ -170,8 +181,11 @@ async function runJob(job: StartJob): Promise<void> {
     // Installed means live, even if a later turn (the wrap-up) failed.
     const ok = installed;
     const summary = installed ? lastText || "done" : error ? `stopped: ${error}` : lastText || "finished without installing a tweak";
+    // A build or refine that ends on Riff's own words, with nothing installed and nothing broken, is a
+    // reply (ideas, an explanation, a question back): the conversation goes on, nothing failed.
+    const replied = !ok && !error && !slot.aborted && job.kind !== "repair" && Boolean(finalText(agent.state.messages.at(-1)));
     // A usage limit matters even after a successful install: the queue must pause (Codex review).
-    const cause = classifyFailure(error, ok ? false : lockHit);
+    const cause = replied ? "reply" : classifyFailure(error, ok ? false : lockHit);
     await chrome.runtime.sendMessage({ type: "riff.jobDone", jobId: job.id, ok, summary, cause: ok && cause !== "usage-limit" ? undefined : cause });
   } finally {
     // `current` is released by the start handler.

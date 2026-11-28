@@ -17,8 +17,9 @@ export const RESTART_DELAY_MS = 5 * 60 * 1000;
  * - interrupted: the service worker or browser restarted mid-job.
  * - busy: the agent host was running another job.
  * - lock: the fix needed more than the capability lock allows (SPEC §11.3).
+ * - reply: a build or refine ended on Riff's words (ideas, an answer), not a failure.
  */
-export type JobCause = "usage-limit" | "interrupted" | "busy" | "lock";
+export type JobCause = "usage-limit" | "interrupted" | "busy" | "lock" | "reply";
 const NOT_COUNTED = new Set<JobCause | undefined>(["usage-limit", "interrupted", "busy"]);
 
 /** Sign in with ChatGPT's plan limits (`subscription_sharing_usage_limit_exceeded` and the workplace variant). */

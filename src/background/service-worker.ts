@@ -104,7 +104,7 @@ chrome.runtime.onStartup.addListener(() => void recoverAfterRestart().then(() =>
 void kickRepairs().then(updateBadge).catch((err) => console.warn("[riff] repair start-up failed", err));
 
 // The agent host reports a finished job.
-const CAUSES = new Set<string>(["usage-limit", "interrupted", "busy", "lock"]);
+const CAUSES = new Set<string>(["usage-limit", "interrupted", "busy", "lock", "reply"]);
 chrome.runtime.onMessage.addListener((message: { type?: string; jobId?: string; ok?: boolean; summary?: string; cause?: string }, sender) => {
   if (message?.type !== "riff.jobDone" || sender.id !== chrome.runtime.id || !sender.url?.endsWith(OFFSCREEN_URL)) return false;
   const cause = CAUSES.has(String(message.cause)) ? (message.cause as JobCause) : undefined;

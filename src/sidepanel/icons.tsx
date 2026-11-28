@@ -30,8 +30,17 @@ export const Icon = {
       <circle cx="18.5" cy="12" r="1.4" />
     </svg>
   ),
+  out: () => <Svg size={16} width={2}><path d="M9 6h9v9M18 6 6 18" /></Svg>,
+  forward: () => <Svg size={16} width={2}><path d="m9 6 6 6-6 6" /></Svg>,
+  down: () => <Svg size={12} width={2.2}><path d="m6 9 6 6 6-6" /></Svg>,
+  check: () => <Svg size={16} width={2.2}><path d="m5 12.5 4.5 4.5L19 7.5" /></Svg>,
   plus: () => <Svg><path d="M12 5v14M5 12h14" /></Svg>,
   send: () => <Svg size={16} width={2.4}><path d="M12 19V5M6 11l6-6 6 6" /></Svg>,
+  stop: () => (
+    <svg width={12} height={12} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+      <rect x="1" y="1" width="10" height="10" rx="2.5" />
+    </svg>
+  ),
   close: () => <Svg size={12} width={2}><path d="M6 6l12 12M18 6 6 18" /></Svg>,
   camera: () => (
     <Svg size={18}>

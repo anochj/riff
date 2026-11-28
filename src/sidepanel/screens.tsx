@@ -1,12 +1,14 @@
-/** The panel's screens. Layout grid: text sits 24px from the edges; surfaces at 12px with 12px padding. */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+/** The panel's screens. Layout: surfaces sit 16px from the panel edges with 16px inside; see sidepanel.css. */
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { MessageRecord, TrashRecord, TweakRecord } from "../shared/db.ts";
 import { TOOL_LABELS, versionReason } from "../shared/labels.ts";
+import { hasChoice, modelOptions } from "../shared/model-choice.ts";
 import { call } from "../shared/rpc.ts";
 import { Composer } from "./composer.tsx";
 import { dayLabel, downloadJson, faviconUrl, firstAsk, plainError, siteKey, siteOfTweak, slug, toJobAttachments, type DraftAttachment } from "./data.ts";
 import { Icon } from "./icons.tsx";
 import { Mark, MiniKoi, Pond } from "./koi.tsx";
+import { Markdown, plainText } from "./markdown.tsx";
 import { TweakAbout } from "./tweak-about.tsx";
 import type { LiveJob, RepairState, Riff } from "./main.tsx";
 
@@ -74,31 +76,16 @@ async function deleteTweak(riff: Riff, t: TweakRecord) {
 // ── The two tabs: one top bar, two panes that slide across ───────────────────
 
 export function Tabbed({ riff, tab }: { riff: Riff; tab: "new" | "tweaks" }) {
-  const nav = useRef<HTMLDivElement>(null);
-  const [bar, setBar] = useState<number>();
-
-  // The underline slides to the active tab; re-measure once the font has loaded.
-  useLayoutEffect(() => {
-    const measure = () => {
-      const el = nav.current?.querySelector<HTMLElement>(".nav-b.on");
-      if (el) setBar(el.offsetLeft + el.offsetWidth / 2 - 8);
-    };
-    measure();
-    void document.fonts?.ready.then(measure);
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [tab]);
-
   return (
     <div className="screen">
       <Pond dim={tab !== "new"} />
       <TopBar
         left={<span className="slot"><Mark /></span>}
         mid={
-          <div className="nav" role="tablist" aria-label="Riff" ref={nav}>
-            <button className={`nav-b${tab === "new" ? " on" : ""}`} role="tab" aria-selected={tab === "new"} onClick={() => riff.go({ name: "new" })}>New</button>
-            <button className={`nav-b${tab === "tweaks" ? " on" : ""}`} role="tab" aria-selected={tab === "tweaks"} onClick={() => riff.go({ name: "tweaks" })}>Your tweaks</button>
-            <span className="nav-bar" style={{ transform: `translateX(${bar ?? 0}px)`, opacity: bar === undefined ? 0 : 1 }} aria-hidden="true" />
+          <div className={`seg${tab === "tweaks" ? " second" : ""}`} role="tablist" aria-label="Riff">
+            <span className="seg-thumb" aria-hidden="true" />
+            <button className={`seg-b${tab === "new" ? " on" : ""}`} role="tab" aria-selected={tab === "new"} onClick={() => riff.go({ name: "new" })}>New</button>
+            <button className={`seg-b${tab === "tweaks" ? " on" : ""}`} role="tab" aria-selected={tab === "tweaks"} onClick={() => riff.go({ name: "tweaks" })}>Your tweaks</button>
           </div>
         }
         right={<button className="ibtn" aria-label="Settings" onClick={() => riff.go({ name: "settings" })}><Icon.settings /></button>}
@@ -198,11 +185,11 @@ function NewPane({ riff, active }: { riff: Riff; active: boolean }) {
       </div>
       <div className="bottom">
         {riff.live && (
-          <div className="running calm">
+          <button className={`running calm${riff.live.ask ? " wait" : ""}`} onClick={() => riff.go({ name: "thread", id: riff.live!.tweakId, back: "new" })}>
             <MiniKoi paused={Boolean(riff.live.ask)} />
             <span className="t">{riff.live.ask ? "Riff has a question" : riff.live.kind === "repair" ? "Fixing a tweak" : `Working on \u201c${running?.manifest.name ?? "your change"}\u201d`}</span>
-            <button className="link koi" onClick={() => riff.go({ name: "thread", id: riff.live!.tweakId, back: "new" })}>Open</button>
-          </div>
+            <Icon.forward />
+          </button>
         )}
         {need && !riff.live && (
           <button className={`needs calm${riff.repairs[need.id]?.state === "failed" ? " rose" : ""}`} onClick={() => riff.go({ name: "thread", id: need.id, back: "new" })}>
@@ -228,6 +215,7 @@ function NewPane({ riff, active }: { riff: Riff; active: boolean }) {
           site={riff.site}
           onError={riff.error}
           autoFocus={active}
+          picker={{ models: riff.models, choice: riff.model, onChoose: riff.setModel }}
         />
       </div>
     </>
@@ -258,14 +246,16 @@ function TweaksPane({ riff }: { riff: Riff }) {
             {riff.siteTweaks.length > 0 && <span className="count">{on} of {riff.siteTweaks.length} on</span>}
           </div>
           {riff.siteTweaks.length === 0 && (
-            <p className="soft empty">
-              Nothing here yet. <button className="link koi" onClick={() => riff.go({ name: "new" })}>Ask for your first change</button>
-            </p>
+            <div className="group">
+              <button className="row act" onClick={() => riff.go({ name: "new" })}>Ask for your first change</button>
+            </div>
           )}
+          {riff.siteTweaks.length > 0 && (
+          <div className="group">
           {riff.siteTweaks.map((t) => {
             const note = noteFor(t, riff.repairs, riff.live);
             return (
-              <div key={t.id} className={`tw${t.enabled ? "" : " off"}`}>
+              <div key={t.id} className={`row tw${t.enabled ? "" : " off"}`}>
                 <button className="tw-main" onClick={() => riff.go({ name: "thread", id: t.id, back: "tweaks" })} aria-label={`Open ${t.manifest.name}`}>
                   <span className="tw-name">{t.manifest.name}</span>
                   {note ? <span className={`tw-note ${note.tone}`}>{note.text}</span> : <span className="tw-desc">{firstAsk(t)}</span>}
@@ -277,26 +267,32 @@ function TweaksPane({ riff }: { riff: Riff }) {
               </div>
             );
           })}
+          </div>
+          )}
         </>
       )}
-      {!site && <p className="soft empty">Open a website to see and change its tweaks.</p>}
+      {!site && <p className="foot-note">Open a website to see and change its tweaks.</p>}
       {groups.length > 0 && (
         <>
-          <button className="others-b" aria-expanded={othersOpen} onClick={() => setOthersOpen(!othersOpen)}>
-            Other sites <span className="count">{others.length} {others.length === 1 ? "tweak" : "tweaks"}</span>
-            <Icon.chevron open={othersOpen} />
-          </button>
+          <div className="group spaced">
+            <button className="row others-b" aria-expanded={othersOpen} onClick={() => setOthersOpen(!othersOpen)}>
+              <span className="grow">Other sites</span>
+              <span className="count">{others.length} {others.length === 1 ? "tweak" : "tweaks"}</span>
+              <Icon.chevron open={othersOpen} />
+            </button>
+          </div>
           <div className={`others${othersOpen ? " open" : ""}`} inert={!othersOpen}>
             <div className="others-inner">
-              <p className="soft">Open a site to change its tweaks. You can delete them from here.</p>
+              <p className="foot-note">Open a site to change its tweaks. You can delete them from here.</p>
               {groups.map(([host, list]) => (
                 <div className="og" key={host}>
                   <div className="og-h">
                     <Favicon host={host} pageUrl={`https://${host}/`} known={riff.favicons[host]} small />
                     {host}
                   </div>
+                  <div className="group">
                   {list.map((t) => (
-                    <div className="og-t" key={t.id}>
+                    <div className="row og-t" key={t.id}>
                       <span className="og-name">
                         {t.manifest.name}
                         {!t.enabled && <span className="n"> · off</span>}
@@ -307,6 +303,7 @@ function TweaksPane({ riff }: { riff: Riff }) {
                       </button>
                     </div>
                   ))}
+                  </div>
                 </div>
               ))}
             </div>
@@ -342,7 +339,7 @@ function Work({ m, open: openByDefault }: { m: MessageRecord; open: boolean }) {
       <button className="quiet" aria-expanded={open} onClick={() => setOpen(!open)}>{title}<Icon.chevron open={open} /></button>
       {open && (
         <ol className="steps">
-          {steps.map((s, i) => <li className="step" key={i}>{s.label}{s.detail && <code>{s.detail}</code>}</li>)}
+          {steps.map((s, i) => <li className="step" key={i}>{plainText(s.label)}{s.detail && <code>{s.detail}</code>}</li>)}
         </ol>
       )}
     </div>
@@ -357,6 +354,7 @@ const clock = (from: number, now: number) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
 
+/** Riff at work: its words, its plan and Details, all on the text line. The koi swims beside the clock. */
 function Live({ riff, job }: { riff: Riff; job: LiveJob }) {
   const [open, setOpen] = useState(riff.showSteps);
   const [now, setNow] = useState(Date.now());
@@ -364,23 +362,18 @@ function Live({ riff, job }: { riff: Riff; job: LiveJob }) {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
-  const stop = async () => {
-    try {
-      await call("jobs.cancel", { jobId: job.id });
-    } catch (e) {
-      riff.error(plainError(e));
-    }
-  };
   // Riff's own words lead once it has said something; the current tool label sits underneath.
   const fallback = job.kind === "repair" ? "Fixing it after a site change" : job.now;
-  const headline = job.ask ? job.now : (job.note ?? fallback);
+  const headline = job.ask ? job.now : job.note ? plainText(job.note) : fallback;
   const doing = !job.ask && job.note && TOOL_NOW.has(job.now) ? `${job.now}…` : undefined;
   return (
     <div className="live" aria-live="polite">
       <div className="live-top">
-        <MiniKoi paused={Boolean(job.ask)} />
         <span className={`live-now${job.ask ? " wait" : ""}`}>{headline}</span>
-        <span className="clock">{clock(job.startedAt, now)}</span>
+        <span className="live-meta">
+          <MiniKoi paused={Boolean(job.ask)} />
+          <span className="clock">{clock(job.startedAt, now)}</span>
+        </span>
       </div>
       {job.plan && job.plan.length > 0 && (
         <ol className="plan" aria-label="Plan">
@@ -393,29 +386,41 @@ function Live({ riff, job }: { riff: Riff; job: LiveJob }) {
           ))}
         </ol>
       )}
-      <div className="live-sub">
-        {doing && <span className="live-doing">{doing}</span>}
-        {job.trail.length > 0 && <button className="quiet" aria-expanded={open} onClick={() => setOpen(!open)}>Details<Icon.chevron open={open} /></button>}
-        {job.kind !== "repair" && <button className="quiet" onClick={() => void stop()}>Stop</button>}
-      </div>
+      {(doing || job.trail.length > 0) && (
+        <div className="live-sub">
+          {doing && <span className="live-doing">{doing}</span>}
+          {job.trail.length > 0 && <button className="quiet" aria-expanded={open} onClick={() => setOpen(!open)}>Details<Icon.chevron open={open} /></button>}
+        </div>
+      )}
       {open && job.trail.length > 0 && (
         <ol className="steps">
-          {job.trail.map((s, i) => <li className="step" key={i}>{s.label}</li>)}
+          {job.trail.map((s, i) => <li className="step" key={i}>{plainText(s.label)}</li>)}
         </ol>
       )}
     </div>
   );
 }
 
+/** Answers that read as ideas (a line under each, many, or long) get a list; short ones stay buttons. */
+const isRich = (ask: NonNullable<LiveJob["ask"]>) => Boolean(ask.details?.some(Boolean)) || ask.options.length > 3 || ask.options.some((o) => o.length > 24);
+
 function Ask({ riff, job }: { riff: Riff; job: LiveJob }) {
-  const answer = async (text: string) => {
+  const ask = job.ask!;
+  const [chosen, setChosen] = useState<string>();
+  const list = useRef<HTMLDivElement>(null);
+  const answer = async (picked: string) => {
+    if (chosen) return;
+    setChosen(picked);
+    let text = picked;
     // "Allow" on an approval that needs Chrome site access (extra-site parts): request it here, in
     // the click, because Chrome only grants host access from a user gesture in an extension page.
-    const origins = job.ask?.origins ?? [];
+    const origins = ask.origins ?? [];
     if (origins.length && /^allow/i.test(text)) {
       const granted = await chrome.permissions.request({ origins }).catch(() => false);
       if (!granted) text = "Don't allow (Chrome's site access was declined)";
     }
+    // A beat to show the choice landed, then the card gives way to the conversation.
+    await new Promise((r) => setTimeout(r, 180));
     riff.setLive({ ...job, ask: undefined, now: "Thinking" });
     try {
       await call("jobs.answer", { jobId: job.id, text });
@@ -423,14 +428,43 @@ function Ask({ riff, job }: { riff: Riff; job: LiveJob }) {
       riff.error(plainError(e));
     }
   };
+  // Up and down move between choices, like a list.
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const rows = [...(list.current?.querySelectorAll<HTMLButtonElement>(".choice") ?? [])];
+    const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+    if (at < 0) return;
+    e.preventDefault();
+    rows[(at + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length]?.focus();
+  };
+  const rich = isRich(ask);
   return (
-    <div className="ask" role="group" aria-label="Riff has a question">
+    <div className={`ask${chosen ? " chosen" : ""}`} role="group" aria-label="Riff has a question">
       <div className="ask-h"><Mark size={16} />Riff asks</div>
-      <p className="ask-q">{job.ask!.question}</p>
-      {job.ask!.options.length > 0 && (
-        <div className="ask-o">
-          {job.ask!.options.map((o, i) => (
-            <button key={o} className={`ask-b${i === 0 ? " main" : ""}`} onClick={() => void answer(o)}>{o}</button>
+      <Markdown className="ask-q" text={ask.question} />
+      {ask.options.length > 0 && rich && (
+        <div className="choices" ref={list} onKeyDown={onKey}>
+          {ask.options.map((o, i) => {
+            const detail = ask.details?.[i];
+            return (
+              <button key={o} className={`choice${chosen === o ? " on" : ""}`} disabled={Boolean(chosen) && chosen !== o} aria-pressed={chosen === o} onClick={() => void answer(o)}>
+                <span className="choice-text">
+                  <span className="choice-l">
+                    {o}
+                    {i === 0 && <span className="choice-rec">Suggested</span>}
+                  </span>
+                  {detail && <span className="choice-d">{detail}</span>}
+                </span>
+                <span className="choice-go">{chosen === o ? <Icon.check /> : <Icon.forward />}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {ask.options.length > 0 && !rich && (
+        <div className={`ask-o${ask.options.length === 2 ? " pair" : ""}`}>
+          {ask.options.map((o, i) => (
+            <button key={o} className={`ask-b${i === 0 ? " main" : ""}${chosen === o ? " on" : ""}`} disabled={Boolean(chosen) && chosen !== o} onClick={() => void answer(o)}>{o}</button>
           ))}
         </div>
       )}
@@ -504,6 +538,12 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
     })();
   };
 
+  // Repairs run on their own and finish on their own; only a change the person asked for can be stopped.
+  const stop =
+    live && live.kind !== "repair"
+      ? () => void call("jobs.cancel", { jobId: live.id }).catch((e: unknown) => riff.error(plainError(e)))
+      : undefined;
+
   const act = async (fn: () => Promise<unknown>) => {
     setMenu(false);
     try {
@@ -528,7 +568,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
       downloadJson(`${slug(name)}.riff.json`, bundle);
     });
 
-  const lastRiff = [...messages].reverse().find((m) => m.kind === "riff" || m.kind === "you");
+  const lastRiff = [...messages].reverse().find((m) => m.kind === "riff" || m.kind === "you" || m.kind === "answer");
   const showKeep = riff.justFinished?.tweakId === id && riff.justFinished.ok && lastRiff?.kind === "riff";
 
   const placeholder = live ? (live.ask ? "Or answer in your own words" : "Add a note or ask a question") : tweak ? "Ask for a change to this tweak" : "Send a message to finish this tweak";
@@ -552,6 +592,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
           <button className="mi" role="menuitem" onClick={() => { setMenu(false); setAbout(true); }}><Icon.settings />Settings and access</button>
           <button className="mi" role="menuitem" onClick={() => riff.go({ name: "versions", id, back })}><Icon.history />Earlier versions</button>
           <button className="mi" role="menuitem" onClick={() => void exportOne()}><Icon.download />Export</button>
+          <span className="mi-sep" role="separator" />
           <button className="mi rose" role="menuitem" onClick={() => void remove()}><Icon.trash />Delete</button>
         </div>
       )}
@@ -559,8 +600,8 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
         <div className="notice">
           This stopped working after a site change, and Riff couldn't fix it on its own.
           <div className="acts">
-            <button className="link koi" onClick={() => void act(() => call("repairs.retry", { id }))}>Try again</button>
-            {tweak.version > 1 && <button className="link" onClick={() => void act(() => call("repairs.undo", { id }))}>Go back to the version before</button>}
+            <button className="btn tint" onClick={() => void act(() => call("repairs.retry", { id }))}>Try again</button>
+            {tweak.version > 1 && <button className="btn" onClick={() => void act(() => call("repairs.undo", { id }))}>Go back to the version before</button>}
           </div>
         </div>
       )}
@@ -579,15 +620,22 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
                 <p>{m.text}</p>
               </div>
             );
-          else if (m.kind === "riff" || m.kind === "ask")
+          else if (m.kind === "ask")
+            item = (
+              <div className="asked">
+                <div className="ask-h"><Mark size={14} />Riff asked</div>
+                <Markdown className="said" text={m.text ?? ""} />
+              </div>
+            );
+          else if (m.kind === "riff")
             item = (
               <div>
-                <p className="said">{m.text}</p>
+                <Markdown className="said" text={m.text ?? ""} />
                 {m === lastRiff && showKeep && (
                   <div className="after">
-                    <button className="link koi" onClick={riff.clearFinished}>Keep it</button>
+                    <button className="btn tint" onClick={riff.clearFinished}>Keep it</button>
                     <button
-                      className="link"
+                      className="btn"
                       onClick={() =>
                         void act(async () => {
                           if (riff.justFinished?.kind === "refine") await call("tweaks.undo", { id });
@@ -602,7 +650,12 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
                 )}
               </div>
             );
-          else if (m.kind === "answer") item = <div className="answer">{m.text}</div>;
+          else if (m.kind === "answer")
+            item = (
+              <div className="mine">
+                <p>{m.text}</p>
+              </div>
+            );
           else if (m.kind === "work") item = <Work m={m} open={riff.showSteps} />;
           else if (m.kind === "event")
             item = (
@@ -624,7 +677,7 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
         {live?.ask && <Ask riff={riff} job={live} />}
       </div>
       <div className="dock">
-        <Composer value={draft} onChange={setDraft} attachments={atts} onAttachments={setAtts} onSend={send} placeholder={placeholder} site={riff.site} onError={riff.error} />
+        <Composer value={draft} onChange={setDraft} attachments={atts} onAttachments={setAtts} onSend={send} onStop={stop} placeholder={placeholder} site={riff.site} onError={riff.error} picker={{ models: riff.models, choice: riff.model, onChoose: riff.setModel }} />
       </div>
     </div>
   );
@@ -658,13 +711,19 @@ export function Versions({ riff, id, back }: { riff: Riff; id: string; back: "ne
         }
       />
       <div className="flow layer">
-        {versions.map((v) => (
-          <div className="ver" key={v.version}>
-            <div className="ver-when">{dayLabel(v.createdAt)}, {new Date(v.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</div>
-            <div className="ver-why">{versionReason(v.reason)}</div>
-            {v.current ? <span className="ver-cur">This is the one running now</span> : <button className="link koi small" onClick={() => void restore(v.version)}>Go back to this</button>}
+        {versions.length > 0 && (
+          <div className="group">
+            {versions.map((v) => (
+              <div className="row ver" key={v.version}>
+                <div className="grow">
+                  <div className="row-t">{versionReason(v.reason)}</div>
+                  <div className="row-s">{dayLabel(v.createdAt)}, {new Date(v.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</div>
+                </div>
+                {v.current ? <span className="row-v">Running now</span> : <button className="btn tint" onClick={() => void restore(v.version)}>Restore</button>}
+              </div>
+            ))}
           </div>
-        ))}
+        )}
       </div>
     </div>
   );
@@ -696,42 +755,84 @@ export function Settings({ riff, onSignedOut }: { riff: Riff; onSignedOut(): Pro
     <div className="screen">
       <TopBar left={<button className="ibtn" aria-label="Back" onClick={() => riff.go({ name: "new" })}><Icon.back /></button>} mid={<div className="ttl">Settings</div>} />
       <div className="flow layer">
-        <p className="lead">Signed in with ChatGPT</p>
-        <p className="soft">
-          Riff uses your ChatGPT plan. <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">See usage</a> or{" "}
-          <button className="link" onClick={() => void call("auth.signOut", {}).then(onSignedOut, (e: unknown) => riff.error(plainError(e)))}>sign out</button>.
-        </p>
-        <div className="gap" />
-        <div className="pref">
-          <div className="t">
-            <div className="pref-t">Show the steps Riff takes</div>
-            <p className="soft">For the curious. Hidden by default.</p>
+        <h2 className="sec-h">Account</h2>
+        <div className="group">
+          <div className="row">
+            <div className="grow">
+              <div className="row-t">Signed in with ChatGPT</div>
+              <div className="row-s">Riff uses your ChatGPT plan.</div>
+            </div>
           </div>
-          <Switch on={riff.showSteps} label="Show the steps Riff takes" onToggle={() => riff.setShowSteps(!riff.showSteps)} />
+          <a className="row act" href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">
+            <span className="grow">See usage</span>
+            <Icon.out />
+          </a>
+          <button className="row act rose" onClick={() => void call("auth.signOut", {}).then(onSignedOut, (e: unknown) => riff.error(plainError(e)))}>Sign out</button>
         </div>
-        <div className="pref">
-          <div className="t">
-            <div className="pref-t">Ideas for each site</div>
-            <p className="soft">Suggestions written for the page you're on. Sends its title and outline to ChatGPT.</p>
+
+        <h2 className="sec-h">Preferences</h2>
+        <div className="group">
+          <div className="row">
+            <div className="grow">
+              <div className="row-t">Show the steps Riff takes</div>
+              <div className="row-s">For the curious. Hidden by default.</div>
+            </div>
+            <Switch on={riff.showSteps} label="Show the steps Riff takes" onToggle={() => riff.setShowSteps(!riff.showSteps)} />
           </div>
-          <Switch on={riff.ideas} label="Ideas for each site" onToggle={() => riff.setIdeas(!riff.ideas)} />
+          <div className="row">
+            <div className="grow">
+              <div className="row-t">Ideas for each site</div>
+              <div className="row-s">Suggestions written for the page you're on. Sends its title and outline to ChatGPT.</div>
+            </div>
+            <Switch on={riff.ideas} label="Ideas for each site" onToggle={() => riff.setIdeas(!riff.ideas)} />
+          </div>
         </div>
-        <div className="gap" />
-        <button className="plain" onClick={() => void call("tweaks.export", {}).then(({ bundle }) => downloadJson("riff-tweaks.json", bundle), (e: unknown) => riff.error(plainError(e)))}>Export your tweaks</button>
-        <button className="plain" disabled={check.state === "run"} onClick={() => void runCheck()}>Run a health check</button>
-        {check.state === "run" && <div className="check"><MiniKoi />Checking…</div>}
-        {check.state === "ok" && <div className="check">Everything is working.</div>}
-        {check.state === "bad" && <div className="check rose">{check.text}</div>}
+
+        {hasChoice(riff.models) && (
+          <>
+            <h2 className="sec-h">Model</h2>
+            <div className="group" role="radiogroup" aria-label="Model">
+              {modelOptions(riff.models, riff.model).map((o) => (
+                <button key={o.id} className="row" role="radio" aria-checked={o.id === riff.model} onClick={() => riff.setModel(o.id)}>
+                  <div className="grow">
+                    <div className="row-t">
+                      {o.label}
+                      {o.recommended && <span className="row-rec">Recommended</span>}
+                    </div>
+                    {o.detail && <div className="row-s">{o.detail}</div>}
+                  </div>
+                  <span className="row-check">{o.id === riff.model && <Icon.check />}</span>
+                </button>
+              ))}
+            </div>
+            <p className="foot-note">Repairs always use Auto, so fixing your tweaks never spends extra limits.</p>
+          </>
+        )}
+
+        <h2 className="sec-h">Your data</h2>
+        <div className="group">
+          <button className="row act" onClick={() => void call("tweaks.export", {}).then(({ bundle }) => downloadJson("riff-tweaks.json", bundle), (e: unknown) => riff.error(plainError(e)))}>Export your tweaks</button>
+          <button className="row act" disabled={check.state === "run"} onClick={() => void runCheck()}>
+            <span className="grow">Run a health check</span>
+            {check.state === "run" && <MiniKoi />}
+          </button>
+        </div>
+        {check.state === "run" && <p className="foot-note">Checking…</p>}
+        {check.state === "ok" && <p className="foot-note">Everything is working.</p>}
+        {check.state === "bad" && <p className="foot-note rose">{check.text}</p>}
+
         {trash.length > 0 && (
           <>
-            <div className="gap" />
-            <p className="soft">Recently deleted. Kept for 7 days.</p>
-            {trash.map((t) => (
-              <div className="pref" key={t.id}>
-                <div className="t"><div className="pref-t">{t.manifest.name}</div></div>
-                <button className="link koi" onClick={() => void call("tweaks.undelete", { id: t.id }).then(async () => (loadTrash(), await riff.reload()), (e: unknown) => riff.error(plainError(e)))}>Restore</button>
-              </div>
-            ))}
+            <h2 className="sec-h">Recently deleted</h2>
+            <div className="group">
+              {trash.map((t) => (
+                <div className="row" key={t.id}>
+                  <span className="grow row-t">{t.manifest.name}</span>
+                  <button className="btn tint" onClick={() => void call("tweaks.undelete", { id: t.id }).then(async () => (loadTrash(), await riff.reload()), (e: unknown) => riff.error(plainError(e)))}>Restore</button>
+                </div>
+              ))}
+            </div>
+            <p className="foot-note">Kept for 7 days.</p>
           </>
         )}
         <p className="foot">Riff {chrome.runtime.getManifest().version} · Open source</p>
