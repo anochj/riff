@@ -78,7 +78,7 @@ export interface RpcMethods {
   "page.query": { params: { jobId: string; selectors: string[] }; result: { results: QueryResult[] } };
   "page.describeRef": { params: { jobId: string; ref: string }; result: { description: { name: string; nearbyText: string } | null } };
   "page.input": { params: { jobId: string; action: "click" | "type" | "press" | "hover"; ref?: string; text?: string }; result: {} };
-  "page.screenshot": { params: { jobId: string }; result: { data: string } };
+  "page.screenshot": { params: { jobId: string; ref?: string; region?: { x: number; y: number; width: number; height: number } }; result: { data: string; note: string } };
   "page.console": { params: { jobId: string; clear?: boolean }; result: { lines: string[] } };
   "page.navigate": { params: { jobId: string; url?: string }; result: {} };
   "page.probe": { params: { jobId: string; manifest: TweakManifest; code: string }; result: { result: unknown } };

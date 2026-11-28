@@ -716,6 +716,37 @@ export class TestTab {
     return r.data;
   }
 
+  /**
+   * The whole viewport, or a close-up of one element (ref) or rectangle (region, viewport CSS px),
+   * enlarged up to 4× so small text and icons stay readable after the model's image resize.
+   */
+  async zoomShot(opts: { ref?: string; region?: Rect } = {}): Promise<{ data: string; note: string }> {
+    if (opts.ref) await this.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: this.backendIdFor(opts.ref) }).catch(() => {});
+    const { cssVisualViewport: vp } = await this.send<{ cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number } }>("Page.getLayoutMetrics");
+    const viewport = { width: Math.round(vp.clientWidth), height: Math.round(vp.clientHeight) };
+    if (!opts.ref && !opts.region) {
+      return { data: await this.screenshot(), note: `Viewport ${viewport.width}×${viewport.height} CSS px. For a close-up, pass a ref, or a region in these coordinates.` };
+    }
+    let box: Rect;
+    let label: string;
+    if (opts.ref) {
+      const { quads } = await this.send<{ quads: number[][] }>("DOM.getContentQuads", { backendNodeId: this.backendIdFor(opts.ref) }).catch(() => ({ quads: [] as number[][] }));
+      const b = quadsBox(quads);
+      if (!b) throw new Error(`${opts.ref} is not visible on screen`);
+      box = b;
+      label = opts.ref;
+    } else {
+      box = opts.region!;
+      label = "the region";
+    }
+    const z = zoomClip(box, viewport, opts.ref ? 16 : 0);
+    if (!z) throw new Error(`${label} is outside the ${viewport.width}×${viewport.height} viewport`);
+    const clip = { x: z.clip.x + vp.pageX, y: z.clip.y + vp.pageY, width: z.clip.width, height: z.clip.height, scale: z.scale };
+    const r = await this.send<{ data: string }>("Page.captureScreenshot", { format: "png", clip }, 15_000);
+    const at = `x ${Math.round(z.clip.x)}, y ${Math.round(z.clip.y)}, ${Math.round(z.clip.width)}×${Math.round(z.clip.height)} CSS px`;
+    return { data: r.data, note: `Close-up of ${label} at ${z.scale}× (${at})${z.cropped ? ", cropped to the visible viewport" : ""}.` };
+  }
+
   private async failSafe(reason: string): Promise<void> {
     if (this.failSafeReason || this.closing) return;
     this.failSafeReason = reason;
@@ -771,4 +802,41 @@ export function isBlank(rgba: Uint8ClampedArray, tolerance = 8): boolean {
     if (Math.abs(rgba[i]! - r0) > tolerance || Math.abs(rgba[i + 1]! - g0) > tolerance || Math.abs(rgba[i + 2]! - b0) > tolerance) return false;
   }
   return true;
+}
+
+export type Rect = { x: number; y: number; width: number; height: number };
+
+/** Bounding box of CDP content quads (8 numbers each), or null when there are none. */
+export function quadsBox(quads: number[][]): Rect | null {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const q of quads) {
+    if (q.length < 8) continue;
+    for (let i = 0; i < 8; i += 2) xs.push(q[i]!), ys.push(q[i + 1]!);
+  }
+  if (!xs.length) return null;
+  const x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
+}
+
+const ZOOM_W = 1280;
+const ZOOM_H = 900;
+const MAX_ZOOM = 4;
+
+/**
+ * Pad a box, clamp it to the viewport, and pick an enlargement (1–4×, quarter steps) that fills
+ * about one full screenshot. Null when nothing of it is on screen.
+ */
+export function zoomClip(box: Rect, viewport: { width: number; height: number }, pad = 0): { clip: Rect; scale: number; cropped: boolean } | null {
+  const vals = [box.x, box.y, box.width, box.height];
+  if (!vals.every(Number.isFinite) || box.width <= 0 || box.height <= 0) return null;
+  const want = { x: box.x - pad, y: box.y - pad, right: box.x + box.width + pad, bottom: box.y + box.height + pad };
+  const x = Math.max(0, want.x), y = Math.max(0, want.y);
+  const right = Math.min(viewport.width, want.right), bottom = Math.min(viewport.height, want.bottom);
+  const width = right - x, height = bottom - y;
+  if (width < 1 || height < 1) return null;
+  const cropped = box.x < 0 || box.y < 0 || box.x + box.width > viewport.width || box.y + box.height > viewport.height;
+  const fit = Math.min(ZOOM_W / width, ZOOM_H / height);
+  const scale = Math.max(1, Math.min(MAX_ZOOM, Math.floor(fit * 4) / 4));
+  return { clip: { x, y, width, height }, scale, cropped };
 }

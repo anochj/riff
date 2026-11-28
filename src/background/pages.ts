@@ -384,7 +384,7 @@ export const pageHandlers: Pick<
     else if (action === "type") await tab.typeIntoRef(ref, text ?? "");
     return {};
   },
-  "page.screenshot": async ({ jobId }) => ({ data: await pageFor(jobId).screenshot() }),
+  "page.screenshot": async ({ jobId, ref, region }) => pageFor(jobId).zoomShot({ ref, region }),
   "page.console": async ({ jobId, clear }) => {
     const tab = pageFor(jobId);
     const lines = [...tab.consoleLog];

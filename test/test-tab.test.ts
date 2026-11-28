@@ -53,3 +53,25 @@ test("test-tab URLs carry a per-job marker that ordinary tabs never have", async
   expect(hasMarker(markUrl(marked, job), job)).toBe(true); // idempotent
   expect(markUrl(marked, job)).toBe(marked);
 });
+
+test("screenshot zoom: padded, clamped to the viewport, enlarged to fit", async () => {
+  const { quadsBox, zoomClip } = await import("../src/background/test-tab.ts");
+  const vp = { width: 1280, height: 800 };
+  // An inline element over two lines: the box covers both quads.
+  expect(quadsBox([[10, 20, 60, 20, 60, 40, 10, 40], [0, 40, 30, 40, 30, 60, 0, 60]])).toEqual({ x: 0, y: 20, width: 60, height: 40 });
+  expect(quadsBox([])).toBeNull();
+  expect(quadsBox([[1, 2, 3]])).toBeNull();
+  // A small badge: 16px padding, capped at 4×.
+  expect(zoomClip({ x: 100, y: 100, width: 40, height: 16 }, vp, 16)).toEqual({ clip: { x: 84, y: 84, width: 72, height: 48 }, scale: 4, cropped: false });
+  // A wide toolbar: the scale fills about 1280 px across, in quarter steps.
+  expect(zoomClip({ x: 0, y: 0, width: 600, height: 50 }, vp)).toEqual({ clip: { x: 0, y: 0, width: 600, height: 50 }, scale: 2, cropped: false });
+  expect(zoomClip({ x: 0, y: 0, width: 500, height: 50 }, vp)!.scale).toBe(2.5);
+  // Bigger than a screenshot: never shrunk.
+  expect(zoomClip({ x: 0, y: 0, width: 1280, height: 800 }, vp)!.scale).toBe(1);
+  // Partly off screen: cropped to what is visible, and says so.
+  expect(zoomClip({ x: 1200, y: 700, width: 200, height: 200 }, vp)).toEqual({ clip: { x: 1200, y: 700, width: 80, height: 100 }, scale: 4, cropped: true });
+  // Nothing visible, empty, or not numbers.
+  expect(zoomClip({ x: 2000, y: 0, width: 50, height: 50 }, vp)).toBeNull();
+  expect(zoomClip({ x: 0, y: 0, width: 0, height: 10 }, vp)).toBeNull();
+  expect(zoomClip({ x: Number.NaN, y: 0, width: 10, height: 10 }, vp)).toBeNull();
+});

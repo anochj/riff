@@ -284,12 +284,19 @@ export function createTools(ctx: ToolContext): AgentTool<any>[] {
     {
       name: "screenshot",
       label: "Screenshot",
-      description: "Screenshot of the test tab.",
-      parameters: obj({}),
-      async execute() {
+      description:
+        "Screenshot of the test tab. With a ref (from inspect or query) or a region, a close-up enlarged up to 4×: use it to check small text, icons, spacing and colours you added. Region coordinates are viewport CSS px, which the full screenshot's note gives.",
+      parameters: obj({
+        ref: str("Optional: element to zoom in on"),
+        region: {
+          ...obj({ x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" } }, ["x", "y", "width", "height"]),
+          description: "Optional: rectangle to zoom in on, in viewport CSS px",
+        },
+      }),
+      async execute(_id, { ref, region }: { ref?: string; region?: { x: number; y: number; width: number; height: number } }) {
         await page();
-        const { data } = await call("page.screenshot", { jobId: ctx.jobId });
-        return { content: [{ type: "image", data, mimeType: "image/png" }], details: undefined };
+        const { data, note } = await call("page.screenshot", { jobId: ctx.jobId, ...(ref ? { ref } : {}), ...(region && !ref ? { region } : {}) });
+        return { content: [{ type: "text", text: note }, { type: "image", data, mimeType: "image/png" }], details: undefined };
       },
     },
     {
