@@ -7,9 +7,9 @@ import { closePage } from "./pages.ts";
 import { MODEL_KEY } from "../shared/model-choice.ts";
 import { db, logActivity } from "./tweaks.ts";
 import type { PlanItem, TrailStep, TweakRecord, VersionRecord } from "../shared/db.ts";
-import { cleanAsk, cleanPlan, noteOf, type JobAsk } from "../shared/labels.ts";
+import { cleanAsk, cleanPlan, mergePlan, noteOf, type JobAsk } from "../shared/labels.ts";
 import type { JobCause } from "./repair-policy.ts";
-import { addMessage, attachmentSummary, extendTrail, lastMessage, plainSummary, threadFor } from "./conversation.ts";
+import { addMessage, attachmentSummary, extendTrail, jobMessages, lastMessage, markAnswered, plainSummary, removeMessage, settleSteps, threadEvent, threadFor, type ThreadEvent } from "./conversation.ts";
 import type { MessageRecord } from "../shared/db.ts";
 
 export type JobKind = "build" | "refine" | "repair";
@@ -215,44 +215,60 @@ export async function enqueue(kind: JobKind, request: string, startUrl: string, 
 // ── The live trail (SPEC §2.2): agent events, steering and answers, recorded per job ──
 
 const updates = new Map<string, Promise<void>>();
+/** Run one job's writes (its record and its conversation) one at a time, in the order they arrive. */
+function inOrder(jobId: string, fn: () => Promise<void>): Promise<void> {
+  const next = (updates.get(jobId) ?? Promise.resolve()).then(fn);
+  updates.set(jobId, next.catch(() => {}));
+  return next;
+}
+
 /** Read-modify-write a job record, one at a time per job, so rapid events don't overwrite each other. */
 function updateJob(jobId: string, fn: (job: JobRecord) => JobRecord | undefined): Promise<void> {
-  const next = (updates.get(jobId) ?? Promise.resolve()).then(async () => {
+  return inOrder(jobId, async () => {
     const job = await jobRecord(jobId);
     if (!job) return;
     const changed = fn(job);
     if (changed) await put(changed);
   });
-  updates.set(jobId, next.catch(() => {}));
-  return next;
 }
 
-/** An event from the agent host (tool starts, progress notes, questions). */
-export function noteJobEvent(jobId: string, event: { kind?: string; name?: string; phase?: string; text?: string; question?: string; options?: string[]; details?: string[]; origins?: string[]; plan?: unknown }): Promise<void> {
-  return updateJob(jobId, (job) => {
-    if (job.status !== "running") return undefined;
-    if (event.kind === "ask" && event.question) return { ...job, ask: cleanAsk(event) };
-    if (event.kind === "plan") return { ...job, plan: cleanPlan(event.plan) };
-    const trail = extendTrail(job.trail ?? [], event);
-    const note = noteOf(event) ?? job.note;
-    return trail === job.trail && note === job.note ? undefined : { ...job, trail, note };
+/** An event from the agent host (tool starts and ends, Riff's words, questions, the plan). */
+export function noteJobEvent(jobId: string, event: ThreadEvent & { origins?: string[]; plan?: unknown }): Promise<void> {
+  return inOrder(jobId, async () => {
+    const job = await jobRecord(jobId);
+    if (!job || job.status !== "running") return;
+    let changed: JobRecord | undefined;
+    if (event.kind === "ask" && event.question) changed = { ...job, ask: cleanAsk(event) };
+    else if (event.kind === "plan") changed = { ...job, plan: mergePlan(job.plan, cleanPlan(event.plan)) };
+    else {
+      const trail = extendTrail(job.trail ?? [], event);
+      const note = noteOf(event) ?? job.note;
+      if (trail !== job.trail || note !== job.note) changed = { ...job, trail, note };
+    }
+    if (changed) await put(changed);
+    await threadEvent(job, event);
   });
 }
 
 /** The person's note while a job runs. */
-export async function noteSteer(jobId: string, text: string, attachments?: JobAttachments): Promise<void> {
-  const job = await jobRecord(jobId);
-  if (!job) return;
-  await addMessage({ tweakId: job.tweakId, jobId, kind: "you", text, atts: attachmentSummary(attachments?.images, attachments?.picks) });
+export function noteSteer(jobId: string, text: string, attachments?: JobAttachments): Promise<void> {
+  return inOrder(jobId, async () => {
+    const job = await jobRecord(jobId);
+    if (!job) return;
+    await addMessage({ tweakId: job.tweakId, jobId, kind: "you", text, atts: attachmentSummary(attachments?.images, attachments?.picks) });
+  });
 }
 
-/** The person answered Riff's question: keep both in the conversation and clear the pending question. */
-export async function noteAnswer(jobId: string, answer: string): Promise<void> {
-  const job = await jobRecord(jobId);
-  if (!job) return;
-  if (job.ask) await addMessage({ tweakId: job.tweakId, jobId, kind: "ask", text: job.ask.question });
-  await addMessage({ tweakId: job.tweakId, jobId, kind: "answer", text: answer });
-  await updateJob(jobId, (j) => ({ ...j, ask: undefined }));
+/** The person answered Riff's question: mark the question, keep the answer, and clear the pending question. */
+export function noteAnswer(jobId: string, answer: string): Promise<void> {
+  return inOrder(jobId, async () => {
+    const job = await jobRecord(jobId);
+    if (!job) return;
+    // The question was written when Riff asked; older jobs (and a lost write) still get it here.
+    if (!(await markAnswered(job.tweakId, jobId, answer)) && job.ask) await addMessage({ tweakId: job.tweakId, jobId, kind: "ask", text: job.ask.question, options: job.ask.options, chosen: answer.slice(0, 300) });
+    await addMessage({ tweakId: job.tweakId, jobId, kind: "answer", text: answer });
+    await put({ ...((await jobRecord(jobId)) ?? job), ask: undefined });
+  });
 }
 
 /** Record the person's approval for this job (only the agent host's request_capability calls this, after asking). */
@@ -367,23 +383,33 @@ export async function finish(jobId: string, ok: boolean, summary: string, cause?
 /** What a finished job adds to the conversation. Repairs that fail are recorded when Riff gives up. */
 async function recordOutcome(job: JobRecord, ok: boolean, summary: string): Promise<void> {
   const seconds = job.startedAt ? Math.max(1, Math.round((Date.now() - job.startedAt) / 1000)) : undefined;
+  await settleSteps(job.tweakId, job.id);
+  const plan = job.plan?.length ? { plan: job.plan } : {};
   if (job.kind === "repair") {
     if (!ok) return;
     const tweak = await (await db()).get<TweakRecord>("tweaks", job.tweakId);
-    await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail, text: "Repaired and tested" });
+    await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail, text: "Repaired and tested", ...plan });
     await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "event", tone: "ok", lead: "Fixed on its own.", text: "The site changed; Riff updated the tweak and it works again.", undoTo: tweak && tweak.version > 1 ? tweak.version - 1 : undefined });
     return;
   }
   if (!ok && job.cause === "reply") {
     // Riff answered instead of changing the page. Its last note is the reply itself; don't repeat it in Details.
     const steps = (job.trail ?? []).filter((s, i, all) => !(i === all.length - 1 && summary.startsWith(s.label.slice(0, 200))));
-    if (steps.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: true, seconds, steps, text: "Looked into it" });
+    await dropReplyNote(job, summary);
+    if (steps.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok: true, seconds, steps, text: "Looked into it", ...plan });
     await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "riff", text: summary });
     return;
   }
-  if (job.trail?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail, text: ok ? (job.kind === "build" ? "Built and tested" : "Updated and tested") : "Stopped partway" });
+  if (ok) await dropReplyNote(job, summary);
+  if (job.trail?.length || job.plan?.length) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "work", ok, seconds, steps: job.trail ?? [], text: ok ? (job.kind === "build" ? "Built and tested" : "Updated and tested") : "Stopped partway", ...plan });
   if (ok) await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "riff", text: summary });
   else await addMessage({ tweakId: job.tweakId, jobId: job.id, kind: "event", tone: "bad", lead: "Couldn't finish.", text: plainSummary(summary) });
+}
+
+/** Riff's last note is its reply; the reply is written as its own message, so the note goes. */
+async function dropReplyNote(job: JobRecord, summary: string): Promise<void> {
+  const last = (await jobMessages(job.tweakId, job.id)).at(-1);
+  if (last?.kind === "note" && last.text && summary.trim().startsWith(last.text.slice(0, 200))) await removeMessage(last);
 }
 
 /** Nothing running or waiting: a background repair may start now and won't sit behind other work. */
@@ -399,6 +425,8 @@ export async function cancel(jobId: string, summary: string): Promise<void> {
   const job = await jobRecord(jobId);
   if (!job || (job.status !== "queued" && job.status !== "running")) return;
   await put({ ...job, status: "cancelled", summary, ask: undefined });
+  // After any event write already in flight, so no row is left spinning.
+  await inOrder(jobId, () => settleSteps(job.tweakId, jobId)).catch(() => {});
   if (job.kind !== "repair") await addMessage({ tweakId: job.tweakId, jobId, kind: "event", tone: "muted", lead: "Stopped.", text: job.kind === "build" ? "Nothing on the page changed." : "The tweak is unchanged." }).catch(() => {});
   if (job.status === "running") void chrome.runtime.sendMessage({ type: "riff.abortJob", jobId }).catch(() => {});
   await closePage(jobId).catch(() => {});

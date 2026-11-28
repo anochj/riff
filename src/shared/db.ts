@@ -88,6 +88,10 @@ export interface TrailStep {
 export interface PlanItem {
   step: string;
   status: "pending" | "in_progress" | "completed";
+  /** Added after the first plan (often because of the person's note). */
+  added?: true;
+  /** Left out of a later plan: kept, struck through, so the list doesn't jump. */
+  dropped?: true;
 }
 
 /** Something attached to a message: a photo (with a small thumbnail) or an element picked on the page. */
@@ -99,17 +103,36 @@ export interface MessageAttachment {
 }
 
 /**
- * A tweak's conversation (the side panel's thread view). Written only by the service worker.
- * you: the person's request or note · riff: Riff's reply · work: one job's trail, folded ·
- * event: something that happened to the tweak · ask/answer: Riff's question and the reply.
+ * A tweak's conversation (the side panel's thread view), one record per thing that happened, written
+ * as it happens; the auto-increment id is the order. Written only by the service worker.
+ * you: the person's request or note · riff: Riff's final reply · note: Riff's words while it works ·
+ * step: one thing Riff did (a tool call, repeats folded) · ask/answer: Riff's question and the reply ·
+ * work: a job's closing marker (time, final plan) · event: something that happened to the tweak.
  */
 export interface MessageRecord {
   id?: number;
   tweakId: string;
   jobId?: string;
   at: number;
-  kind: "you" | "riff" | "work" | "event" | "ask" | "answer";
+  kind: "you" | "riff" | "note" | "step" | "work" | "event" | "ask" | "answer";
+  /** Steps: the label once done ("Tested it"). */
   text?: string;
+  /** Notes: the id of the person's note this answers. */
+  replyTo?: number;
+  /** Steps: the tool, its label while running ("Testing it"), how it went, and repeats folded in. */
+  name?: string;
+  now?: string;
+  state?: StepState;
+  result?: string;
+  count?: number;
+  /** Steps: tool calls still running in this row. */
+  calls?: string[];
+  /** Asks: the answers offered, a line under each, and what the person chose. */
+  options?: string[];
+  details?: string[];
+  chosen?: string;
+  /** Work: the plan as it ended. */
+  plan?: PlanItem[];
   /** Events: the short bold opening ("Fixed on its own.") and its tone. */
   lead?: string;
   tone?: "ok" | "warn" | "bad" | "muted";
@@ -121,6 +144,8 @@ export interface MessageRecord {
   /** Events after a change Riff made on its own: the version "go back" restores. */
   undoTo?: number;
 }
+
+export type StepState = "running" | "ok" | "failed" | "stopped";
 
 /** One build of a package that some tweak version uses (docs/PACKAGES.md). */
 export interface PackageRecord {
@@ -234,6 +259,14 @@ export class Store {
     const tx = this.db.transaction(store, "readwrite");
     tx.objectStore(store).put(value);
     await complete(tx);
+  }
+
+  /** Put and return the record's key (the new id for auto-increment stores). */
+  async putKey<T>(store: string, value: T): Promise<IDBValidKey> {
+    const tx = this.db.transaction(store, "readwrite");
+    const key = done(tx.objectStore(store).put(value));
+    await complete(tx);
+    return key;
   }
 
   async delete(store: string, key: IDBValidKey): Promise<void> {

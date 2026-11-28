@@ -6,6 +6,7 @@ import "./bg-host.ts";
 import type { Agent, AgentEvent } from "@earendil-works/pi-agent-core";
 import { isRetryableAssistantError, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { createRiffAgent } from "../agent/agent.ts";
+import { progressEvents, resultText } from "../agent/progress.ts";
 import type { AskExtra } from "../agent/tools.ts";
 import { modelFromListing } from "../agent/models.ts";
 import { PACKAGE_DOCS, SKILL_DOCS } from "../agent/prompt/index.ts";
@@ -59,11 +60,6 @@ chrome.runtime.onMessage.addListener((message: { type?: string }, _sender, sendR
 /** Waits before retrying a turn that failed with a transient model error ("servers overloaded"). */
 export const TURN_RETRY_DELAYS_MS = [5_000, 20_000, 60_000];
 
-const textOf = (result: unknown): string => {
-  const content = (result as { content?: Array<{ type?: string; text?: string }> } | undefined)?.content;
-  return Array.isArray(content) ? content.map((c) => c.text ?? "").join(" ") : String(result ?? "");
-};
-
 /** The one job this host runs. Reserved before any await, so steering during start-up isn't lost. */
 let current: { id: string; agent?: Agent; pendingSteer: string[]; aborted: boolean; answer?: (text: string) => void } | undefined;
 
@@ -75,18 +71,9 @@ const db = () => (store ??= Store.open());
 const send = (jobId: string, event: Record<string, unknown>) =>
   void chrome.runtime.sendMessage({ type: "riff.jobEvent", jobId, ...event }).catch(() => {});
 
-/** Plain-language progress for the panel: assistant text, and which tool is running. */
+/** Plain-language progress for the panel: Riff's words, and each tool call with how it went. */
 function relay(jobId: string, event: AgentEvent): void {
-  if (event.type === "message_end" && (event.message as { role?: string }).role === "assistant") {
-    const m = event.message as AssistantMessage;
-    const text = m.content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join(" ").trim();
-    if (text) send(jobId, { kind: "say", text });
-    if (m.stopReason === "error") send(jobId, { kind: "error", text: m.errorMessage ?? "model error" });
-  } else if (event.type === "tool_execution_start") {
-    send(jobId, { kind: "tool", name: event.toolName, phase: "start" });
-  } else if (event.type === "tool_execution_end") {
-    send(jobId, { kind: "tool", name: event.toolName, phase: "end", isError: event.isError });
-  }
+  for (const e of progressEvents(event)) send(jobId, e);
 }
 
 /** The text of a finished assistant message, or "" for anything else. */
@@ -145,7 +132,7 @@ async function runJob(job: StartJob): Promise<void> {
       relay(job.id, event);
       if (event.type === "tool_execution_end" && event.toolName === "install") {
         if (!event.isError) installed = true;
-        else if (/capability lock/.test(textOf(event.result))) lockHit = true;
+        else if (/capability lock/.test(resultText(event.result))) lockHit = true;
       }
       if (event.type === "message_end" && (event.message as { role?: string }).role === "assistant") {
         const t = (event.message as AssistantMessage).content.filter((c) => c.type === "text").map((c) => (c as { text: string }).text).join(" ").trim();

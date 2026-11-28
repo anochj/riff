@@ -607,7 +607,8 @@ export function Thread({ riff, id, title, back }: { riff: Riff; id: string; titl
       )}
       {about && tweak && <TweakAbout id={id} onError={riff.error} onClose={() => setAbout(false)} />}
       <div className="conv" ref={scroller}>
-        {messages.map((m) => {
+        {/* Until the new thread view lands: notes and steps live in Details, and an open question in its card. */}
+        {messages.filter((m) => m.kind !== "note" && m.kind !== "step" && !(m.kind === "ask" && m.chosen === undefined && m.jobId === live?.id)).map((m) => {
           const day = dayLabel(m.at);
           const sep = day !== lastDay ? <div className="day">{day}</div> : null;
           lastDay = day;
