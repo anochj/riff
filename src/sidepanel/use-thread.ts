@@ -80,7 +80,8 @@ export function useThread(tweakId: string, jobId: string | undefined, refresh = 
     void call("jobs.current", {}).then(
       ({ job }) => {
         if (!current || !job || job.id !== jobId) return;
-        setLive({ jobId: job.id, pending: job.pending ?? [], ...(job.plan ? { plan: job.plan } : {}), ...(job.ask ? { ask: job.ask } : {}), ...(job.startedAt ? { startedAt: job.startedAt } : {}) });
+        // An update that arrived while this loaded is newer than it: keep that.
+        setLive((prev) => (prev?.jobId === job.id ? prev : { jobId: job.id, pending: job.pending ?? [], ...(job.plan ? { plan: job.plan } : {}), ...(job.ask ? { ask: job.ask } : {}), ...(job.startedAt ? { startedAt: job.startedAt } : {}) }));
       },
       () => {},
     );
