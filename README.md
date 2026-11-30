@@ -13,7 +13,7 @@ The tweak runs on every visit and repairs itself when the site changes.
 ![Chrome 138+](https://img.shields.io/badge/Chrome-138%2B-4285F4?logo=googlechrome&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
 ![Bun](https://img.shields.io/badge/built%20with-Bun-000?logo=bun)
-![Tests](https://img.shields.io/badge/tests-385%20passing-brightgreen)
+[![CI](https://github.com/anochj/riff/actions/workflows/ci.yml/badge.svg)](https://github.com/anochj/riff/actions/workflows/ci.yml)
 
 <img src="docs/images/chatgpt-after-panel.png" alt="ChatGPT restyled by Riff as a night-time mountain landscape, with the Riff side panel listing the site's tweaks" />
 
@@ -118,7 +118,12 @@ flowchart LR
 
 ## Try it
 
-Requirements: [Bun](https://bun.sh) and Chrome 138 or newer.
+You need Chrome 138 or newer and a ChatGPT account.
+
+**Download:** get the latest `riff-v*.zip` from
+[Releases](https://github.com/anochj/riff/releases) and unzip it.
+
+**Or build it** with [Bun](https://bun.sh):
 
 ```bash
 bun install
@@ -128,8 +133,10 @@ bun install
 bun run build
 ```
 
+Then load it:
+
 1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Click **Load unpacked** and choose `dist/`.
+2. Click **Load unpacked** and choose the unzipped folder (or `dist/` if you built it).
 3. On Riff's details page, turn on **Allow User Scripts**.
 4. Open Riff's side panel, click **Continue with ChatGPT**, and ask for your first change.
 
@@ -140,7 +147,7 @@ bun run dev        # rebuild on change
 ```
 
 ```bash
-bun test           # 385 tests
+bun test           # 375+ unit and integration tests
 ```
 
 ```bash
